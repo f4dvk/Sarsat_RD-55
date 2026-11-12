@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include "core/dcs.h"
 #include "interfaces/delays.h"
 #include "interfaces/nvmem.h"
 #include "interfaces/radio.h"
@@ -31,6 +32,8 @@ static enum opstatus radioStatus;                // Current operating status
 
 HR_C6000 C6000((const struct spiDevice *) &c6000_spi, { DMR_CS }); // HR_C6000 driver
 static AT1846S& at1846s = AT1846S::instance();   // AT1846S driver
+
+static freq_t calFreq(freq_t f);
 
 void radio_init(const rtxStatus_t *rtxState)
 {
@@ -90,22 +93,159 @@ void radio_terminate()
     RCC->APB1ENR &= ~RCC_APB1ENR_DACEN;
 }
 
+static bool fmFlat = false;      // AT1846S FM RX audio flat (APRS frequency)
+
+/* AT1846S DMR reception profile under test (DMR RX screen, key 2):
+ * bits 1:0 = 0 OpenGD77, 1 official DM-1701 (0x58 = 9CDD), 2 official (9CCD);
+ * bit 4 = official digital band 0x30 bits 13:12 = 10 (0x6026);
+ * bit 5 = official register 0x05 (0x8643 up to 455 MHz) */
+static uint8_t dmrAtProfile = 0x31;
+static bool    inDmr        = false;
+
+static void applyDmrAt()
+{
+    uint8_t base = (uint8_t) (dmrAtProfile & 0x03);
+    at1846s.setBandwidth(AT1846S_BW::_12P5);
+    if(base == 0)
+    {
+        at1846s.setOpMode(AT1846S_OpMode::DMR);
+        at1846s.dmrRxProfile();
+    }
+    else
+    {
+        at1846s.dmrRxProfileOfficial((base == 1) ? 0x9CDD : 0x9CCD);
+    }
+    bool low = (config->rxFrequency <= 455000000);
+    at1846s.setReg05(((dmrAtProfile & 0x20) && low) ? 0x8643 : 0x8763);
+    at1846s.dmrDigitalBand((dmrAtProfile & 0x10) != 0);
+}
+
+/*
+ * VCXO bias (factory frequency trim) through the HR_C6000 two-point
+ * modulation output, registers 0x47 / 0x48 / 0x04: set by radio_enableRx(),
+ * lost when dmr_rx.c sets the HR_C6000 up again afterwards (init, module
+ * reset). The official firmware writes it at every channel setup
+ * (0x0802C2F8). Called by dmr_rx.c after its setup.
+ */
+/*
+ * Official DM-1701 digital TX setup of the AT1846S (0x080645DC): 0x40 =
+ * 0x0030, 0x30 = 4006 -> 4046 (12.5 kHz, NOT the digital RX band 6xxx),
+ * 0x44 = 04FF. tx = false brings the DMR reception profile back.
+ */
+static uint16_t dmrModIQ = 0;
+
+
+extern "C" void c6000irq_txKey(bool on, uint16_t apc);
+
+/*
+ * DMR TDMA: after radio_enableTx() (AT1846S in TX, PA band, APC computed),
+ * the PA is keyed burst by burst by the HR_C6000 RF TX interrupt (PC2), as
+ * the official firmware, instead of a continuous carrier.
+ */
+extern "C" void radio_dmrTxKeying(bool on)
+{
+    if(on) c6000irq_txKey(true, static_cast< uint16_t >(DAC->DHR12L1));
+    else   c6000irq_txKey(false, 0);
+}
+
+/* I / Q amplitudes of the digital two-point modulation shown on the DMR
+ * screen (I << 8 | Q) */
+extern "C" uint16_t radio_dmrModIQ(void)
+{
+    return dmrModIQ;
+}
+
+extern "C" void radio_dmrTxProfile(bool tx)
+{
+    if(tx)
+    {
+        at1846s.dmrDigitalBand(false);
+        at1846s.writeReg(0x40, 0x0030);
+        at1846s.writeReg(0x44, 0x04FF);
+
+        /*
+         * Two-point modulation of the 4FSK: the official firmware (0x0804F2AC)
+         * sets both magnitudes from the digital calibration, 0x45 (mod2, the
+         * VCXO, low frequencies down to DC) and 0x46 (mod1); OpenRTX writes
+         * 0x45 = 0, fine for FM voice, not for 4FSK.
+         */
+        uint8_t  calPoints  = 5;
+        freq_t  *txCal      = calData.vhfCal.txFreq;
+        uint8_t *iCal       = calData.vhfCal.sendIrange;
+        uint8_t *qCal       = calData.vhfCal.sendQrange;
+        if(currTxBand == BND_UHF)
+        {
+            calPoints = 9;
+            txCal     = calData.uhfCal.txFreq;
+            iCal      = calData.uhfCal.sendIrange;
+            qCal      = calData.uhfCal.sendQrange;
+        }
+        uint8_t I = interpCalParameter(config->txFrequency, txCal, iCal, calPoints);
+        uint8_t Q = interpCalParameter(config->txFrequency, txCal, qCal, calPoints);
+        C6000.setModAmplitude(I, Q);
+        dmrModIQ = (uint16_t) ((I << 8) | Q);
+    }
+    else if(inDmr)
+    {
+        applyDmrAt();
+    }
+}
+
+extern "C" uint16_t radio_at1846sRead(uint8_t reg)
+{
+    return at1846s.readReg(reg);
+}
+
+extern "C" void radio_rxBiasApply(void)
+{
+    C6000.setModOffset(rxModBias);
+}
+
+/* rtx thread (dmr_rx.c): select and apply at once when in DMR */
+extern "C" void radio_dmrAtProfile(uint8_t p)
+{
+    dmrAtProfile = p;
+    if(inDmr) applyDmrAt();
+}
+
+// HR_C6000 input gain while receiving, from the volume law (audio_MDx.cpp)
+extern "C" int8_t audio_rxInputGain(void);
+
 void radio_setOpmode(const enum opmode mode)
 {
+    fmFlat = false;             // every profile below rewrites register 0x58
+    inDmr  = (mode == OPMODE_DMR);
+    if(!inDmr) at1846s.setReg05(0x8763);    // reset value, as OpenRTX has always run
     switch(mode)
     {
         case OPMODE_FM:
             at1846s.setOpMode(AT1846S_OpMode::FM);  // AT1846S in FM mode
             C6000.fmMode();                         // HR_C6000 in FM mode
-            C6000.setInputGain(-3);                 // Input gain in dB, as per TYT firmware
+            C6000.setInputGain(audio_rxInputGain()); // -3 dB as per TYT firmware, less at low volume
+            // RX audio level ahead of the HR_C6000 DAC: the operator's
+            // "Gain RX" (15 = the AT1846S FM default, 0x44 = 0x07FF)
+            at1846s.setRxAudioGain(config->rxAudioGain, config->rxAudioGain);
             break;
 
         case OPMODE_DMR:
-            at1846s.setOpMode(AT1846S_OpMode::DMR);
-            at1846s.setBandwidth(AT1846S_BW::_12P5);
-//             C6000.dmrMode();
+            // OpenGD77 order (GD-77, same AT1846S + HR_C6000): bandwidth
+            // first, then the DMR profile, which the 12.5 kHz FM settings
+            // used to overwrite (0x3A, 0x3C, 0x3F, 0x48). The HR_C6000 is
+            // set by protocols/DMR/dmr_rx.c.
+            applyDmrAt();
             break;
 
+        case OPMODE_DECODER:
+            // Flat discriminator audio for the 400 bps bi-phase-L beacon:
+            // the "DMR" AT1846S profile bypasses every voice filter and the
+            // de-emphasis, exactly what M17 needs too. The HR_C6000 stays in
+            // FM so the operator can monitor the channel on the speaker.
+            at1846s.setOpMode(AT1846S_OpMode::DMR);
+            at1846s.setBandwidth(AT1846S_BW::_25);
+            C6000.fmMode();
+            C6000.setInputGain(audio_rxInputGain());   // speaker monitor, volume law
+            at1846s.setRxAudioGain(config->sarsatGain, config->sarsatGain);
+            break;
         case OPMODE_M17:
             at1846s.setOpMode(AT1846S_OpMode::DMR); // AT1846S in DMR mode, disables RX filter
             at1846s.setBandwidth(AT1846S_BW::_25);  // Set bandwidth to 25kHz for proper deviation
@@ -125,6 +265,8 @@ void radio_setOpmode(const enum opmode mode)
 
 bool radio_checkRxDigitalSquelch()
 {
+    if(dcs_selValid(config->rxDcs))
+        return at1846s.rxDcsDetected();
     return at1846s.rxCtcssDetected();
 }
 
@@ -153,7 +295,7 @@ void radio_enableRx()
     if(currRxBand == BND_NONE) return;
 
     C6000.setModOffset(rxModBias);
-    at1846s.setFrequency(config->rxFrequency);
+    at1846s.setFrequency(calFreq(config->rxFrequency));
     at1846s.setFuncMode(AT1846S_FuncMode::RX);
 
     if(currRxBand == BND_VHF)
@@ -165,17 +307,55 @@ void radio_enableRx()
         gpio_setPin(UHF_LNA_EN);
     }
 
-    if(config->rxToneEn)
+    // Tone squelch: DCS has priority over CTCSS, as a v6 channel holds one
+    // or the other. Start clean so that a tone removed in the menu stops.
+    at1846s.disableCtcss();
+    if(dcs_selValid(config->rxDcs))
+    {
+        at1846s.enableDcs(dcs_codeWord(config->rxDcs));
+    }
+    else if(config->rxToneEn)
     {
         at1846s.enableRxCtcss(config->rxTone);
     }
 
+
+    // SARSAT: the ADC tap level follows the AT1846S RX audio gain, re-assert
+    // the operator's setting (an opmode/bandwidth reload may have reset it)
+    if(config->opMode == OPMODE_DECODER)
+    {
+        at1846s.setRxAudioGain(config->sarsatGain, config->sarsatGain);
+        C6000.setInputGain(audio_rxInputGain());
+    }
+    else if(config->opMode == OPMODE_FM)
+    {
+        // FM: same re-assert for the operator's "Gain RX", so that a change
+        // in the menu applies at once (sync -> radio_updateConfiguration).
+        // On an APRS frequency at least the decoders' gain ("Gain dec", as
+        // the APRS mode): distant packets need the level at the ADC tap.
+        uint8_t g = config->rxAudioGain;
+        if(config->aprsFlat && (config->sarsatGain > g)) g = config->sarsatGain;
+        at1846s.setRxAudioGain(g, g);
+
+        // receive with the HR_C6000 input gain of the volume law
+        C6000.setInputGain(audio_rxInputGain());
+
+        // APRS frequency with the background APRS: flat RX audio (see
+        // threads.c); written on a change only, setOpMode() resets it
+        bool flat = (config->aprsFlat != 0);
+        if(flat != fmFlat)
+        {
+            at1846s.setFmFlat(flat);
+            fmFlat = flat;
+        }
+    }
     radioStatus = RX;
 }
 
 void radio_enableTx()
 {
     if(config->txDisable == 1) return;
+    if(config->opMode == OPMODE_DECODER) return;   // receive-only mode
 
     gpio_clearPin(VHF_LNA_EN);
     gpio_clearPin(UHF_LNA_EN);
@@ -183,7 +363,25 @@ void radio_enableTx()
     gpio_clearPin(RF_APC_SW);
 
     C6000.setModOffset(txModBias);
-    at1846s.setFrequency(config->txFrequency);
+    at1846s.setFrequency(calFreq(config->txFrequency));
+
+    // the modulation input gain: -3 dB of the TYT firmware plus the
+    // operator's Audio -> Mic (the volume law may have lowered it in RX)
+    if(config->opMode == OPMODE_FM)
+    {
+        int g = -3 + config->micGain;
+        if(g < -12) g = -12;
+        if(g > 36)  g = 36;
+        C6000.setInputGain((int8_t) g);
+    }
+
+    // transmit with the FM voice profile (pre-emphasis), RX flat comes back
+    // with radio_enableRx()
+    if((config->opMode == OPMODE_FM) && fmFlat)
+    {
+        at1846s.setFmFlat(false);
+        fmFlat = false;
+    }
 
     // Constrain output power between 1W and 5W.
     float power  = static_cast < float >(config->txPower) / 1000.0f;
@@ -233,7 +431,12 @@ void radio_enableTx()
     gpio_setPin(TX_PA_EN);
     gpio_setPin(RF_APC_SW);
 
-    if(config->txToneEn)
+    at1846s.disableCtcss();
+    if(dcs_selValid(config->txDcs))
+    {
+        at1846s.enableDcs(dcs_codeWord(config->txDcs));
+    }
+    else if(config->txToneEn)
     {
         at1846s.enableTxCtcss(config->txTone);
     }
@@ -342,7 +545,29 @@ void radio_updateConfiguration()
 
 rssi_t radio_getRssi()
 {
-    return static_cast< rssi_t >(at1846s.readRSSI());
+    // v6 DbmCal: per band correction of the AT1846S reading
+    int8_t cal = (config->rxFrequency < 300000000) ? config->rssiCalVhf : config->rssiCalUhf;
+    return static_cast< rssi_t >(at1846s.readRSSI() + cal);
+}
+
+void radio_tuneRx(freq_t freq)
+{
+    // same band only: the LNA, the VCXO bias and the filters stay as they are
+    if((radioStatus != RX) || (getBandFromFrequency(freq) != currRxBand)) return;
+    at1846s.setFrequency(calFreq(freq));
+}
+
+uint8_t radio_getNoise()
+{
+    return at1846s.readNoise();
+}
+
+/* v6 FrCali: the reference crystal error, in 0.1 ppm, corrected on every
+ * frequency written to the AT1846S (RX and TX alike). */
+static freq_t calFreq(freq_t f)
+{
+    int64_t d = ((int64_t) f * config->freqCal) / 10000000;
+    return (freq_t) ((int64_t) f + d);
 }
 
 enum opstatus radio_getStatus()

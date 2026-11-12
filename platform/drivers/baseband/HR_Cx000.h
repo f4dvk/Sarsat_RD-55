@@ -111,12 +111,20 @@ public:
     }
 
     /**
-     * Set the gain of the audio DAC stage, each step corresponds to an 1.5dB
-     * variation.
+     * Set the gain of the audio DAC stage.
      *
-     * @param gain: gain value. Allowed range is from -31 to +31.
+     * @param gain: gain value, from -32 (quietest) to +31 (loudest); below
+     * -32 the DAC output is switched off.
      */
     void setDacGain(int8_t gain);
+
+    /**
+     * Write a raw value into the DAC volume register (0x37) and enable the
+     * DAC: diagnostic hook to map the register on the real hardware.
+     *
+     * @param value: raw register value.
+     */
+    void setDacVolumeRaw(uint8_t value);
 
     /**
      * Set the gain for the incoming audio from both the microphone and line-in
@@ -173,6 +181,47 @@ public:
     inline uint8_t readCfgRegister(const uint8_t reg)
     {
         return readReg(M::CONFIG, reg);
+    }
+
+    /**
+     * Set the value of an auxiliary (page 1) register.
+     *
+     * @param reg: register number.
+     * @param value: new register value.
+     */
+    inline void writeAuxRegister(const uint8_t reg, const uint8_t value)
+    {
+        writeReg(M::AUX, reg, value);
+    }
+
+    /**
+     * Send a raw block: page command, first register, data (one transfer).
+     */
+    inline void writeSequence(const uint8_t *seq, const size_t len)
+    {
+        sendSequence(seq, len);
+    }
+
+    /**
+     * Read consecutive bytes from a register page (DMR: page 2 = received
+     * link control, page 3 = received vocoder frames).
+     *
+     * @param opMode: register page.
+     * @param addr: first register.
+     * @param buf: destination.
+     * @param len: number of bytes.
+     */
+    inline void readBuf(const M opMode, const uint8_t addr, uint8_t *buf,
+                        const size_t len)
+    {
+        uint8_t cmd[2];
+
+        cmd[0] = SPI_FLAGS_READ | static_cast< uint8_t >(opMode);
+        cmd[1] = addr;
+
+        ScopedChipSelect cs(uSpi, uCs);
+        spi_send(uSpi, cmd, 2);
+        spi_receive(uSpi, buf, len);
     }
 
     /**

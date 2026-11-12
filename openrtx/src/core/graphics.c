@@ -192,6 +192,27 @@ void gfx_fillScreen(color_t color)
     }
 }
 
+void gfx_drawImage565(point_t pos, uint16_t w, uint16_t h, const uint16_t *pix)
+{
+#ifdef CONFIG_PIX_FMT_RGB565
+    /* rgb565_t is (r << 11) | (g << 5) | b in a uint16_t: plain row copies */
+    for(uint16_t y = 0; y < h; y++)
+    {
+        int16_t sy = pos.y + y;
+        if((sy < 0) || (sy >= CONFIG_SCREEN_HEIGHT)) continue;
+        int16_t x0 = pos.x, sx = 0;
+        if(x0 < 0) { sx = -x0; x0 = 0; }
+        int16_t n = w - sx;
+        if(x0 + n > CONFIG_SCREEN_WIDTH) n = CONFIG_SCREEN_WIDTH - x0;
+        if(n <= 0) continue;
+        memcpy(&framebuffer[x0 + sy * CONFIG_SCREEN_WIDTH], &pix[y * w + sx],
+               (size_t) n * sizeof(uint16_t));
+    }
+#else
+    (void) pos; (void) w; (void) h; (void) pix;
+#endif
+}
+
 inline void gfx_setPixel(point_t pos, color_t color)
 {
     if (pos.x >= CONFIG_SCREEN_WIDTH || pos.y >= CONFIG_SCREEN_HEIGHT

@@ -58,8 +58,13 @@ ENTRY(_Z13Reset_Handlerv)
 /* specify the memory areas  */
 MEMORY
 {
-    /* Reserve space for bootloader and settings */
-    flash(rx)    : ORIGIN = 0x0800C000, LENGTH = 1M - 48K - 128K
+    /*
+     * Reserve space for bootloader and settings. The firmware stops at
+     * 0x080A0000: sectors 9-10 (0x080A0000-0x080DFFFF) are left to the
+     * AMBE+2 codec area (protocols/DMR/ambe.h, filled by tools/dmr_codec.py
+     * from the user's own official firmware), sector 11 holds the settings.
+     */
+    flash(rx)    : ORIGIN = 0x0800C000, LENGTH = 0x080A0000 - 0x0800C000
     /*
      * Note, the small ram starts at 0x10000000 but it is necessary to add the
      * size of the main stack, so it is 0x10000200.

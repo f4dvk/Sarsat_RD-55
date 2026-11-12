@@ -13,6 +13,7 @@
  */
 
 #include "interfaces/display.h"
+#include "interfaces/delays.h"
 #include "emulator/sdl_engine.h"
 #include "core/chan.h"
 #include <stdio.h>
@@ -130,6 +131,7 @@ void display_setBacklightLevel(uint8_t level)
 {
     // Saturate level to 100 and convert value to 0 - 255
     if(level > 100) level = 100;
+    printf("display: backlight %u at %lld ms\n", level, (long long) getTick());
     uint16_t value = (2 * level) + (level * 55)/100;
 
     SDL_Event e;

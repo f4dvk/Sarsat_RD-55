@@ -80,3 +80,10 @@ scripts/get_demod_log
 
 # OpenRTX Codeplugs
 *.rtxc
+
+# Sarsat_DM-1701
+!build.sh
+tests/sarsat/test_engine_wav
+tests/decoders/test_dec
+tests/decoders/*.o
+tests/decoders/sstv_out.ppm

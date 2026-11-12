@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include "core/dcs.h"
 #include "wchar.h"
 #include <string.h>
 #include "core/nvmem_access.h"
@@ -75,8 +76,30 @@ static int _readChannelAtAddress(channel_t *channel, uint32_t addr)
     {
         channel->fm.txToneEn = 0;
         channel->fm.rxToneEn = 0;
+        channel->fm.rxDcs    = 0;
+        channel->fm.txDcs    = 0;
         uint16_t rx_css = chData.ctcss_dcs_receive;
         uint16_t tx_css = chData.ctcss_dcs_transmit;
+
+        // DCS: bit 15 set, bit 14 = inverted, low 12 bits = octal digits in BCD
+        if((rx_css != 0xFFFF) && (rx_css & 0x8000))
+        {
+            uint16_t bcd = rx_css & 0x0FFF;
+            uint16_t oct = ((bcd >> 8) & 0xF) * 64 + ((bcd >> 4) & 0xF) * 8 + (bcd & 0xF);
+            int idx = dcs_findCode(oct);
+            if(idx >= 0)
+                channel->fm.rxDcs = (uint8_t) (idx + 1 + ((rx_css & 0x4000) ? DCS_CODE_COUNT : 0));
+            rx_css = 0;
+        }
+        if((tx_css != 0xFFFF) && (tx_css & 0x8000))
+        {
+            uint16_t bcd = tx_css & 0x0FFF;
+            uint16_t oct = ((bcd >> 8) & 0xF) * 64 + ((bcd >> 4) & 0xF) * 8 + (bcd & 0xF);
+            int idx = dcs_findCode(oct);
+            if(idx >= 0)
+                channel->fm.txDcs = (uint8_t) (idx + 1 + ((tx_css & 0x4000) ? DCS_CODE_COUNT : 0));
+            tx_css = 0;
+        }
 
         // TODO: Implement binary search to speed up this lookup
         if((rx_css != 0) && (rx_css != 0xFFFF))

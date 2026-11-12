@@ -9,14 +9,16 @@
 #include "file_source.h"
 #include "audio_sdl.h"
 
+/* RTX-SPK and RTX-MCU together as on the DM-1701 (audio_MDx.cpp): the
+ * speaker stays on while a decoder or the background APRS captures. */
 static const uint8_t pathCompatibilityMatrix[9][9] = {
     // MIC-SPK MIC-RTX MIC-MCU RTX-SPK RTX-RTX RTX-MCU MCU-SPK MCU-RTX MCU-MCU
     { 0, 0, 0, 1, 0, 1, 1, 0, 1 }, // MIC-RTX
     { 0, 0, 0, 0, 1, 1, 0, 1, 1 }, // MIC-SPK
     { 0, 0, 0, 1, 1, 0, 1, 1, 0 }, // MIC-MCU
-    { 0, 1, 1, 0, 0, 0, 0, 1, 1 }, // RTX-SPK
+    { 0, 1, 1, 0, 0, 1, 0, 1, 1 }, // RTX-SPK
     { 1, 0, 1, 0, 0, 0, 1, 0, 1 }, // RTX-RTX
-    { 1, 1, 0, 0, 0, 0, 1, 1, 0 }, // RTX-MCU
+    { 1, 1, 0, 1, 0, 0, 1, 1, 0 }, // RTX-MCU
     { 0, 1, 1, 0, 1, 1, 0, 0, 0 }, // MCU-SPK
     { 1, 0, 1, 1, 0, 1, 0, 0, 0 }, // MCU-RTX
     { 1, 1, 0, 1, 1, 0, 0, 0, 0 }  // MCU-MCU

@@ -10,16 +10,24 @@
 #include "rtx/rtx.h"
 #include "rtx/OpMode_FM.hpp"
 #include "rtx/OpMode_M17.hpp"
+#include "rtx/OpMode_Decoder.hpp"
+#include "rtx/OpMode_DMR.hpp"
 
 static pthread_mutex_t   *cfgMutex;     // Mutex for incoming config messages
 static const rtxStatus_t *newCnf;       // Pointer for incoming config messages
 static rtxStatus_t        rtxStatus;    // RTX driver status
 static rssi_t             rssi;         // Current RSSI in dBm
+static uint8_t            noise;        // Current noise level (squelch)
 static bool               reinitFilter; // Flag for RSSI filter re-initialisation
+static int32_t            rssiSum;      // Sum of the RSSI readings of the current block
+static uint8_t            rssiCnt;      // Readings in the current block
+static uint8_t            rssiSkip;     // Readings to drop after a reconfiguration
 
 static OpMode  *currMode;               // Pointer to currently active opMode handler
 static OpMode     noMode;               // Empty opMode handler for opmode::NONE
 static OpMode_FM  fmMode;               // FM mode handler
+static OpMode_Decoder decoderMode;       // Receive-only decoders (SARSAT, APRS, ...)
+static OpMode_DMR dmrOpMode;             // DMR, reception for now
 #ifdef CONFIG_M17
 static OpMode_M17 m17Mode;              // M17 mode handler
 #endif
@@ -42,6 +50,14 @@ void rtx_init(pthread_mutex_t *m)
     rtxStatus.txFrequency   = 430000000;
     rtxStatus.txPower       = 0.0f;
     rtxStatus.sqlLevel      = 1;
+    rtxStatus.sarsatGain    = 12;
+    rtxStatus.rxAudioGain   = 15;
+    rtxStatus.decoder       = 0;
+    rtxStatus.aprsListen    = 0;
+    rtxStatus.ismScan       = 0;
+    rtxStatus.afSpectrum    = 0;
+    rtxStatus.aprsFlat      = 0;
+    rtxStatus.micGain       = 0;
     rtxStatus.rxToneEn      = 0;
     rtxStatus.rxTone        = 0;
     rtxStatus.txToneEn      = 0;
@@ -142,6 +158,8 @@ void rtx_task()
             {
                 case OPMODE_NONE: currMode = &noMode;  break;
                 case OPMODE_FM:   currMode = &fmMode;  break;
+                case OPMODE_DECODER: currMode = &decoderMode; break;
+                case OPMODE_DMR:  currMode = &dmrOpMode; break;
                 #ifdef CONFIG_M17
                 case OPMODE_M17:  currMode = &m17Mode; break;
                 #endif
@@ -158,10 +176,10 @@ void rtx_task()
     /*
      * RSSI update block, run only when radio is in RX mode.
      *
-     * RSSI value is passed through a filter with a time constant of 60ms
-     * (cut-off frequency of 15Hz) at an update rate of 33.3Hz.
+     * RSSI value is the mean of 16 readings (~0.5 s at 33.3 Hz), the noise
+     * goes through a short filter (squelch).
      *
-     * The low pass filter skips an update step if a new configuration has
+     * The average skips an update step if a new configuration has
      * just been applied. This is a workaround for the AT1846S returning a
      * full-scale RSSI value immediately after one of its parameters changed,
      * thus causing the squelch to open briefly.
@@ -173,21 +191,48 @@ void rtx_task()
     if(rtxStatus.opStatus == RX)
     {
 
-        if(!reconfigure)
+        if(reconfigure)
         {
+            // The AT1846S reads full scale right after a change: restart the
+            // average and drop the first reading.
+            rssiSum  = 0;
+            rssiCnt  = 0;
+            rssiSkip = 1;
+        }
+        else
+        {
+            rssi_t raw = radio_getRssi();
+
             if(!reinitFilter)
             {
+                noise = (uint8_t) ((3u * radio_getNoise() + noise + 2u) / 4u);
+
                 /*
-                 * Filter RSSI value using 15.16 fixed point math. Equivalent
-                 * floating point code is: rssi = 0.74*radio_getRssi() + 0.26*rssi
+                 * RSSI shown like the UV-K5 v6: the mean of the readings over
+                 * 16 cycles (~0.5 s), published twice a second, so the value
+                 * is steady and follows the signal 1:1.
                  */
-                int32_t filt_rssi = radio_getRssi() * 0xBD70    // 0.74 * radio_getRssi
-                                  + rssi            * 0x428F;   // 0.26 * rssi
-                rssi = (filt_rssi + 32768) >> 16;               // Round to nearest
+                if(rssiSkip > 0)
+                {
+                    rssiSkip--;
+                }
+                else
+                {
+                    rssiSum += raw;
+                    if(++rssiCnt >= 16)
+                    {
+                        rssi    = (rssiSum + 8) >> 4;   // Round to nearest
+                        rssiSum = 0;
+                        rssiCnt = 0;
+                    }
+                }
             }
             else
             {
-                rssi = radio_getRssi();
+                rssi  = raw;
+                noise = radio_getNoise();
+                rssiSum = 0;
+                rssiCnt = 0;
                 reinitFilter = false;
             }
         }
@@ -209,6 +254,66 @@ void rtx_task()
 rssi_t rtx_getRssi()
 {
     return rssi;
+}
+
+uint8_t rtx_getNoise()
+{
+    return noise;
+}
+
+/*
+ * Squelch levels of the UV-K5 v6 (0 = open, 1..9), on the AT1846S noise
+ * measurement as OpenGD77 does: a real carrier quiets the receiver, plain
+ * hiss does not, whatever the RSSI reads without an antenna.
+ *
+ * Measured on the DM-1701 (2026-11-11, Service -> SqlMes): hiss without
+ * antenna ~66, weak audible signal ~62, strong local signal ~4 (+-1), the
+ * reading recovers in 0.1 s after a signal. Level 1 opens on the weak
+ * signal and closes on the hiss; levels 2..9 are spread down to the strong
+ * signal. Open after 3 cycles (90 ms) at or below thr - 1 so that a dip of
+ * the hiss does not open it, close as soon as the noise reaches thr + 2.
+ * Called every rtx cycle (30 ms).
+ */
+static const uint8_t sqlThr[10] = { 0, 64, 60, 55, 49, 42, 35, 27, 19, 11 };
+
+/*
+ * 12.5 kHz FM: the AT1846S reads the noise ~11 dB lower (the TYT factory
+ * noise1_th, reg 0x48, is 62/60 at 25 kHz and 51/49 at 12.5 kHz), so the
+ * hiss sits near 55 and the 25 kHz table left the squelch open. Same levels
+ * scaled between the narrow hiss (~55) and a strong signal (~4). The
+ * decoder modes always run the chip at 25 kHz (radio_setOpmode).
+ */
+static const uint8_t sqlThrN[10] = { 0, 53, 50, 46, 41, 35, 29, 23, 16, 10 };
+
+uint8_t rtx_squelchThreshold(uint8_t level)
+{
+    if(level > 9) level = 9;
+    bool narrow = (rtxStatus.opMode == OPMODE_FM) && (rtxStatus.bandwidth == BW_12_5);
+    return narrow ? sqlThrN[level] : sqlThr[level];
+}
+
+bool rtx_squelchCheck(uint8_t level, bool open)
+{
+    static uint8_t quiet = 0;         // cycles at or under the open threshold
+
+    if(level == 0) return true;
+    int thr = rtx_squelchThreshold(level);
+
+    if(!open)
+    {
+        if(noise <= thr - 1)
+        {
+            if(++quiet >= 3)
+            {
+                quiet = 0;
+                return true;
+            }
+        }
+        else quiet = 0;
+        return false;
+    }
+
+    return (noise < thr + 2);
 }
 
 bool rtx_rxSquelchOpen()

@@ -16,6 +16,7 @@ openrtx_def = {}
 ##
 
 openrtx_def += {'FONT_UBUNTU_REGULAR': ''}
+openrtx_def += {'SARSAT_QUIET_DECODER': ''}   # no stdout chatter from the T.001 decoder
 # openrtx_def += {'FONT_FREE_SANS': ''}
 
 ##
@@ -44,6 +45,8 @@ openrtx_src = ['openrtx/src/core/state.c',
                'openrtx/src/core/gps.c',
                'openrtx/src/core/dsp.cpp',
                'openrtx/src/core/cps.c',
+               'openrtx/src/core/dcs.c',
+               'openrtx/src/core/afspec.c',
                'openrtx/src/core/crc.c',
                'openrtx/src/core/datetime.c',
                'openrtx/src/core/openrtx.c',
@@ -58,6 +61,36 @@ openrtx_src = ['openrtx/src/core/state.c',
                'openrtx/src/core/nvmem_access.c',
                'openrtx/src/rtx/rtx.cpp',
                'openrtx/src/rtx/OpMode_FM.cpp',
+               'openrtx/src/rtx/OpMode_Decoder.cpp',
+               'openrtx/src/rtx/OpMode_DMR.cpp',
+               'openrtx/src/protocols/SARSAT/audio_slicer.c',
+               'openrtx/src/protocols/SARSAT/dec406_v1g.c',
+               'openrtx/src/protocols/SARSAT/country_codes.c',
+               'openrtx/src/protocols/SARSAT/display_min.c',
+               'openrtx/src/protocols/SARSAT/sarsat_decoder.c',
+               'openrtx/src/protocols/SARSAT/sarsat_engine.c',
+               'openrtx/src/protocols/DMR/ambe.c',
+               'openrtx/src/protocols/DMR/dmr_rx.c',
+               'openrtx/src/protocols/DECODERS/declog.c',
+               'openrtx/src/protocols/DECODERS/ismscan.c',
+               'openrtx/src/protocols/DECODERS/decoders.c',
+               'openrtx/src/protocols/DECODERS/dec_sarsat.c',
+               'openrtx/src/protocols/DECODERS/dec_aprs.c',
+               'openrtx/src/protocols/DECODERS/dec_pocsag.c',
+               'openrtx/src/protocols/DECODERS/dec_sonde.c',
+               'openrtx/src/protocols/DECODERS/dec_ism.c',
+               'openrtx/src/protocols/DECODERS/dec_sstv.cpp',
+               'openrtx/src/protocols/DECODERS/aprs_rx.c',
+               'openrtx/src/protocols/DECODERS/aprs_parse.c',
+               'openrtx/src/protocols/DECODERS/pocsag.c',
+               'openrtx/src/protocols/DECODERS/ookpulse.c',
+               'openrtx/src/protocols/DECODERS/sonde_demod.c',
+               'openrtx/src/protocols/DECODERS/sonde_sync.c',
+               'openrtx/src/protocols/DECODERS/sonde_rs41.c',
+               'openrtx/src/protocols/DECODERS/sonde_m10.c',
+               'openrtx/src/protocols/DECODERS/sstv_decoder.cpp',
+               'openrtx/src/protocols/DECODERS/half_band_filter2.cpp',
+               'openrtx/src/protocols/DECODERS/cordic.cpp',
                'openrtx/src/rtx/OpMode_M17.cpp',
                'openrtx/src/protocols/M17/DSP.cpp',
                'openrtx/src/protocols/M17/Golay.cpp',
@@ -77,6 +110,12 @@ openrtx_inc = ['openrtx/include', 'platform']
 
 ui_src_default = ['openrtx/src/ui/default/ui.c',
                   'openrtx/src/ui/default/ui_main.c',
+                  'openrtx/src/ui/default/ui_sarsat.c',
+                  'openrtx/src/ui/default/ui_theme.c',
+                  'openrtx/src/ui/default/ui_font.c',
+                  'openrtx/src/ui/default/ui_aprs.c',
+                  'openrtx/src/ui/default/ui_v6.c',
+                  'openrtx/src/ui/default/ui_decoder.c',
                   'openrtx/src/ui/default/ui_menu.c',
                   'openrtx/src/ui/default/ui_strings.c']
 
@@ -440,6 +479,14 @@ md3x0_def += openrtx_def + stm32f405_def
 ##
 ## TYT MD-UV380
 ##
+# Sources without the M17 stack (DM-1701 and MD-UV380 / RT3S builds)
+openrtx_src_nom17 = []
+foreach f : openrtx_src
+  if not (f.contains('/M17/') or f.contains('OpMode_M17'))
+    openrtx_src_nom17 += f
+  endif
+endforeach
+
 mduv3x0_src = ['platform/drivers/CPS/cps_io_native_MDUV3x0.c',
                'platform/targets/MD-UV3x0/platform.c',
                'platform/targets/MD-UV3x0/hwconfig.c',
@@ -450,6 +497,9 @@ mduv3x0_src = ['platform/drivers/CPS/cps_io_native_MDUV3x0.c',
                'platform/drivers/backlight/backlight_MDx.c',
                'platform/drivers/chSelector/chSelector_UV3x0.c',
                'platform/drivers/audio/Cx000_dac.cpp',
+               'platform/drivers/audio/c6000_i2s.c',
+               'platform/drivers/baseband/c6000_irq.cpp',
+               'platform/drivers/baseband/c6000_vspi.c',
                'platform/drivers/baseband/radio_UV3x0.cpp',
                'platform/drivers/baseband/AT1846S_UV3x0.cpp',
                'platform/drivers/baseband/HR_C6000_UV3x0.cpp']
@@ -457,7 +507,8 @@ mduv3x0_src = ['platform/drivers/CPS/cps_io_native_MDUV3x0.c',
 mduv3x0_inc = ['platform/targets/MD-UV3x0']
 mduv3x0_def =  {'PLATFORM_MDUV3x0': '', 'timegm': 'mktime'}
 
-mduv3x0_src += openrtx_src + stm32f405_src + ui_src_default + mdx_src
+# MD-UV380 / RT3S: same firmware as the DM-1701, no M17
+mduv3x0_src += openrtx_src_nom17 + stm32f405_src + ui_src_default + mdx_src
 mduv3x0_inc += openrtx_inc + stm32f405_inc
 mduv3x0_def += openrtx_def + stm32f405_def
 
@@ -601,6 +652,9 @@ dm1701_src = ['platform/targets/DM-1701/platform.c',
               'platform/drivers/backlight/backlight_MDx.c',
               'platform/drivers/chSelector/chSelector_UV3x0.c',
               'platform/drivers/audio/Cx000_dac.cpp',
+              'platform/drivers/audio/c6000_i2s.c',
+              'platform/drivers/baseband/c6000_irq.cpp',
+              'platform/drivers/baseband/c6000_vspi.c',
               'platform/drivers/baseband/radio_UV3x0.cpp',
               'platform/drivers/baseband/AT1846S_UV3x0.cpp',
               'platform/drivers/baseband/HR_C6000_UV3x0.cpp']
@@ -608,7 +662,9 @@ dm1701_src = ['platform/targets/DM-1701/platform.c',
 dm1701_inc = ['platform/targets/DM-1701']
 dm1701_def = {'PLATFORM_DM1701': '', 'timegm': 'mktime'}
 
-dm1701_src += openrtx_src + stm32f405_src + ui_src_default + mdx_src
+# Core sources without the M17 stack: the OpMode and the protocol files are
+# dropped, the headers stay as rtx.cpp includes them (CONFIG_M17 undefined).
+dm1701_src += openrtx_src_nom17 + stm32f405_src + ui_src_default + mdx_src
 dm1701_inc += openrtx_inc + stm32f405_inc
 dm1701_def += openrtx_def + stm32f405_def
 

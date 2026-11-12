@@ -51,7 +51,7 @@ extern const struct Adc adc1;
 #define CONFIG_BAT_NCELLS 2
 
 /* Device supports M17 mode */
-#define CONFIG_M17
+#define CONFIG_SARSAT
 
 /* Microphone audio input */
 #define CONFIG_MIC_GAIN 32
@@ -76,8 +76,10 @@ extern const struct Adc adc1;
  * pin and its frequency has to be low (~250Hz) to not put too much overehad on
  * the processor due to timer ISR triggering at an high rate.
  *
- * #define CONFIG_SCREEN_BRIGHTNESS
+ * Enabled here (BLMax setting): 1 kHz PWM, i.e. 2000 short interrupts per
+ * second at the lowest priority, a negligible load, and no visible flicker.
  */
+#define CONFIG_SCREEN_BRIGHTNESS
 
 #ifdef __cplusplus
 }

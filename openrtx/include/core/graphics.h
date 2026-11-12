@@ -153,6 +153,11 @@ void gfx_setPixel(point_t pos, color_t color);
 void gfx_drawLine(point_t start, point_t end, color_t color);
 
 /**
+ * Copy an RGB565 image (row-major, w x h) into the framebuffer at pos.
+ */
+void gfx_drawImage565(point_t pos, uint16_t w, uint16_t h, const uint16_t *pix);
+
+/**
  * Draw a horizontal line with specified vertical position and width.
  * @param y: vertical position, in pixel coordinates.
  * @param height: line height, in pixel coordinates.

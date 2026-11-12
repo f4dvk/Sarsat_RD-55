@@ -98,8 +98,10 @@ typedef struct
             rxTone   : 7;   //< RX CTC/DCS tone index
     uint8_t txToneEn : 1,   //< TX CTC/DCS tone enable
             txTone   : 7;   //< TX CTC/DCS tone index
+    uint8_t rxDcs;          //< RX DCS: 0 off, 1..104 code N, 105..208 code I
+    uint8_t txDcs;          //< TX DCS: 0 off, 1..104 code N, 105..208 code I
 }
-__attribute__((packed)) fmInfo_t; // 2B
+__attribute__((packed)) fmInfo_t; // 4B, fits the 5B channel union
 
 
 

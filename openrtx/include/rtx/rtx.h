@@ -31,12 +31,26 @@ typedef struct
 
     uint32_t txPower;       /**< TX power, in mW               */
     uint8_t  sqlLevel;      /**< Squelch opening level         */
+    uint8_t  sarsatGain;    /**< SARSAT: RX audio gain of the AT1846S tap (0-15) */
+    uint8_t  rxAudioGain;   /**< FM: RX audio gain of the AT1846S, ahead of the HR_C6000 DAC (0-15) */
+    uint8_t  decoder;       /**< OPMODE_DECODER: decoder to run (enum decoderKind) */
+    uint8_t  aprsListen;    /**< FM: decode APRS in the background (144-148 MHz, v6) */
+    uint8_t  ismScan;       /**< ISM mode: scan the 433 MHz SRD band */
+    uint8_t  afSpectrum;    /**< FM: audio spectrum capture for the VFO screen */
+    uint8_t  aprsFlat;      /**< FM: flat RX audio, on an APRS frequency with background APRS */
+    int8_t   micGain;       /**< FM TX: mic gain over the TYT level, dB */
+    int8_t   rssiCalVhf;    /**< RSSI correction below 300 MHz, dB */
+    int8_t   rssiCalUhf;    /**< RSSI correction above 300 MHz, dB */
+    int16_t  freqCal;       /**< Frequency correction, 0.1 ppm */
 
     uint16_t rxToneEn : 1,  /**< RX CTC/DCS tone enable        */
              rxTone   : 15; /**< RX CTC/DCS tone               */
 
     uint16_t txToneEn : 1,  /**< TX CTC/DCS tone enable        */
              txTone   : 15; /**< TX CTC/DCS tone               */
+
+    uint8_t  rxDcs;         /**< RX DCS selection, 0 = off (see core/dcs.h) */
+    uint8_t  txDcs;         /**< TX DCS selection, 0 = off (see core/dcs.h) */
 
     bool     toneEn;
 
@@ -73,7 +87,8 @@ enum opmode
     OPMODE_NONE = 0,        /**< No opMode selected */
     OPMODE_FM   = 1,        /**< Analog FM          */
     OPMODE_DMR  = 2,        /**< DMR                */
-    OPMODE_M17  = 3         /**< M17                */
+    OPMODE_M17  = 3,        /**< M17                */
+    OPMODE_DECODER = 4      /**< Receive-only decoders (SARSAT, APRS, POCSAG, sondes, SSTV, ISM), see rtx/decoders.h */
 };
 
 /**
@@ -125,6 +140,27 @@ void rtx_task();
  * @return RSSI value in dBm.
  */
 rssi_t rtx_getRssi();
+
+/**
+ * Filtered noise level of the receiver (AT1846S register 0x1B, low byte):
+ * high on hiss, low under a carrier. Used by the squelch.
+ */
+uint8_t rtx_getNoise();
+
+/**
+ * v6 squelch decision (level 0 open, 1..9) with hysteresis.
+ *
+ * @param level: squelch level.
+ * @param open: current state.
+ * @return new state.
+ */
+bool rtx_squelchCheck(uint8_t level, bool open);
+
+/**
+ * Noise threshold of a squelch level (open at or below thr - 1, close at
+ * thr + 2).
+ */
+uint8_t rtx_squelchThreshold(uint8_t level);
 
 /**
  * Get current status of the RX squelch. This function is thread-safe and can

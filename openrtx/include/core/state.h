@@ -29,9 +29,16 @@ typedef struct {
     uint16_t v_bat;
     uint8_t charge;
     rssi_t rssi;
+    uint8_t noise;                // receiver noise, squelch measure
     uint8_t volume;
 
     uint8_t ui_screen;
+    uint8_t decoder;              // decoder mode to run (enum decoderKind)
+    bool    ism_scan;             // ISM mode: 433 MHz band scan running
+    bool    monitor;              // Side key MONITOR: squelch held open
+    bool    dmr_test;             // DMR RX test screen: VFO received in DMR
+    bool    dec_restore;          // a decoder mode retuned the channel...
+    freq_t  dec_rx, dec_tx;       // ...from these frequencies (what gets saved)
     uint8_t tuner_mode;
 
     uint16_t channel_index;

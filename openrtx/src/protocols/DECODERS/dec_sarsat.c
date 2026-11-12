@@ -1,0 +1,102 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * dec_sarsat.c -- SARSAT 406 MHz decoder plug-in: the sliding-window engine
+ * (protocols/SARSAT/sarsat_engine.h) and the report read by the SARSAT
+ * screen (rtx/sarsat_rx.h). Moved here unchanged from OpMode_SARSAT.
+ */
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include "interfaces/delays.h"
+#include "protocols/DECODERS/decoder.h"
+#include "protocols/SARSAT/sarsat_engine.h"
+#include "rtx/sarsat_rx.h"
+
+static pthread_mutex_t  reportMutex = PTHREAD_MUTEX_INITIALIZER;
+static sarsat_report_t  report;
+static sarsat_engine_t *engine    = NULL;
+static int16_t         *engineBuf = NULL;
+
+void sarsat_getReport(sarsat_report_t *out)
+{
+    pthread_mutex_lock(&reportMutex);
+    memcpy(out, &report, sizeof(sarsat_report_t));
+    pthread_mutex_unlock(&reportMutex);
+}
+
+uint32_t sarsat_getSeq(void)
+{
+    return report.seq;
+}
+
+static void publish(enum sarsat_event ev)
+{
+    pthread_mutex_lock(&reportMutex);
+    report.level    = engine->lvl;
+    report.nDecoded = engine->n_decoded;
+    report.nBchFail = engine->n_bchfail;
+    report.nNoSync  = engine->n_nosync;
+
+    if((ev == SARSAT_EV_DECODED) || (ev == SARSAT_EV_REPEAT))
+    {
+        const sarsat_result_t *r = &engine->result;
+        report.seq       = engine->result_seq;
+        report.repeat    = (ev == SARSAT_EV_REPEAT);
+        report.decodedAt = (uint32_t) getTick();
+        report.nLines    = (uint8_t) r->n_lines;
+        memcpy(report.lines, r->lines, sizeof(report.lines));
+        strncpy(report.hexId, r->hex_id, sizeof(report.hexId) - 1);
+        report.hexId[sizeof(report.hexId) - 1] = '\0';
+        report.bchFixed    = r->info.bch1_fixed + r->info.bch2_fixed;
+        report.hasPosition = r->info.has_position && !r->info.position_default;
+        report.isTest      = r->info.is_test_message;
+        report.protocol    = (uint8_t) r->info.protocol;
+        report.country     = r->info.country_code;
+    }
+    pthread_mutex_unlock(&reportMutex);
+}
+
+static void stop(void)
+{
+    free(engine);    engine    = NULL;
+    free(engineBuf); engineBuf = NULL;
+    pthread_mutex_lock(&reportMutex);
+    report.active = false;
+    pthread_mutex_unlock(&reportMutex);
+}
+
+static bool start(uint32_t rate)
+{
+    const int blen = SARSAT_ENGINE_BUF_SAMPLES(rate);
+    engine    = (sarsat_engine_t *) malloc(sizeof(sarsat_engine_t));
+    engineBuf = (int16_t *) malloc(blen * sizeof(int16_t));
+
+    pthread_mutex_lock(&reportMutex);
+    memset(&report, 0, sizeof(report));
+    pthread_mutex_unlock(&reportMutex);
+
+    if((engine == NULL) || (engineBuf == NULL))
+    {
+        stop();
+        pthread_mutex_lock(&reportMutex);
+        report.noMemory = true;
+        pthread_mutex_unlock(&reportMutex);
+        return false;
+    }
+
+    sarsat_engine_init(engine, engineBuf, blen, (int) rate);
+    pthread_mutex_lock(&reportMutex);
+    report.active = true;
+    pthread_mutex_unlock(&reportMutex);
+    return true;
+}
+
+static void feed(const int16_t *adc, size_t n)
+{
+    if(engine == NULL) return;
+    if(sarsat_engine_feed(engine, adc, (int) n))
+        publish(sarsat_engine_process(engine));
+}
+
+const decoder_t dec_sarsat = { "SARSAT", 16000, start, feed, stop };

@@ -1,3 +1,4 @@
+#include <string.h>
 /*
  * SPDX-FileCopyrightText: Copyright 2020-2026 OpenRTX Contributors
  * 
@@ -18,6 +19,7 @@ const uint16_t ctcss_tone[CTCSS_FREQ_NUM] =
 channel_t cps_getDefaultChannel()
 {
     channel_t channel;
+    memset(&channel, 0, sizeof(channel));
 
     #ifdef PLATFORM_MOD17
     channel.mode      = OPMODE_M17;

@@ -12,6 +12,15 @@
 #include "drivers/baseband/HR_C5000.h"
 #include "drivers/baseband/HR_C6000.h"
 
+/*
+ * Extra bits kept in HR_C6000 register 0xE2 when the DAC is switched on or
+ * off, set by the DMR test while it records the microphone through the codec:
+ * 0x08 microphone preamplifier, 0x04 anti-pop (the official DM-1701 firmware
+ * writes 0x0E in DMR). The volume knob rewrites 0xE2 at every change and
+ * would otherwise switch the preamplifier off.
+ */
+extern "C" { volatile uint8_t c6000_e2Mic = 0; }
+
 template <>
 void HR_Cx000< C5000_SpiOpModes >::setDacGain(int8_t gain)
 {
@@ -22,19 +31,38 @@ void HR_Cx000< C5000_SpiOpModes >::setDacGain(int8_t gain)
 template <>
 void HR_Cx000< C6000_SpiOpModes >::setDacGain(int8_t gain)
 {
-    // If gain is at minimum, just turn off DAC output and return
-    if(gain <= -31)
+    // Below the range: switch the DAC output off (volume knob at zero)
+    if(gain < -32)
     {
-        writeReg(C6000_SpiOpModes::CONFIG, 0xE2, 0x00);
+        writeReg(C6000_SpiOpModes::CONFIG, 0xE2, c6000_e2Mic);
         return;
     }
 
-    uint8_t value = 0x80 | (((uint8_t) gain) & 0x1F);
-    if(gain > 0)
-        value |= 0x40;
+    /*
+     * Register 0x37, mapped by ear on a DM-1701 (2026-11-11): bit 7 enables
+     * the volume stage, bits 5:0 are the gain as a 6-bit two's complement,
+     * -32 (0xA0, quietest) .. +31 (0x9F, loudest), 0x80 = 0 dB. Bit 6 has no
+     * known effect. The original code masked the gain on 5 bits and set bit
+     * 6 for positive values, which lost the sign bit: -30 came out as +2.
+     */
+    if(gain > 31) gain = 31;
+    uint8_t value = 0x80 | (((uint8_t) gain) & 0x3F);
 
     writeReg(C6000_SpiOpModes::CONFIG, 0x37, value);    // DAC gain
-    writeReg(C6000_SpiOpModes::CONFIG, 0xE2, 0x02);     // Enable DAC
+    writeReg(C6000_SpiOpModes::CONFIG, 0xE2, 0x02 | c6000_e2Mic);  // Enable DAC
+}
+
+template <>
+void HR_Cx000< C5000_SpiOpModes >::setDacVolumeRaw(uint8_t value)
+{
+    (void) value;
+}
+
+template <>
+void HR_Cx000< C6000_SpiOpModes >::setDacVolumeRaw(uint8_t value)
+{
+    writeReg(C6000_SpiOpModes::CONFIG, 0x37, value);
+    writeReg(C6000_SpiOpModes::CONFIG, 0xE2, 0x02 | c6000_e2Mic);
 }
 
 template <>

@@ -9,10 +9,20 @@
 #include "hwconfig.h"
 #include "drivers/baseband/AT1846S.h"
 
+/* register values after the soft reset, read once (USB trace of the DMR
+ * receiver) */
+extern "C" { uint16_t at1846s_bootRegs[128]; uint8_t at1846s_bootDone = 0; }
+
 void AT1846S::init()
 {
     i2c_writeReg16(0x30, 0x0001);   // Soft reset
     delayMs(160);
+
+    if(at1846s_bootDone == 0)
+    {
+        for(int r = 0; r < 128; r++) at1846s_bootRegs[r] = i2c_readReg16((uint8_t) r);
+        at1846s_bootDone = 1;
+    }
 
     i2c_writeReg16(0x30, 0x0004);   // Set pdn_reg (power down pin)
 
@@ -37,7 +47,7 @@ void AT1846S::init()
     i2c_writeReg16(0x55, 0x0081);
     i2c_writeReg16(0x56, 0x0B02);
     i2c_writeReg16(0x57, 0x1C00);
-    i2c_writeReg16(0x58, 0x9CDD);   // Bit 0  = 1: CTCSS LPF bandwidth to 250Hz
+    i2c_writeReg16(0x58, 0xBCDD);   // Bit 0  = 1: CTCSS LPF bandwidth to 250Hz
                                     // Bit 3  = 1: bypass CTCSS HPF
                                     // Bit 4  = 1: bypass CTCSS LPF
                                     // Bit 5  = 0: enable voice LPF
@@ -45,7 +55,7 @@ void AT1846S::init()
                                     // Bit 7  = 1: bypass pre/de-emphasis
                                     // Bit 11 = 1: bypass VOX HPF
                                     // Bit 12 = 1: bypass VOX LPF
-                                    // Bit 13 = 0: normal RSSI LPF bandwidth
+                                    // Bit 13 = 1: bypass RSSI LPF (see setOpMode)
     i2c_writeReg16(0x5A, 0x06DB);
     i2c_writeReg16(0x63, 0x16AD);
     i2c_writeReg16(0x67, 0x0628);   // Set DTMF C0 697Hz to ???
@@ -141,6 +151,35 @@ void AT1846S::setBandwidth(const AT1846S_BW band)
     reloadConfig();
 }
 
+void AT1846S::dmrRxProfile()
+{
+    i2c_writeReg16(0x15, 0x1100);   // IF tuning bits (12:9)
+    i2c_writeReg16(0x40, 0x0031);   // undocumented, low frequency audio
+    i2c_writeReg16(0x32, 0x4495);   // AGC target power
+    i2c_writeReg16(0x33, 0x45F5);   // AGC number
+    i2c_writeReg16(0x3F, 0x28D0);   // rssi3_th
+    i2c_writeReg16(0x3C, 0x0F1E);   // pk_det_th
+    i2c_writeReg16(0x3A, 0x00C2);   // modu_det_sel, no mic input
+    i2c_writeReg16(0x41, 0x4731);   // digital voice gain
+    i2c_writeReg16(0x42, 0x1036);   // vox shut threshold
+    i2c_writeReg16(0x43, 0x00BB);   // FM deviation
+    i2c_writeReg16(0x44, 0x06CC);   // internal volume 80 %
+    i2c_writeReg16(0x48, 0x1DB6);   // noise1_th
+    i2c_writeReg16(0x58, 0xBCFD);   // all filters off
+    i2c_writeReg16(0x62, 0x1425);   // modu_det_th
+    i2c_writeReg16(0x65, 0x2494);   // th_sif
+    i2c_writeReg16(0x66, 0xEB2E);   // rssi_comp and AFC range
+}
+
+void AT1846S::dmrRxProfileOfficial(const uint16_t reg58)
+{
+    i2c_writeReg16(0x33, 0x44A5);   // AGC number
+    i2c_writeReg16(0x3A, 0x00C3);   // modu_det_sel
+    i2c_writeReg16(0x40, 0x0031);   // undocumented, low frequency audio
+    i2c_writeReg16(0x44, 0x04FF);   // RX / TX gains
+    i2c_writeReg16(0x58, reg58);    // filters
+}
+
 void AT1846S::setOpMode(const AT1846S_OpMode mode)
 {
     if(mode == AT1846S_OpMode::DMR)
@@ -168,8 +207,15 @@ void AT1846S::setOpMode(const AT1846S_OpMode mode)
     }
     else
     {
-        // FM mode
-        i2c_writeReg16(0x58, 0x9C05);   // Bit 0  = 1: CTCSS LPF badwidth to 250Hz
+        // FM mode: restore the voice registers the DMR profile above changed
+        // (gains, filters), otherwise FM audio stays at the flat-profile
+        // levels after a SARSAT (or M17) session. Values are those of init().
+        i2c_writeReg16(0x33, 0x44A5);
+        i2c_writeReg16(0x41, 0x4122);
+        i2c_writeReg16(0x42, 0x1052);
+        i2c_writeReg16(0x43, 0x0100);
+        i2c_writeReg16(0x44, 0x07FF);
+        i2c_writeReg16(0x58, 0xBC05);   // Bit 0  = 1: CTCSS LPF badwidth to 250Hz
                                         // Bit 3  = 0: enable CTCSS HPF
                                         // Bit 4  = 0: enable CTCSS LPF
                                         // Bit 5  = 0: enable voice LPF
@@ -177,7 +223,12 @@ void AT1846S::setOpMode(const AT1846S_OpMode mode)
                                         // Bit 7  = 0: enable pre/de-emphasis
                                         // Bit 11 = 1: bypass VOX HPF
                                         // Bit 12 = 1: bypass VOX LPF
-                                        // Bit 13 = 0: normal RSSI LPF bandwidth
+                                        // Bit 13 = 1: bypass RSSI LPF, as the
+                                        // GD-77 and SA8x8 drivers do. With the
+                                        // chip filter on, the DM-1701 showed
+                                        // only ~7 dB for a 10 dB step (-110 ->
+                                        // -100 read -103) until a retune reset
+                                        // it. rtx.cpp averages the RSSI instead.
         i2c_writeReg16(0x40, 0x0030);
     }
 

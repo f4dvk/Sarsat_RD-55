@@ -8,6 +8,7 @@
 #define OPMODE_FM_H
 
 #include "core/audio_path.h"
+#include "core/audio_stream.h"
 #include "OpMode.hpp"
 
 /**
@@ -82,6 +83,21 @@ private:
     bool   enterRx;     ///< Flag for RX management.
     pathId rxAudioPath; ///< Audio path ID for RX
     pathId txAudioPath; ///< Audio path ID for TX
+
+    /*
+     * Background APRS (UV-K5 v6): on 144-148 MHz the receiver audio is also
+     * captured by the ADC and fed to the APRS decoder, frames go to declog.
+     */
+    void startCapture();
+    void stopCapture();
+    void startAprs();
+    void stopAprs();
+
+    pathId           aprsPath;  ///< RTX -> MCU capture path (APRS, spectrum)
+    streamId         aprsId;    ///< Capture stream
+    stream_sample_t *aprsBuf;   ///< Circular double buffer
+    size_t           aprsHalf;  ///< Samples in half of the buffer
+    bool             aprsRun;   ///< Decoder started
 };
 
 #endif /* OPMODE_FM_H */

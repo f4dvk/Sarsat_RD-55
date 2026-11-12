@@ -49,6 +49,37 @@ class AT1846S
 public:
 
     /**
+     * Official DM-1701 digital reception (0x08064634): register 0x30 bits
+     * 13:12 = 10 for a 12.5 kHz digital channel (0x6026, analog 12.5 kHz is
+     * 0x4026, 25 kHz 0x7026).
+     */
+    void dmrDigitalBand(const bool on)
+    {
+        maskSetRegister(0x30, 0x3000, on ? 0x2000 : 0x0000);
+    }
+
+    /**
+     * Register 0x05 of the official frequency setter (0x0806452A): 0x8643 up
+     * to 455 MHz, 0x8763 above; OpenRTX leaves the reset value 0x8763.
+     */
+    void setReg05(const uint16_t value)
+    {
+        i2c_writeReg16(0x05, value);
+    }
+
+    /** Raw register write (official DMR TX profile). */
+    void writeReg(const uint8_t reg, const uint16_t value)
+    {
+        i2c_writeReg16(reg, value);
+    }
+
+    /** Raw register read (USB trace of the DMR receiver). */
+    uint16_t readReg(const uint8_t reg)
+    {
+        return i2c_readReg16(reg);
+    }
+
+    /**
      * \return a reference to the instance of the AT1846S class (singleton).
      */
     static AT1846S& instance()
@@ -115,6 +146,21 @@ public:
      * @param mode: operating mode.
      */
     void setOpMode(const AT1846S_OpMode mode);
+
+    /**
+     * DMR reception profile of OpenGD77 (AT1846DMRSettings, GD-77: same
+     * AT1846S + HR_C6000 pair), applied after the 12.5 kHz bandwidth so that
+     * its thresholds and demodulator selection are not overwritten.
+     */
+    void dmrRxProfile();
+
+    /**
+     * Digital reception of the official DM-1701 firmware V02.06 (0x080645DC,
+     * 0x08064740, 0x08064CF4): the 12.5 kHz settings stay, then 0x33 = 44A5,
+     * 0x3A = 00C3, 0x40 = 0031 (low frequencies through), 0x44 = 04FF and
+     * 0x58 = 9CDD (or 9CCD), where OpenGD77 writes BCFD.
+     */
+    void dmrRxProfileOfficial(const uint16_t reg58);
 
     /**
      * Set the functional mode.
@@ -192,14 +238,46 @@ public:
     }
 
     /**
-     * Turn off both transmission CTCSS tone and reception CTCSS tone decoding.
+     * Enable DCS (CDCSS) with the given 23-bit code word, for transmission and
+     * reception detection at once: the AT1846S has one code register pair for
+     * both, the caller loads the RX word when receiving and the TX word when
+     * transmitting. Register sequence from OpenGD77 (trx.c, DCS support).
+     *
+     * @param word: 23-bit DCS code word (see core/dcs.h).
+     */
+    void enableDcs(const uint32_t word)
+    {
+        i2c_writeReg16(0x4A, 13440);                    // 134.4 Hz DCS bit clock
+        i2c_writeReg16(0x4D, 0x0000);
+        i2c_writeReg16(0x4B, (word >> 16) & 0x00FF);    // Code word, high bits
+        i2c_writeReg16(0x4C, word & 0xFFFF);            // Code word, low bits
+        maskSetRegister(0x3A, 0x001F, 0x0006);          // Enable DCS detection
+        maskSetRegister(0x4E, 0xC7C0, 0x0400);          // Enable DCS TX (cdcss_sel)
+    }
+
+    /**
+     * Check if the programmed DCS code is detected when in RX mode.
+     *
+     * @return true if the RX DCS code is being detected.
+     */
+    inline bool rxDcsDetected()
+    {
+        if((i2c_readReg16(0x3A) & 0x0006) == 0) return false;
+        uint16_t reg = i2c_readReg16(0x1C);
+        return ((reg & 0x00C4) != 0);
+    }
+
+    /**
+     * Turn off CTCSS and DCS, both transmission and reception decoding.
      */
     inline void disableCtcss()
     {
-        maskSetRegister(0x4E, 0x0600, 0x0000);  // Disable TX CTCSS
-        maskSetRegister(0x3A, 0x001F, 0x0000);  // Disable CTCSS freq. detection
+        maskSetRegister(0x4E, 0x0600, 0x0000);  // Disable TX CTCSS / DCS
+        maskSetRegister(0x3A, 0x001F, 0x0000);  // Disable CTCSS / DCS detection
         i2c_writeReg16(0x4A, 0x0000);           // Clear CTCSS1 frequency reg.
         i2c_writeReg16(0x4D, 0x0000);           // Clear CTCSS2 frequency reg.
+        i2c_writeReg16(0x4B, 0x0000);           // Clear DCS code word
+        i2c_writeReg16(0x4C, 0x0000);
     }
 
     /**
@@ -207,6 +285,13 @@ public:
      *
      * @return current RSSI in dBm.
      */
+    inline uint8_t readNoise()
+    {
+        // Noise level in the lower 8 bits of register 0x1B (OpenGD77
+        // trxReadRSSIAndNoise): low with a carrier, high on hiss.
+        return static_cast< uint8_t >(i2c_readReg16(0x1B) & 0xFF);
+    }
+
     inline int16_t readRSSI()
     {
         // RSSI value is contained in the upper 8 bits of register 0x1B.
@@ -262,6 +347,18 @@ public:
      * @param analogDacGain: "analog DAC gain" in AT1846S manual.
      * @param digitalGain: "digital voice gain" in AT1846S manual.
      */
+    /**
+     * FM only: RX audio without the de-emphasis and the voice high-pass (the
+     * voice low-pass stays, it is the anti-alias filter of the ADC tap), or
+     * back to the FM voice profile. Register 0x58, see setOpMode().
+     *
+     * @param flat: true for the flat RX audio (APRS frequencies).
+     */
+    inline void setFmFlat(const bool flat)
+    {
+        i2c_writeReg16(0x58, flat ? 0xBCC5 : 0xBC05);
+    }
+
     inline void setRxAudioGain(const uint8_t analogDacGain,
                                const uint8_t digitalGain)
     {

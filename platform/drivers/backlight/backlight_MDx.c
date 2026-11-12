@@ -9,7 +9,7 @@
 #include "hwconfig.h"
 #include "backlight.h"
 
-#if defined(PLATFORM_MDUV3x0) && defined(CONFIG_SCREEN_BRIGHTNESS)
+#if (defined(PLATFORM_MDUV3x0) || defined(PLATFORM_DM1701)) && defined(CONFIG_SCREEN_BRIGHTNESS)
 
 /*
  * Interrupt-based software PWM for backlight dimming on MD-UV3x0.
@@ -19,12 +19,22 @@
  * However, we provide a software-base backlight dimming for experimental purposes.
  */
 
+/* set while the DMR test samples the microphone (protocols/DMR/ambe.c) */
+extern volatile bool ambe_micActive;
+
 /* Name of interrupt handler is mangled for C++ compatibility */
 void _Z29TIM1_TRG_COM_TIM11_IRQHandlerv()
 {
+    /*
+     * Clear pin on compare match, except while transmitting: the LED current
+     * switched 2000 times a second was heard as a digital buzz in the TX
+     * audio (DM-1701, 2026-11-11), the backlight stays fully on in TX and
+     * while the DMR test records the microphone.
+     */
     if(TIM11->SR & TIM_SR_CC1IF)
     {
-        gpio_clearPin(LCD_BKLIGHT); /* Clear pin on compare match */
+        if(!platform_getPttStatus() && !ambe_micActive)
+            gpio_clearPin(LCD_BKLIGHT);
     }
 
     if(TIM11->SR & TIM_SR_UIF)
@@ -70,16 +80,16 @@ void backlight_init()
 
     #ifdef CONFIG_SCREEN_BRIGHTNESS
     /*
-     * Configure TIM11 for backlight PWM: Fpwm = 256Hz, 8 bit of resolution.
+     * Configure TIM11 for backlight PWM: Fpwm = 1kHz, 8 bit of resolution.
      * APB2 freq. is 84MHz but timer runs at twice this frequency, then:
-     * PSC = 2564 to have Ftick = 65.52kHz
-     * With ARR = 256, Fpwm is 256Hz;
+     * PSC = 656 to have Ftick = 256.1kHz
+     * With ARR = 256, Fpwm is 1kHz (no visible flicker).
      */
     RCC->APB2ENR |= RCC_APB2ENR_TIM11EN;
     __DSB();
 
     TIM11->ARR = 255;
-    TIM11->PSC = 2563;
+    TIM11->PSC = 655;
     TIM11->CNT = 0;
     TIM11->CR1   |= TIM_CR1_ARPE;
     TIM11->CCMR1 |= TIM_CCMR1_OC1M_2
@@ -132,8 +142,18 @@ void display_setBacklightLevel(uint8_t level)
     if(pwmLevel > 1)
     {
         #ifdef CONFIG_SCREEN_BRIGHTNESS
-        TIM11->CCR1 = pwmLevel;
-        TIM11->CR1 |= TIM_CR1_CEN;
+        if(pwmLevel >= 250)
+        {
+            /* full brightness: no PWM at all, nothing switching near the
+             * audio (TX buzz, impulses on the decoders' ADC input) */
+            TIM11->CR1 &= ~TIM_CR1_CEN;
+            gpio_setPin(LCD_BKLIGHT);
+        }
+        else
+        {
+            TIM11->CCR1 = pwmLevel;
+            TIM11->CR1 |= TIM_CR1_CEN;
+        }
         #else
         gpio_setPin(LCD_BKLIGHT);
         #endif

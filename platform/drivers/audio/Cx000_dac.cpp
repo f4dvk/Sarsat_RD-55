@@ -46,13 +46,25 @@ static struct streamCtx *stream;
 static pthread_mutex_t  mutex;
 static pthread_cond_t   wakeup_cond;
 
+/*
+ * "OpenMusic" is bit 1 of register 0x06: set and clear only that bit, the
+ * other ones hold the vocoder interface mode (0x21 in DMR, as the official
+ * firmware and OpenGD77, against 0x20 in FM).
+ */
+static void openMusic(bool on)
+{
+    uint8_t r = c6000->readCfgRegister(0x06);
+    r = on ? (uint8_t) (r | 0x02) : (uint8_t) (r & ~0x02);
+    c6000->writeCfgRegister(0x06, r);
+}
+
 static inline void stopStream()
 {
     funcMode = DAC_OFF;
     stream->running = 0;
 
     // Clear the "OpenMusic" bit
-    c6000->writeCfgRegister(0x06, 0x20);
+    openMusic(false);
 }
 
 void Cx000dac_init(HR_C6000 *device)
@@ -153,7 +165,7 @@ int Cx000dac_startBeep(const uint16_t freq)
     funcMode = DAC_BEEP;
 
     // Set the "OpenMusic" bit
-    c6000->writeCfgRegister(0x06, 0x22);
+    openMusic(true);
 
     return 0;
 }
@@ -165,7 +177,7 @@ void Cx000dac_stopBeep()
         return;
 
     // Clear the "OpenMusic" bit
-    c6000->writeCfgRegister(0x06, 0x20);
+    openMusic(false);
     funcMode = DAC_OFF;
 }
 
@@ -203,7 +215,7 @@ static int Cx000dac_start(const uint8_t instance, const void *config,
     }
 
     // Set the "OpenMusic" bit
-    c6000->writeCfgRegister(0x06, 0x22);
+    openMusic(true);
 
     // Audio stream mode takes over beep: switching to stream mode will start
     // the new stream as soon as the HR_Cx000 sample buffer is empty.

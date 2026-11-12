@@ -9,6 +9,7 @@
 #include "core/ui.h"
 #include "core/state.h"
 #include "core/threads.h"
+#include "rtx/decoders.h"
 #include "core/graphics.h"
 #include "interfaces/platform.h"
 #include "interfaces/delays.h"
@@ -45,8 +46,8 @@ void *ui_threadFunc(void *arg)
     ui_saveState();
     ui_updateGUI();
 
-    // Keep the splash screen for one second  before rendering the new UI screen
-    sleepFor(1u, 0u);
+    // Keep the splash screen 1.5 s before rendering the new UI screen
+    sleepFor(1u, 500u);
     gfx_render();
 
     while(state.devStatus != SHUTDOWN)
@@ -69,20 +70,60 @@ void *ui_threadFunc(void *arg)
         if(sync_rtx)
         {
             pthread_mutex_lock(&rtx_mutex);
-            rtx_cfg.opMode      = state.channel.mode;
+            rtx_cfg.opMode      = state.dmr_test ? OPMODE_DMR : state.channel.mode;
             rtx_cfg.bandwidth   = state.channel.bandwidth;
             rtx_cfg.rxFrequency = state.channel.rx_frequency;
             rtx_cfg.txFrequency = state.channel.tx_frequency;
             rtx_cfg.txPower     = state.channel.power;
-            rtx_cfg.sqlLevel    = state.settings.sqlLevel;
+            rtx_cfg.sqlLevel    = state.monitor ? 0 : state.settings.sqlLevel;
+            rtx_cfg.sarsatGain  = state.settings.sarsat_gain;
+            rtx_cfg.decoder     = state.decoder;
+            rtx_cfg.ismScan     = state.ism_scan && (state.channel.mode == OPMODE_DECODER) &&
+                                  (state.decoder == DEC_ISM);
+            // Background APRS like the UV-K5 v6: FM reception on 144-148 MHz
+            rtx_cfg.aprsListen  = (state.settings.aprs_fm_off == 0) &&
+                                  (state.channel.mode == OPMODE_FM) &&
+                                  (state.channel.rx_frequency >= 144000000) &&
+                                  (state.channel.rx_frequency <= 148000000);
+            // On an APRS frequency the AT1846S de-emphasis takes ~15-20 dB off
+            // the AFSK at the ADC tap (with a lowered Gain RX the packets were
+            // lost in the board noise): flat RX audio there, as the APRS mode
+            {
+                static const freq_t aprsFreqs[] = { 144800000, 144390000, 145175000,
+                                                    144640000, 144660000, 144575000,
+                                                    145825000 };
+                bool onAprs = false;
+                for(size_t k = 0; k < sizeof(aprsFreqs) / sizeof(aprsFreqs[0]); k++)
+                {
+                    freq_t f = state.channel.rx_frequency, a = aprsFreqs[k];
+                    if(((f > a) ? f - a : a - f) <= 6000) onAprs = true;
+                }
+                rtx_cfg.aprsFlat = rtx_cfg.aprsListen && onAprs;
+            }
+            // Audio spectrum of the VFO screen, squelch open or closed
+            rtx_cfg.afSpectrum  = (state.settings.afspec_off == 0) &&
+                                  (state.channel.mode == OPMODE_FM);
+            rtx_cfg.micGain     = state.settings.mic_gain;
+            rtx_cfg.rssiCalVhf  = state.settings.rssi_cal_vhf;
+            rtx_cfg.rssiCalUhf  = state.settings.rssi_cal_uhf;
+            rtx_cfg.freqCal     = state.settings.freq_cal;
+            rtx_cfg.rxAudioGain = 15 - ((state.settings.audio_atten > 15) ? 15
+                                         : state.settings.audio_atten);
             rtx_cfg.rxToneEn    = state.channel.fm.rxToneEn;
             rtx_cfg.rxTone      = ctcss_tone[state.channel.fm.rxTone];
             rtx_cfg.txToneEn    = state.channel.fm.txToneEn;
             rtx_cfg.txTone      = ctcss_tone[state.channel.fm.txTone];
+            // DCS only exists for FM channels (the union holds DMR data otherwise)
+            rtx_cfg.rxDcs       = (state.channel.mode == OPMODE_FM) ? state.channel.fm.rxDcs : 0;
+            rtx_cfg.txDcs       = (state.channel.mode == OPMODE_FM) ? state.channel.fm.txDcs : 0;
             rtx_cfg.toneEn      = state.tone_enabled;
 
             // Enable Tx if channel allows it and we are in UI main screen
-            rtx_cfg.txDisable = state.channel.rx_only || state.txDisable;
+            freq_t txf = state.channel.tx_frequency;
+            bool   ham = ((txf >= 144000000) && (txf <= 146000000)) ||
+                         ((txf >= 430000000) && (txf <= 440000000));
+            rtx_cfg.txDisable = state.channel.rx_only || state.txDisable ||
+                                (state.settings.tx_lock && !ham);
 
             // Copy new M17 CAN, source and destination addresses
             rtx_cfg.can = state.settings.m17_can;

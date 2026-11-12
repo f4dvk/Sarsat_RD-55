@@ -11,6 +11,7 @@
 #include "core/state.h"
 #include "core/graphics.h"
 #include "interfaces/keyboard.h"
+#include "core/input.h"
 #include <stdint.h>
 #include "core/event.h"
 #include "hwconfig.h"
@@ -52,6 +53,16 @@ enum uiScreen
     SETTINGS_FM,
     SETTINGS_ACCESSIBILITY,
     SETTINGS_RESET2DEFAULTS,
+    SETTINGS_SARSAT,
+    SETTINGS_AFGAIN,
+    MAIN_SARSAT,
+    SARSAT_NOUHF,
+    MODES_LAUNCHER,
+    MAIN_DECODER,
+    MENU_SQLMES,
+    MENU_BOOTNAME,
+    MENU_AMBE,
+    MENU_DMRRX,
     LOW_BAT
 };
 
@@ -68,6 +79,7 @@ enum menuItems
     M_BANK = 0,
     M_CHANNEL,
     M_CONTACTS,
+    M_SARSAT,
 #ifdef CONFIG_GPS
     M_GPS,
 #endif
@@ -90,8 +102,22 @@ enum settingsItems
     S_M17,
 #endif
     S_FM,
+    S_AFGAIN,
+    S_SARSAT,
     S_ACCESSIBILITY,
     S_RESET2DEFAULTS,
+};
+
+enum settingsSarsatItems
+{
+    SA_GAIN = 0,
+};
+
+enum settingsAfGainItems
+{
+    AG_ATTEN = 0,
+    AG_DACTEST,
+    AG_MEASURE,
 };
 
 enum backupRestoreItems
@@ -231,6 +257,45 @@ typedef struct ui_state_t
     freq_t new_offset;
     // Which state to return to when we exit menu
     uint8_t last_main_state;
+    /* SARSAT screen */
+    uint8_t   sarsat_view;        /* 0 = decoded text, 1 = audio level   */
+    uint8_t   sarsat_scroll;      /* first visible decoded line          */
+    uint8_t   sarsat_prev_mode;   /* opmode to restore on exit           */
+    uint32_t  sarsat_seq;         /* last decode sequence seen           */
+    long long sarsat_flash_until; /* header flash deadline (getTick ms)  */
+    /* v6 VFO frequency entry */
+    uint8_t   v6_digits[6];       /* digits typed so far (MHz.kHz, 6 max) */
+    uint8_t   v6_ndigits;
+    freq_t    v6_backup_rx;       /* frequencies before the entry         */
+    freq_t    v6_backup_tx;
+    bool      v6_backup_rxonly;
+    long long v6_last_digit;      /* getTick() of the last digit           */
+    /* v6 menu */
+    uint8_t   v6_cat;             /* selected category                    */
+    uint8_t   v6_item;            /* selected item in the category        */
+    uint8_t   v6_level;           /* 0 = categories, 1 = items            */
+    bool      v6_edit;            /* the selected item is being edited    */
+    int32_t   v6_val;             /* value being edited                   */
+    int32_t   v6_orig;            /* value before the edit (EXIT)         */
+    uint8_t   v6_num[8];          /* digit entry (TxOffs, DMR ID / TG)    */
+    uint8_t   v6_numlen;
+    bool      dmrDebug;           /* DMR screen: test details (key 0)     */
+    char      bn_buf[13];         /* boot name being edited               */
+    uint8_t   bn_cur;             /* cursor position                      */
+    uint8_t   bn_key;             /* multi-tap: last digit key + 1, 0 none */
+    uint8_t   bn_tap;             /* multi-tap: index in the key letters  */
+    long long bn_ts;              /* multi-tap: time of the last tap      */
+    /* decoder modes */
+    uint8_t   dec_kind;           /* enum decoderKind of the open mode    */
+    uint8_t   dec_cursor;         /* launcher cursor                      */
+    uint8_t   dec_scroll;         /* first visible entry                  */
+    uint8_t   dec_view;           /* 0 = list, 1 = level, 2 = detail      */
+    uint32_t  dec_seq;            /* last entry sequence seen             */
+    uint32_t  aprs_seq;           /* background APRS: last entry seen      */
+    long long aprs_pop_until;     /* APRS popup deadline (getTick), 0 = none */
+    freq_t    dec_prev_rx;        /* VFO before the mode retuned it       */
+    freq_t    dec_prev_tx;
+    bool      dec_retuned;
 #if defined(CONFIG_UI_NO_KEYBOARD)
     uint8_t macro_menu_selected;
 #endif // UI_NO_KEYBOARD
@@ -247,6 +312,8 @@ extern const char *settings_gps_items[];
 extern const char *settings_radio_items[];
 extern const char *settings_m17_items[];
 extern const char *settings_fm_items[];
+extern const char *settings_sarsat_items[];
+extern const char *settings_afgain_items[];
 extern const char * settings_accessibility_items[];
 extern const char *backup_restore_items[];
 extern const char *info_items[];
@@ -258,6 +325,8 @@ extern const uint8_t settings_gps_num;
 extern const uint8_t settings_radio_num;
 extern const uint8_t settings_m17_num;
 extern const uint8_t settings_fm_num;
+extern const uint8_t settings_sarsat_num;
+extern const uint8_t settings_afgain_num;
 extern const uint8_t settings_accessibility_num;
 extern const uint8_t backup_restore_num;
 extern const uint8_t info_num;
@@ -266,5 +335,76 @@ extern const color_t color_black;
 extern const color_t color_grey;
 extern const color_t color_white;
 extern const color_t yellow_fab413;
+extern const color_t color_green;
+extern const color_t color_red;
+extern const color_t color_cyan;
+extern const color_t color_orange;
+extern const color_t color_dkgrey;
+extern const color_t color_blue;
+
+/* ui_sarsat.c */
+void _ui_drawSarsat(ui_state_t *ui_state);
+void _ui_drawSarsatNoUhf(void);
+
+/* UV-K5 style status bar: title capsule, lock, battery */
+void _ui_drawStatusBar(const char *title, bool locked);
+
+/* v6 VFO frequency entry and menu (ui_v6.c) */
+void v6_inputStart(ui_state_t *ui, uint8_t digit, bool *sync_rtx);
+void v6_inputKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx);
+void v6_inputTick(ui_state_t *ui);
+void v6_menuOpen(ui_state_t *ui);
+void v6_menuKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx);
+void v6_menuDraw(ui_state_t *ui);
+void v6_updateVfoTx(void);
+void v6_drawSqlMes(ui_state_t *ui);
+void v6_drawAmbe(ui_state_t *ui);
+void v6_drawDmrRx(ui_state_t *ui);
+/* Boot name editor (Display -> BootNm): draw, keys; false when it closed */
+void v6_drawBootName(ui_state_t *ui);
+bool v6_bootNameKey(ui_state_t *ui, kbd_msg_t msg);
+
+/* ui.c services used by ui_v6.c */
+bool _ui_freqValid(freq_t freq);
+void _ui_openMode(uint8_t kind, bool *sync_rtx);
+void _ui_closeMode(bool *sync_rtx);
+
+/* decoder screens (ui_decoder.c) */
+typedef struct
+{
+    const char *name;      /* short name, status bar            */
+    const char *descr;     /* launcher description              */
+    uint32_t    lo, hi;    /* frequency range kept as is, Hz    */
+    uint32_t    def;       /* frequency set outside it, 0: none */
+}
+modeDef_t;
+const modeDef_t *_ui_modeDef(uint8_t kind);
+void _ui_drawLauncher(ui_state_t *ui);
+void _ui_drawDecoder(ui_state_t *ui);
+
+/* Background APRS popup times, s (settings.aprs_popup indexes it, 0 = 10 s
+ * so that older settings get the v6 default; 0 s = no popup) */
+#define APRS_POP_N 6
+extern const uint8_t aprsPopTimes[APRS_POP_N];
+
+/* Programmable side keys (UV-K5 style): slots F1 short / long, MONI short /
+ * long, F2 short / long; functions below, names for the menu */
+enum keyFn
+{
+    KF_NONE = 0, KF_MODES, KF_MACRO, KF_MONITOR, KF_POWER, KF_WN, KF_LOCK,
+    KF_SPECTRE, KF_VFOMR, KF_APRS, KF_SARSAT, KF_SCREEN, KF_BRIGHT, KF_VOICE,
+    KF_COUNT
+};
+#define KEY_SLOTS 6
+
+/* Boot screen name (MENU -> Display -> BootNm), "MULTIRX" when not set;
+ * out holds at least BOOTNAME_LEN + 1 chars. Drawn in AA_TITLE when it fits
+ * the width, else in the smaller AA_VAL. */
+#define BOOTNAME_LEN 12
+void ui_bootName(char *out);
+void ui_drawBootName(int16_t yBase, const char *name, int8_t cursor, bool blink);
+extern const char *const keyFnNames[KF_COUNT];
+uint8_t ui_keyFn(uint8_t slot);
+void    ui_setKeyFn(uint8_t slot, uint8_t fn);
 
 #endif /* UI_DEFAULT_H */

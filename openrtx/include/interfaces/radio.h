@@ -100,6 +100,22 @@ void radio_updateConfiguration();
 rssi_t radio_getRssi();
 
 /**
+ * Fast RX retune inside the current band, the configuration is unchanged
+ * (ISM scan). radio_updateConfiguration() goes back to the configured
+ * frequency.
+ *
+ * @param freq: frequency in Hz.
+ */
+void radio_tuneRx(freq_t freq);
+
+/**
+ * Get the receiver noise level (0 = clean signal, high = hiss).
+ *
+ * @return noise level, receiver units.
+ */
+uint8_t radio_getNoise();
+
+/**
  * Get the current operating status of the radio module.
  *
  * @return current operating status.

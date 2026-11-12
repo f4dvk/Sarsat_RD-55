@@ -34,7 +34,13 @@ bool flash_eraseSector(const uint8_t secNum);
  * @param data: data to be written.
  * @param len: data length.
  */
-void flash_write(const uint32_t address, const void *data, const size_t len);
+bool flash_write(const uint32_t address, const void *data, const size_t len);
+
+/**
+ * Error code of the last failed erase or write: FLASH_SR error bits, or
+ * 0xF0000001 (unlock failed), 0xF0000002 (read-back mismatch).
+ */
+uint32_t flash_lastError(void);
 
 #ifdef __cplusplus
 }

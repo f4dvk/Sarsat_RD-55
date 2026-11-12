@@ -35,6 +35,10 @@ static const uint8_t initSeq7[] = { 0x01, 0x04, 0xD5, 0xD7, 0xF7, 0x7F, 0xD7, 0x
 
 template class HR_Cx000 < C6000_SpiOpModes >;
 
+/* power-on register values, read once before the first init (USB trace of
+ * the DMR receiver: official state = these + the official writes) */
+extern "C" { uint8_t c6000_bootRegs[512]; uint8_t c6000_bootDone = 0; }
+
 template< class M >
 void HR_Cx000< M >::init()
 {
@@ -44,6 +48,16 @@ void HR_Cx000< M >::init()
     delayMs(10);
     gpio_clearPin(DMR_SLEEP);           // Exit from sleep pulling down DMR_SLEEP
     delayMs(10);
+
+    if(c6000_bootDone == 0)
+    {
+        for(int b = 0; b < 256; b += 32)
+        {
+            readBuf(M::CONFIG, (uint8_t) b, c6000_bootRegs + b, 32);
+            readBuf(M::AUX,    (uint8_t) b, c6000_bootRegs + 256 + b, 32);
+        }
+        c6000_bootDone = 1;
+    }
 
     writeReg(M::CONFIG, 0x0A, 0x80);    // Clock connected to crystal
     writeReg(M::CONFIG, 0x0B, 0x28);    // Set PLL M Register

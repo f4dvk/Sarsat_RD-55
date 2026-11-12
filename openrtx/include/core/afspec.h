@@ -1,0 +1,35 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * afspec.h -- audio spectrum of the FM receiver (discriminator audio, taken
+ * before the squelch so it runs with the squelch closed), computed in the
+ * rtx thread from the RTX->MCU capture, read by the VFO screen.
+ */
+#ifndef AFSPEC_H_INCLUDED
+#define AFSPEC_H_INCLUDED
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define AFSPEC_BARS   51        /* 3 FFT bins each: 0..~3.95 kHz at 13.2 kHz */
+
+/* rtx thread: a block of ADC samples (any DC offset) at the given rate */
+void afspec_feed(const int16_t *s, size_t n, uint32_t rate);
+
+/* rtx thread: capture stopped (TX, spectrum off) */
+void afspec_reset(void);
+
+/* UI: bar levels and peak marks, 0..255 (-60..-6 dBFS); false when no audio
+ * arrived for 0.5 s. hzPerBar: width of one bar. */
+bool afspec_get(uint8_t *bars, uint8_t *peaks, uint16_t *hzPerBar);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* AFSPEC_H_INCLUDED */
