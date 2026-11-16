@@ -40,12 +40,23 @@ bool rd55_nvmReady(void);
 #include <stddef.h>
 int rd55_flashRead(uint32_t address, void *data, size_t len);
 
+/*
+ * Text added to the APRS beacon (comment), kept in its own record next to
+ * the settings and saved with them. rd55_aprsText() never returns NULL.
+ */
+#define RD55_APRS_TEXT_LEN 20
+const char *rd55_aprsText(void);
+void rd55_aprsTextSet(const char *text);
+
 /* number of memory channels stored */
 #include <stdint.h>
 uint16_t cps_rd55_channelCount(void);
 
 /* transmit frequency of the APRS channel, Hz. From RAM: any thread. */
 uint32_t cps_rd55_aprsTxFreq(void);
+
+/* transmit power of the APRS channel, mW (channel_t power). From RAM. */
+uint32_t cps_rd55_aprsTxPower(void);
 
 /* receive frequency of the APRS channel, Hz. From RAM: any thread. */
 uint32_t cps_rd55_aprsRxFreq(void);

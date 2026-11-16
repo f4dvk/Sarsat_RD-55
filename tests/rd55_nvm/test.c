@@ -325,6 +325,21 @@ static int channelTests(void)
     reopen();
     CHECK(nvm_readSettings(&s2) == 0 && !memcmp(&s, &s2, sizeof(s)) && same(model, mcount), "I reglages et canaux relus identiques");
 
+    /* M: text of the APRS beacon, saved with the settings */
+    CHECK(rd55_aprsText()[0] == '\0', "M texte de balise vide au depart");
+    rd55_aprsTextSet("RD-55 PRO F4XXX/P");
+    CHECK(nvm_writeSettings(&s) == 0, "M texte enregistre par la sauvegarde des reglages");
+    reopen();
+    CHECK(!strcmp(rd55_aprsText(), "RD-55 PRO F4XXX/P"), "M texte relu identique apres redemarrage");
+    rd55_aprsTextSet("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    CHECK(strlen(rd55_aprsText()) == RD55_APRS_TEXT_LEN, "M texte trop long coupe a 20 caracteres");
+    rd55_aprsTextSet("");
+    nvm_writeSettingsAndVfos(&s, &c, &v);
+    reopen();
+    CHECK(rd55_aprsText()[0] == '\0' && nvm_readSettings(&s2) == 0 && !memcmp(&s, &s2, sizeof(s))
+          && same(model, mcount), "M texte efface, reglages et canaux intacts");
+    CHECK(nout == 0 && !outside(), "M rien hors de la fenetre");
+
     /* J: channel area holding foreign data */
     memcpy(mem, orig, FSZ);
     for(int i = 0; i < 300; i++) mem[EE1 + 0x2000 + i] = (uint8_t) (i * 13 + 5);

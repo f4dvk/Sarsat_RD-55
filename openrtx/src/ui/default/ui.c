@@ -1261,16 +1261,26 @@ void ui_drawBootName(int16_t yBase, const char *name, int8_t cursor, bool blink)
 {
     const int16_t W = SCREEN_W;
     aaFontId_t f = AA_TITLE;
+    /* the title font only has capitals, digits and - . /: anything else (the
+     * small letters of an APRS beacon text) goes to a complete font */
+    for(const char *q = name; *q != '\0'; q++)
+    {
+        char ch = *q;
+        bool title = (ch == ' ') || ((ch >= '-') && (ch <= '9')) || ((ch >= 'A') && (ch <= 'Z'));
+        if(!title) { f = AA_VAL; break; }
+    }
     if(aa_width(f, name) > W - 12) f = AA_VAL;
+    if(aa_width(f, name) > W - 12) f = AA_TXT;      /* long texts (APRS beacon text) */
     int16_t w = (int16_t) aa_width(f, name);
     int16_t x = (int16_t) ((W - w) / 2);
     aa_glow(f, x, yBase, th_rgb(240, 250, 255), th_rgb(0, 130, 190), name, 0);
 
     if((cursor >= 0) && blink)
     {
-        char pre[BOOTNAME_LEN + 1];
+        char pre[25];
         size_t n = strlen(name);
         size_t c = ((size_t) cursor < n) ? (size_t) cursor : n;
+        if(c > sizeof(pre) - 1) c = sizeof(pre) - 1;
         memcpy(pre, name, c);
         pre[c] = '\0';
         char one[2] = { (c < n) ? name[c] : 'A', '\0' };
@@ -1828,7 +1838,12 @@ static void _ui_keyFnRun(uint8_t fn, bool *sync_rtx)
             if(state.ui_screen == MAIN_VFO)
             {
                 state.vfo_channel = state.channel;
-                if(_ui_fsm_loadChannel(state.channel_index, sync_rtx) != -1)
+                int res = _ui_fsm_loadChannel(state.channel_index, sync_rtx);
+#ifdef PLATFORM_RD55
+                // no channel of the user (left): the APRS one
+                if(res == -1) res = _ui_fsm_loadChannel(RD55_APRS_POS, sync_rtx);
+#endif
+                if(res != -1)
                     state.ui_screen = MAIN_MEM;
             }
             else
@@ -2469,16 +2484,19 @@ void ui_updateFSM(bool *sync_rtx)
                         // Open the v6 category menu
                         v6_menuOpen(&ui_state);
                     }
+                    #ifdef PLATFORM_RD55
+                    // RD-55: EXIT only leaves the menus. On the main screen it
+                    // does nothing (any key lights the screen); VFO / MR has
+                    // its own key.
+                    else if(msg.keys & KEY_ESC)
+                    {
+                    }
+                    #else
                     else if(msg.keys & KEY_ESC)
                     {
                         // Save VFO channel
                         state.vfo_channel = state.channel;
                         int result = _ui_fsm_loadChannel(state.channel_index, sync_rtx);
-                        #ifdef PLATFORM_RD55
-                        // no channel of the user (left): the APRS one
-                        if(result == -1)
-                            result = _ui_fsm_loadChannel(RD55_APRS_POS, sync_rtx);
-                        #endif
                         // Read successful and channel is valid
                         if(result != -1)
                         {
@@ -2490,6 +2508,7 @@ void ui_updateFSM(bool *sync_rtx)
                                                    queueFlags);
                         }
                     }
+                    #endif
                     else if(msg.keys & KEY_HASH)
                     {
                         #ifdef CONFIG_M17
@@ -2637,6 +2656,12 @@ void ui_updateFSM(bool *sync_rtx)
                         // Open the v6 category menu
                         v6_menuOpen(&ui_state);
                     }
+                    #ifdef PLATFORM_RD55
+                    else if(msg.keys & KEY_ESC)
+                    {
+                        // RD-55: nothing, as on the VFO screen
+                    }
+                    #else
                     else if(msg.keys & KEY_ESC)
                     {
                         // Restore VFO channel
@@ -2646,6 +2671,7 @@ void ui_updateFSM(bool *sync_rtx)
                         // Switch to VFO screen
                         state.ui_screen = MAIN_VFO;
                     }
+                    #endif
                     else if(msg.keys & KEY_HASH)
                     {
                         // Only enter edit mode when using M17

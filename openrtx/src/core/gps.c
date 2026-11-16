@@ -85,6 +85,8 @@ void gps_task(const struct gpsDevice *dev)
                 gps_data.timestamp.month = frame.date.month;
                 gps_data.timestamp.year = frame.date.year;
                 gps_data.speed = KNOTS2KMH(minmea_toint(&frame.speed));
+                // course over ground, also given by VTG when the module sends it
+                gps_data.tmg_true = minmea_toint(&frame.course);
                 #ifdef CONFIG_RTC
                 if(frame.valid)
                     syncRtc(gps_data.timestamp);

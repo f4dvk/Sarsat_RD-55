@@ -33,6 +33,16 @@ extern const char        aprsSymCodes[APRS_SYM_N][2];    /* table, code */
 
 /* Beacon periods of the menu, minutes (settings aprs_beacon), 0 = off */
 #define APRS_BCN_N 7
+/* SmartBeaconing (RD-55, with its GPS): two more positions of the Beacon
+ * setting after the fixed periods, given to the rtx thread as these values
+ * of the period */
+#define APRS_BCN_SB_CAR   0xF1
+#define APRS_BCN_SB_FOOT  0xF2
+#ifdef PLATFORM_RD55
+#define APRS_BCN_COUNT (APRS_BCN_N + 2)
+#else
+#define APRS_BCN_COUNT APRS_BCN_N
+#endif
 extern const uint8_t aprsBeaconMin[APRS_BCN_N];
 
 /* Ask for one beacon now (FM mode only, ignored elsewhere). */

@@ -169,9 +169,17 @@ void state_init()
 
 static long long dirtySince = -1;
 
+/* What a platform keeps beside the settings and saves with them (RD-55: the
+ * text of the APRS beacon): a change there also asks for a save */
+__attribute__((weak)) uint16_t nvm_extraHash(void)
+{
+    return 0;
+}
+
 static uint16_t state_hash()
 {
     uint16_t h  = crc_ccitt(&state.settings, sizeof(settings_t));
+    h ^= (uint16_t) (nvm_extraHash() * 7u);
     h ^= crc_ccitt(&state.channel, sizeof(channel_t));
     h ^= (uint16_t) (crc_ccitt(&state.vfo_other, sizeof(vfoMem_t)) * 3u);
     h ^= (uint16_t) (crc_ccitt(&state.vfo_channel, sizeof(channel_t)) * 5u);

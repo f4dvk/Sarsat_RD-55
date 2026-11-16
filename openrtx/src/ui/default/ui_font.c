@@ -101,6 +101,13 @@ int16_t aa_glow(aaFontId_t id, int16_t x, int16_t y, color_t c, color_t glow,
                 const char *s, uint8_t fixed)
 {
     const aafont_t *f = aa_font(id);
+#ifdef CONFIG_FB_RGB332
+    /* One byte per pixel: the soft halo cannot fade, it shows as a coloured
+     * fringe around the glyphs (green around the frequency of the RD-55).
+     * Plain glyphs. */
+    (void) glow;
+    return draw(id, x, y, c, s, fixed, false, 255);
+#endif
     if(f->glowBits != NULL)
         draw(id, x, y, glow, s, fixed, true, 255);
     else

@@ -23,6 +23,7 @@
  */
 
 #ifdef PLATFORM_RD55
+#include "core/gps.h"
 #include "drivers/NVM/nvmem_RD55.h"
 #endif
 #include "interfaces/platform.h"
@@ -215,7 +216,15 @@ static void drawTop(const char *tab, bool locked)
 {
     /* band tinted with the band colour, fading to the right, bright line */
     color_t bc0 = bandColor();
+#ifdef CONFIG_FB_RGB332
+    /* plain background: the band colour stays on the line below and the tab */
+    {
+        point_t tp = {0, 0};
+        gfx_drawRect(tp, SCREEN_W, TOP_H, c_bg, true);
+    }
+#else
     th_hgrad(0, 0, SCREEN_W, TOP_H, mix(c_bg, bc0, 75), c_bg);
+#endif
     th_hgrad(0, TOP_H, SCREEN_W, 1, bc0, c_cyanDD);
     hline(70, TOP_H, 4, c_mag);
 
@@ -859,6 +868,22 @@ static void drawBottom(const char *hintL, const char *hintR)
     datetime_t t = utcToLocalTime(last_state.time, last_state.settings.utc_timezone);
     snprintf(clk, sizeof(clk), "%02d:%02d", t.hour, t.minute);
     aa_textR(AA_TINY, SCREEN_W - 3, BOT_Y, c_cyan, clk);
+#elif defined(PLATFORM_RD55) && defined(CONFIG_GPS)
+    /* GPS, bottom right (no clock on this radio): nothing when it is off,
+     * "GPS" in red while it searches, green with the satellites used once it
+     * has a fix */
+    if(last_state.settings.gps_enabled)
+    {
+        uint8_t q = last_state.gps_data.fix_quality;
+        if((q == FIX_QUALITY_NO_FIX) || (q == FIX_QUALITY_ESTIMATED))
+            aa_textR(AA_TINY, SCREEN_W - 3, BOT_Y, c_red, "GPS");
+        else
+        {
+            char g[10];
+            snprintf(g, sizeof(g), "GPS %u", last_state.gps_data.satellites_tracked);
+            aa_textR(AA_TINY, SCREEN_W - 3, BOT_Y, c_green, g);
+        }
+    }
 #endif
 }
 
@@ -925,7 +950,16 @@ static void drawAprsPopup(ui_state_t *ui)
     point_t p = {x, y};
     color_t fill = {4, 8, 22, 255};
     gfx_drawRect(p, (uint16_t) w, (uint16_t) h, fill, true);
+#ifdef CONFIG_FB_RGB332
+    /* one byte per pixel: the violet of the gradient has no blue left and
+     * came out dark red; a navy that the format holds exactly */
+    {
+        point_t hp = {x, y};
+        gfx_drawRect(hp, (uint16_t) w, 26, th_rgb(0, 0, 96), true);
+    }
+#else
     th_hgrad(x, y, w, 26, th_rgb(40, 8, 52), th_rgb(4, 20, 38));
+#endif
     brackets(x, y, (int16_t) (x + w - 1), (int16_t) (y + h - 1), 8, c_mag);
     hline((int16_t) (x + 8), y, (int16_t) (w - 16), c_magD);
     hline((int16_t) (x + 8), (int16_t) (y + h - 1), (int16_t) (w - 16), c_magD);

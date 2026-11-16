@@ -265,6 +265,8 @@ enum v6Item
     V_TONEHZ,                                     /* frequency of the 1750 key tone */
     V_APDIGI, V_APKISS,                           /* APRS digipeater, KISS TNC on USB */
     V_M_MARINE,                                   /* Marine mode: AIS, DSC, ATIS */
+    V_APTXT,                                      /* text added to the APRS beacon (RD-55) */
+    V_GPS, V_GPSINF,                              /* GPS receiver: on / off, information screen */
     V_CHSAVE, V_CHDEL, V_CHAPRS,                            /* memory channels made on the radio (RD-55) */
 };
 
@@ -395,6 +397,10 @@ static const v6item_t catAprs[]    =
     {"Call", V_APCALL},     {"SSID", V_APSSID},     {"Symbol", V_APSYM},
     {"Lat", V_APLAT},       {"Lon", V_APLON},       {"Path", V_APPATH},
     {"Digi", V_APDIGI},     {"KISS", V_APKISS},
+#ifdef PLATFORM_RD55
+    /* GPS: with a fix the beacon carries its position, Lat / Lon otherwise */
+    {"GPS", V_GPS},         {"GPSInf", V_GPSINF},   {"Text", V_APTXT},
+#endif
 };
 static const v6item_t catService[] =
 {
@@ -476,6 +482,8 @@ static color_t itemColor(uint8_t id)
         case V_APRSPOP:  return th_rgb( 90, 190, 255);
         case V_APRSBL:   return th_rgb(255, 225,  40);
         case V_SYSINF:   return th_rgb(150, 210, 255);
+        case V_GPS: case V_GPSINF: return th_rgb( 60, 255, 150);
+        case V_APTXT:    return th_rgb(255,  64, 200);
         case V_TIME:     return th_rgb(  0, 224, 255);
         case V_FRCALI:   return th_rgb(255, 176,   0);
         case V_DMRCAL:   return th_rgb(255, 150,  40);
@@ -580,6 +588,8 @@ static void itemIcon(uint8_t id, const uint32_t **a, const uint32_t **b)
         case V_DMRMODE:  *a = icon_banks_a;    *b = icon_banks_b;    break;
         case V_DMRRXTS:  *a = icon_rxctcs_a;   *b = icon_rxctcs_b;   break;
         case V_SYSINF:   *a = icon_sysinf_a;   *b = icon_sysinf_b;   break;
+        case V_GPS: case V_GPSINF: *a = icon_step_a; *b = icon_step_b; break;
+        case V_APTXT:    *a = icon_sysinf_a;   *b = icon_sysinf_b;   break;
         case V_TIME:     *a = icon_time_a;     *b = icon_time_b;     break;
         case V_RESET:    *a = icon_reset_a;    *b = icon_reset_b;    break;
         case V_FRCALI:   *a = icon_frcali_a;   *b = icon_frcali_b;   break;
@@ -610,6 +620,7 @@ static bool isAction(uint8_t id)
 {
     switch(id)
     {
+        case V_GPSINF: case V_APTXT:
         case V_CHLIST: case V_BANKS: case V_SYSINF: case V_TIME:
         case V_RESET: case V_ABOUT: case V_POTREG: case V_SQLMES: case V_BOOTNM:
         case V_AMBE: case V_APCALL: case V_APSEND:
@@ -687,6 +698,7 @@ static int32_t itemGet(uint8_t id)
         case V_BATCAL: return state.settings.bat_cal;
         case V_FLOCK:  return state.settings.tx_lock;
         case V_APRSFM: return state.settings.aprs_fm_off ? 0 : 1;
+        case V_GPS:    return state.settings.gps_enabled ? 1 : 0;
         case V_APRSPOP:return (state.settings.aprs_popup < APRS_POP_N) ? state.settings.aprs_popup : 0;
         case V_APRSBL: return state.settings.aprs_bl ? 1 : 0;
         case V_DMRID:  return (int32_t) dmr_cfgId(&state.settings);
@@ -723,7 +735,7 @@ static int32_t itemGet(uint8_t id)
         case V_APSYM:  return ((state.settings.aprs_cfg & 0x0F) < APRS_SYM_N)
                               ? (state.settings.aprs_cfg & 0x0F) : 0;
         case V_APPATH: return (state.settings.aprs_cfg >> 4) & 0x03;
-        case V_APBCN:  return (state.settings.aprs_beacon < APRS_BCN_N) ? state.settings.aprs_beacon : 0;
+        case V_APBCN:  return (state.settings.aprs_beacon < APRS_BCN_COUNT) ? state.settings.aprs_beacon : 0;
         case V_APLVL: case V_APCAL:
                        return ((state.settings.aprs_lvl >= 1) && (state.settings.aprs_lvl <= 15))
                               ? state.settings.aprs_lvl : APRS_LVL_DEF;
@@ -949,6 +961,9 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             state.settings.aprs_fm_off = v ? 0 : 1;
             *sync_rtx = true;
             break;
+        case V_GPS:
+            state.settings.gps_enabled = (v != 0);
+            break;
         case V_APRSPOP:
             state.settings.aprs_popup = (uint8_t) v;
             break;
@@ -1045,6 +1060,7 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
         case V_BATCAL: *lo = -100; *hi = 100; *wrap = false; break;   /* +-1.00 V */
         case V_FLOCK:  *hi = 1; break;
         case V_APRSFM: *hi = 1; break;
+        case V_GPS:    *hi = 1; break;
         case V_APRSPOP:*hi = APRS_POP_N - 1; break;
         case V_APRSBL: *hi = 1; break;
         case V_DMRID:  *hi = DMR_ID_MAX; *wrap = false; break;
@@ -1066,7 +1082,7 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
         case V_APLON:  *lo = -1080000; *hi = 1080000; *wrap = false; break;
         case V_APSYM:  *hi = APRS_SYM_N - 1; break;
         case V_APPATH: *hi = APRS_PATH_COUNT - 1; break;
-        case V_APBCN:  *hi = APRS_BCN_N - 1; break;
+        case V_APBCN:  *hi = APRS_BCN_COUNT - 1; break;
         case V_APLVL: case V_APCAL: *lo = 1; *hi = 15; *wrap = false; break;
         default:       *hi = 0; break;
     }
@@ -1236,6 +1252,20 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
         case V_APRSFM:
             snprintf(buf, len, "%s", v ? "ON" : "OFF");
             break;
+        case V_GPS:
+            /* on: the fix and the satellites used, as soon as there are some */
+            if(!v) snprintf(buf, len, "OFF");
+            else if(last_state.gps_data.fix_quality == 0) snprintf(buf, len, "no fix");
+            else snprintf(buf, len, "fix %u sat", last_state.gps_data.satellites_tracked);
+            break;
+        case V_GPSINF:
+            snprintf(buf, len, "%s", last_state.settings.gps_enabled ? "view" : "GPS off");
+            break;
+#ifdef PLATFORM_RD55
+        case V_APTXT:
+            snprintf(buf, len, "%s", (rd55_aprsText()[0] != '\0') ? rd55_aprsText() : "none");
+            break;
+#endif
         case V_APRSBL:
             snprintf(buf, len, "%s", v ? "RX" : "FRAME");
             break;
@@ -1293,6 +1323,12 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
         }
         case V_APBCN:
         {
+            /* after the fixed periods: SmartBeaconing, car and on foot */
+            if(v >= APRS_BCN_N)
+            {
+                snprintf(buf, len, "%s", (v == APRS_BCN_N) ? "SB car" : "SB foot");
+                break;
+            }
             uint8_t m = aprsBeaconMin[(v >= 0 && v < APRS_BCN_N) ? v : 0];
             if(m == 0) snprintf(buf, len, "OFF");
             else       snprintf(buf, len, "%u min", m);
@@ -1435,6 +1471,7 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
             ui->bn_key  = 0;
             ui->bn_call = false;
             ui->bn_chan = true;
+            ui->bn_text = false;
             state.ui_screen = MENU_BOOTNAME;
             break;
         case V_CHDEL:
@@ -1444,6 +1481,9 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
         case V_CHLIST: state.ui_screen = MENU_CHANNEL; break;
         case V_BANKS:  state.ui_screen = MENU_BANK;    break;
         case V_SYSINF: state.ui_screen = MENU_INFO;    break;
+#ifdef CONFIG_GPS
+        case V_GPSINF: state.ui_screen = MENU_GPS;     break;
+#endif
 #ifdef CONFIG_RTC
         case V_TIME:   state.ui_screen = SETTINGS_TIMEDATE; break;
 #endif
@@ -1458,8 +1498,22 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
             ui->bn_key = 0;
             ui->bn_call = false;
             ui->bn_chan = false;
+            ui->bn_text = false;
             state.ui_screen = MENU_BOOTNAME;
             break;
+#ifdef PLATFORM_RD55
+        case V_APTXT:
+            /* the text of the beacon in the boot name editor */
+            snprintf(ui->bn_buf, sizeof(ui->bn_buf), "%.*s", RD55_APRS_TEXT_LEN, rd55_aprsText());
+            ui->bn_cur = (uint8_t) strlen(ui->bn_buf);
+            if(ui->bn_cur >= RD55_APRS_TEXT_LEN) ui->bn_cur = RD55_APRS_TEXT_LEN - 1;
+            ui->bn_key  = 0;
+            ui->bn_call = false;
+            ui->bn_chan = false;
+            ui->bn_text = true;
+            state.ui_screen = MENU_BOOTNAME;
+            break;
+#endif
         case V_APCALL:
             /* the callsign in the boot name editor, 6 characters */
             snprintf(ui->bn_buf, sizeof(ui->bn_buf), "%.6s", state.settings.callsign);
@@ -1469,6 +1523,7 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
             ui->bn_key = 0;
             ui->bn_call = true;
             ui->bn_chan = false;
+            ui->bn_text = false;
             state.ui_screen = MENU_BOOTNAME;
             break;
         case V_APSEND:
@@ -1870,7 +1925,12 @@ void v6_menuDraw(ui_state_t *ui)
         snprintf(pos, sizeof(pos), "%s", pl[cur & 0x03]);
     }
     else if(sid == V_APBCN)
+#ifdef PLATFORM_RD55
+        snprintf(pos, sizeof(pos), (cur >= APRS_BCN_N) ? "by speed and turns (GPS)"
+                                   : cur ? "sent on the APRS channel" : "beacon by hand only");
+#else
         snprintf(pos, sizeof(pos), cur ? "beacon on APRS freq. only" : "beacon by hand only");
+#endif
     else if(isPwrItem(sid))
     {
 #ifdef PLATFORM_RD55
@@ -1884,6 +1944,16 @@ void v6_menuDraw(ui_state_t *ui)
         else if(aprstx_calOn())     snprintf(pos, sizeof(pos), "%s %s ON AIR  ^v trim", b, w);
         else                        snprintf(pos, sizeof(pos), "carrier off (60 s/no TX)");
     }
+#ifdef PLATFORM_RD55
+    else if(sid == V_CHAPRS)
+    {
+        /* the tile only has room for the frequency: the power of the APRS
+         * frames is given here */
+        uint32_t pw = cps_rd55_aprsTxPower();
+        snprintf(pos, sizeof(pos), "APRS TX power: %s",
+                 (pw >= 4000) ? "H 10W" : (pw >= 2000) ? "M 5W" : "L 2W");
+    }
+#endif
     else if(sid == V_APDIGI)
         snprintf(pos, sizeof(pos), cur ? "repeats on 144-148 FM" : "digipeater off");
     else if(sid == V_APKISS)
@@ -2523,8 +2593,21 @@ static const char *const bnKeys[10] =
 };
 static const char bnAll[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-./";
 
+/* Text of the APRS beacon (RD-55): capitals then small letters on each key,
+ * more punctuation on 1 */
+static const char *const bnKeysText[10] =
+{
+    " 0", "-./1,:!?@+", "ABCabc2", "DEFdef3", "GHIghi4", "JKLjkl5", "MNOmno6",
+    "PQRSpqrs7", "TUVtuv8", "WXYZwxyz9"
+};
+static const char bnAllText[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                                "0123456789-./,:!?@+";
+
 static uint8_t bnMax(const ui_state_t *ui)
 {
+#ifdef PLATFORM_RD55
+    if(ui->bn_text) return RD55_APRS_TEXT_LEN;
+#endif
     return ui->bn_call ? CALL_LEN : BOOTNAME_LEN;
 }
 
@@ -2552,6 +2635,17 @@ bool v6_bootNameKey(ui_state_t *ui, kbd_msg_t msg)
     if((msg.keys & KEY_ENTER) && ui->bn_chan)
     {
         chanSave(ui);
+        return false;
+    }
+    if((msg.keys & KEY_ENTER) && ui->bn_text)
+    {
+        /* text of the APRS beacon, without the spaces around it */
+        size_t m = strlen(ui->bn_buf), s0 = 0;
+        while((m > 0) && (ui->bn_buf[m - 1] == ' ')) m--;
+        while((s0 < m) && (ui->bn_buf[s0] == ' ')) s0++;
+        ui->bn_buf[m] = '\0';
+        rd55_aprsTextSet(ui->bn_buf + s0);
+        ui->bn_text = false;
         return false;
     }
 #endif
@@ -2585,7 +2679,7 @@ bool v6_bootNameKey(ui_state_t *ui, kbd_msg_t msg)
     if(input_isNumberPressed(msg) && !msg.long_press)
     {
         uint8_t k = input_getPressedNumber(msg);
-        const char *set = bnKeys[k];
+        const char *set = ui->bn_text ? bnKeysText[k] : bnKeys[k];
         bool again = (ui->bn_key == k + 1) && ((now - ui->bn_ts) < 1000);
         if(again)
             ui->bn_tap = (uint8_t) ((ui->bn_tap + 1) % strlen(set));
@@ -2607,12 +2701,13 @@ bool v6_bootNameKey(ui_state_t *ui, kbd_msg_t msg)
     {
         int dir = (msg.keys & (KEY_UP | KNOB_LEFT)) ? 1 : -1;
         char c = (ui->bn_cur < n) ? ui->bn_buf[ui->bn_cur] : ' ';
-        const char *p = strchr(bnAll, c);
-        int i = p ? (int) (p - bnAll) : 0;
-        int na = (int) strlen(bnAll);
+        const char *all = ui->bn_text ? bnAllText : bnAll;
+        const char *p = strchr(all, c);
+        int i = p ? (int) (p - all) : 0;
+        int na = (int) strlen(all);
         i = (i + dir + na) % na;
         if((ui->bn_cur >= n) && (i == 0)) i = (dir > 0) ? 1 : na - 1;   /* not a space at the end */
-        bnSet(ui, bnAll[i]);
+        bnSet(ui, all[i]);
     }
     else if(msg.keys & KEY_HASH)
     {
@@ -2635,7 +2730,7 @@ void v6_drawBootName(ui_state_t *ui)
 {
     gfx_clearScreen();
     th_setColor(th_catColor(3));
-    th_statusBar(ui->bn_chan ? "CHANNEL" : (ui->bn_call ? "CALL" : "NAME"), false);
+    th_statusBar(ui->bn_text ? "TEXT" : (ui->bn_chan ? "CHANNEL" : (ui->bn_call ? "CALL" : "NAME")), false);
 
     int16_t y = TH_STATUS_H + 6;
     th_panel_(4, y, SCREEN_W - 8, 46, th_panel, th_color(), true);
@@ -2645,7 +2740,8 @@ void v6_drawBootName(ui_state_t *ui)
     else
     {
         th_textC(SCREEN_W / 2, y + 22, FONT_SIZE_6PT, th_dim,
-                 ui->bn_chan ? "empty: frequency" : (ui->bn_call ? "empty: no APRS TX" : "empty: MULTIRX"));
+                 ui->bn_text ? "empty: no text"
+                 : (ui->bn_chan ? "empty: frequency" : (ui->bn_call ? "empty: no APRS TX" : "empty: MULTIRX")));
         if(blink)
         {
             point_t p = {SCREEN_W / 2 - 6, (int16_t) (y + 34)};

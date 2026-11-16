@@ -775,6 +775,8 @@ rd55_src = ['platform/targets/RD-55/platform.c',
             'platform/drivers/audio/audio_RD55.c',
             'platform/drivers/audio/adc_stream_RD55.cpp',
             'platform/drivers/audio/dac_stream_RD55.cpp',
+            'platform/drivers/GPS/gps_RD55.c',
+            'platform/drivers/GPS/nmea_rbuf.c',
             'platform/drivers/baseband/radio_RD55.c']
 rd55_inc = ['platform/targets/RD-55']
 rd55_def = {'PLATFORM_RD55': '', 'timegm': 'mktime'}

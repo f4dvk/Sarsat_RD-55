@@ -38,6 +38,10 @@ enum AdcChannel
  * and heap overflows there. */
 /* #define RD55_TRACE */
 
+/* GPS receiver on USART2, see platform/drivers/GPS/gps_RD55.c */
+#define CONFIG_GPS
+#define CONFIG_NMEA_RBUF_SIZE 128
+
 /* Battery type */
 #define CONFIG_BAT_LIION
 #define CONFIG_BAT_NCELLS 2

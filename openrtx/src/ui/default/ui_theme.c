@@ -262,6 +262,18 @@ color_t th_hue(uint16_t h)
 void th_hgrad(int16_t x, int16_t y, uint16_t w, uint16_t h, color_t a, color_t b)
 {
     if(w == 0) return;
+#ifdef CONFIG_FB_RGB332
+    /* One byte per pixel: a filled gradient between two dark tints comes out
+     * as a few steps of unrelated hues (a green block in the top bar of the
+     * RD-55). Flat, in the first colour; the one pixel lines keep their
+     * gradient, bright enough to step cleanly. */
+    if(h > 1)
+    {
+        point_t p = {x, y};
+        gfx_drawRect(p, w, h, a, true);
+        return;
+    }
+#endif
     for(uint16_t i = 0; i < w; i++)
     {
         uint8_t k = (w > 1) ? (uint8_t) ((i * 255u) / (w - 1)) : 0;

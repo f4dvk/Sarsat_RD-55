@@ -19,6 +19,7 @@
 #include "protocols/DECODERS/aprs_tx.h"
 #include "protocols/DECODERS/aprs_digi.h"
 #include "core/state.h"
+#include "core/gps.h"
 #ifdef PLATFORM_RD55
 #include "drivers/NVM/nvmem_RD55.h"
 #endif
@@ -127,6 +128,53 @@ const char aprsSymCodes[APRS_SYM_N][2] =
     {'/', 'v'}, {'/', 'Y'}, {'/', 'y'}, {'/', '#'}, {'/', '/'}, {'/', '.'}
 };
 const uint8_t aprsBeaconMin[APRS_BCN_N] = {0, 1, 2, 5, 10, 30, 60};
+
+#ifdef PLATFORM_RD55
+/*
+ * SmartBeaconing (HamHUD), as in the Sarsat UV-K5 / RP2040 firmware: the
+ * beacon rate follows the GPS speed, and a change of course sends one more
+ * ("corner pegging"). Profiles: low and high speed km/h, slow and fast rate
+ * s, turn angle deg, turn slope, minimum time between two turn beacons s.
+ * Without a GPS fix the beacon falls back to the slow rate, fixed.
+ */
+static const uint16_t sbProf[2][7] = {
+    { 5, 90, 1200, 30, 25, 255, 25 },       // car
+    { 2,  8,  600, 90, 35,  80, 45 },       // on foot
+};
+static long long sbLast    = 0;             // last beacon decided
+static int16_t   sbCourse  = 0;             // course at that beacon
+static long long sbFirstAt = 0;             // first beacon after the setting or the start
+static long long sbHold    = 0;             // not before, after a busy channel
+static bool      sbPending = false;         // a beacon is due, waiting for the channel
+
+static bool sbLiveFix()
+{
+    return state.settings.gps_enabled &&
+           (state.gps_data.fix_quality != FIX_QUALITY_NO_FIX) &&
+           (state.gps_data.fix_quality != FIX_QUALITY_ESTIMATED);
+}
+
+static bool sbDue(const uint16_t *p, long long now)
+{
+    uint32_t v   = state.gps_data.speed;
+    uint32_t sec = (uint32_t) ((now - sbLast) / 1000);
+    int16_t  crs = state.gps_data.tmg_true;
+
+    uint32_t rate = (v <= p[0]) ? p[2] : (v >= p[1]) ? p[3] : ((uint32_t) p[3] * p[1]) / v;
+    bool due = (sec >= rate);
+
+    if(!due && (v > p[0]) && (sec >= p[6]))
+    {
+        int16_t dc = (int16_t) (crs - sbCourse);
+        if(dc < -180) dc += 360; else if(dc > 180) dc -= 360;
+        if(dc < 0) dc = (int16_t) -dc;
+        if(dc >= (int16_t) (p[4] + p[5] / v)) due = true;
+    }
+
+    if(due) { sbLast = now; sbCourse = crs; }
+    return due;
+}
+#endif
 
 static volatile bool    aprsTxReq   = false;
 static volatile uint8_t aprsTxState = APRSTX_IDLE;
@@ -323,12 +371,35 @@ bool OpMode_FM::startAprsTx(rtxStatus_t *const status)
     strncpy(b.call, state.settings.callsign, sizeof(b.call) - 1);
     b.ssid = aprs_cfgSsid(&state.settings);
     bool posOk = aprs_cfgPos(&state.settings, &b.lat_cm, &b.lon_cm);
+#ifdef PLATFORM_RD55
+    // GPS on with a fix: its position, in place of the one entered by hand.
+    // gps_data is in millionths of a degree, the frame wants 0.01 minute.
+    if(state.settings.gps_enabled &&
+       (state.gps_data.fix_quality != FIX_QUALITY_NO_FIX) &&
+       (state.gps_data.fix_quality != FIX_QUALITY_ESTIMATED))
+    {
+        int32_t la = state.gps_data.latitude, lo = state.gps_data.longitude;
+        if((la != 0) || (lo != 0))
+        {
+            b.lat_cm = (la / 500) * 3 + ((la % 500) * 3) / 500;
+            b.lon_cm = (lo / 500) * 3 + ((lo % 500) * 3) / 500;
+            posOk    = true;
+        }
+    }
+#endif
     uint8_t sym = state.settings.aprs_cfg & 0x0F;
     if(sym >= APRS_SYM_N) sym = 0;
     b.sym_table = aprsSymCodes[sym][0];
     b.sym_code  = aprsSymCodes[sym][1];
     b.path      = (state.settings.aprs_cfg >> 4) & 0x03;
     b.comment   = NULL;
+#ifdef PLATFORM_RD55
+    // text entered in the APRS menu, copied: the UI may change it meanwhile
+    static char btext[RD55_APRS_TEXT_LEN + 1];
+    strncpy(btext, rd55_aprsText(), RD55_APRS_TEXT_LEN);
+    btext[RD55_APRS_TEXT_LEN] = '\0';
+    if(btext[0] != '\0') b.comment = btext;
+#endif
 
     // a repeated frame or one from the KISS client goes first, as it is
     const uint8_t *frame = aprsTxFrame;
@@ -397,6 +468,7 @@ static void keyAprsTx(rtxStatus_t *const status, uint32_t mW, bool tone)
     {
         status->txFrequency = cps_rd55_aprsTxFreq();
         status->txToneEn    = 0;
+        status->txPower     = cps_rd55_aprsTxPower();   // restored below with pwr
     }
 #endif
     radio_enableTx();
@@ -866,8 +938,39 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
         {
             beaconMin  = status->aprsBeacon;
             beaconNext = beaconMin ? now + APRS_FIRST_MS : 0;
+#ifdef PLATFORM_RD55
+            sbFirstAt  = now + APRS_FIRST_MS;
+            sbPending  = false;
+            sbHold     = 0;
+#endif
         }
         bool due = (beaconNext != 0) && (now >= beaconNext);
+        long long period = (long long) beaconMin * 60000;
+#ifdef PLATFORM_RD55
+        bool sbLive = false;
+        if(beaconMin >= APRS_BCN_SB_CAR)
+        {
+            const uint16_t *p = sbProf[(beaconMin == APRS_BCN_SB_FOOT) ? 1 : 0];
+            period = (long long) p[2] * 1000;       // no fix: the slow rate
+            sbLive = sbLiveFix();
+            if(sbLive)
+            {
+                if(!sbPending)
+                {
+                    if((sbFirstAt != 0) && (now >= sbFirstAt))
+                    {
+                        // first one with a fix, then by speed and course
+                        sbFirstAt = 0;
+                        sbLast    = now;
+                        sbCourse  = state.gps_data.tmg_true;
+                        sbPending = true;
+                    }
+                    else if((sbFirstAt == 0) && sbDue(p, now)) sbPending = true;
+                }
+                due = sbPending && (now >= sbHold);
+            }
+        }
+#endif
 
         // digipeater and KISS TNC, where the background decoder runs
         aprsDigiMode = status->aprsDigi;
@@ -909,14 +1012,15 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
                 busy = peekBusy;
             }
 #endif
-            long long period = (long long) beaconMin * 60000;
-
             if(status->aprsTxOk == 0)
             {
                 if(manual) aprsTxState = APRSTX_NOTX;
                 aprsTxReq = false;
                 aprsQLen  = 0;
                 if(beaconMin) beaconNext = now + period;
+#ifdef PLATFORM_RD55
+                sbPending = false;
+#endif
             }
             else if(busy)
             {
@@ -931,6 +1035,9 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
                     {
                         aprsTxReq = false;
                         if(beaconMin) beaconNext = now + APRS_RETRY_MS;
+#ifdef PLATFORM_RD55
+                        sbHold = now + APRS_RETRY_MS;       // still due, tried again later
+#endif
                     }
                 }
             }
@@ -941,6 +1048,12 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
                 {
                     aprsTxReq = false;
                     if(beaconMin) beaconNext = now + period;
+#ifdef PLATFORM_RD55
+                    // a beacon by hand also counts for the SmartBeaconing timing
+                    sbPending = false;
+                    sbLast    = now;
+                    sbCourse  = state.gps_data.tmg_true;
+#endif
                 }
                 if(startAprsTx(status)) return;
                 aprsQLen = 0;                       // could not start: not kept

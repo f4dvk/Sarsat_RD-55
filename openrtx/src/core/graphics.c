@@ -99,6 +99,11 @@ static const GFXfont fonts[] = {
  * instead of two, for the targets short of RAM. The drawing code keeps
  * working on rgb565_t values, FB_GET / FB_PUT convert at the framebuffer and
  * the display driver expands the bytes while sending them to the panel.
+ *
+ * Tried and dropped (2026-11-16, RD-55): ordered dithering of the three
+ * components. With only 4 levels of blue it covered the dark background with
+ * a grid of bright blue dots. The theme avoids dark gradients and glows on
+ * these targets instead (ui_theme.c th_hgrad, ui_font.c aa_glow).
  */
 #ifdef CONFIG_FB_RGB332
 #define PIXEL_T uint8_t

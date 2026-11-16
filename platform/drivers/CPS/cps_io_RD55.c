@@ -92,6 +92,7 @@ static bool     ready   = false;
 static uint16_t          aprsSlot = NO_SLOT;
 static volatile uint32_t aprsTxHz = APRS_DEF_HZ;
 static volatile uint32_t aprsRxHz = APRS_DEF_HZ;
+static volatile uint32_t aprsPwr  = 1000;       // mW, low until read
 
 static void aprsFix(channel_t *ch)
 {
@@ -445,6 +446,7 @@ int cps_open(char *cps_name)
     aprsSlot = NO_SLOT;
     aprsTxHz = APRS_DEF_HZ;
     aprsRxHz = APRS_DEF_HZ;
+    aprsPwr  = 1000;
     if(!rd55_nvmReady()) return 0;
     if(!prepare()) return 0;
     ready = scan();
@@ -455,6 +457,7 @@ int cps_open(char *cps_name)
     {
         aprsTxHz = ch.tx_frequency;
         aprsRxHz = ch.rx_frequency;
+        aprsPwr  = ch.power;
     }
     return 0;
 }
@@ -515,6 +518,7 @@ int cps_writeChannel(channel_t channel, uint16_t pos)
         if(old != NO_SLOT) slotKill(old);
         aprsTxHz = channel.tx_frequency;
         aprsRxHz = channel.rx_frequency;
+        aprsPwr  = channel.power;
         return 0;
     }
 
@@ -564,6 +568,11 @@ uint16_t cps_rd55_channelCount(void)
 uint32_t cps_rd55_aprsTxFreq(void)
 {
     return aprsTxHz;
+}
+
+uint32_t cps_rd55_aprsTxPower(void)
+{
+    return aprsPwr;
 }
 
 uint32_t cps_rd55_aprsRxFreq(void)

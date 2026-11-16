@@ -164,6 +164,13 @@ const hwInfo_t *platform_getHwInfo()
     return &hwInfo;
 }
 
+const struct gpsDevice *rd55gps_init(void);
+
+const struct gpsDevice *platform_initGps()
+{
+    return rd55gps_init();
+}
+
 #ifdef RD55_TRACE
 /*
  * Debug trace on the K plug: a letter and hexadecimal values. Polled without

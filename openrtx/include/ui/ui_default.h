@@ -280,7 +280,8 @@ typedef struct ui_state_t
     uint8_t   v6_num[8];          /* digit entry (TxOffs, DMR ID / TG)    */
     uint8_t   v6_numlen;
     bool      dmrDebug;           /* DMR screen: test details (key 0)     */
-    char      bn_buf[13];         /* boot name being edited               */
+    char      bn_buf[25];         /* boot name, callsign, channel name or beacon text being edited */
+    bool      bn_text;            /* the editor holds the text of the APRS beacon */
     uint8_t   bn_cur;             /* cursor position                      */
     uint8_t   bn_key;             /* multi-tap: last digit key + 1, 0 none */
     uint8_t   bn_tap;             /* multi-tap: index in the key letters  */

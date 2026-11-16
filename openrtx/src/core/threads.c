@@ -217,6 +217,11 @@ void *ui_threadFunc(void *arg)
                 uint8_t bi = state.settings.aprs_beacon;
                 rtx_cfg.aprsBeacon = (on && (state.channel.mode == OPMODE_FM) &&
                                       (bi < APRS_BCN_N)) ? aprsBeaconMin[bi] : 0;
+#ifdef PLATFORM_RD55
+                // SmartBeaconing, car and on foot
+                if((state.channel.mode == OPMODE_FM) && (bi >= APRS_BCN_N) && (bi < APRS_BCN_COUNT))
+                    rtx_cfg.aprsBeacon = (bi == APRS_BCN_N) ? APRS_BCN_SB_CAR : APRS_BCN_SB_FOOT;
+#endif
                 rtx_cfg.aprsLevel  = state.settings.aprs_lvl;
                 rtx_cfg.txMcu      = 0;
             }

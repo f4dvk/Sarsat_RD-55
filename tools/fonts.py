@@ -38,7 +38,20 @@ def load(file, var, px):
     return f
 
 
-def glyph(font, ch, glow):
+# Glyphs redrawn by hand, one hexadecimal digit per pixel (0 = empty, f = full),
+# same size as the ink box of the rendered glyph. TINY "G": at 10 px the font
+# closes it into an "O" (user, RD-55); opened on the right, with its bar.
+OVERRIDES = {
+    ("TINY", "G"): ["1dff6",
+                    "6d000",
+                    "6d0df",
+                    "6d06f",
+                    "6d08d",
+                    "1dff6"],
+}
+
+
+def glyph(font, ch, glow, name=None):
     """alpha image cropped to its ink, x/y offsets from the pen at the baseline"""
     pad = 8
     asc, desc = font.getmetrics()
@@ -56,6 +69,10 @@ def glyph(font, ch, glow):
     w, h = im.size
     nib = [(v + 8) // 17 for v in im.getdata()]
     nib = [min(15, n) for n in nib]
+    rows = OVERRIDES.get((name, ch))
+    if rows is not None:
+        assert (len(rows) == h) and all(len(r) == w for r in rows), (name, ch, w, h)
+        nib = [int(c, 16) for r in rows for c in r]
     if len(nib) % 2:
         nib.append(0)
     data = bytes((nib[i] << 4) | nib[i + 1] for i in range(0, len(nib), 2))
@@ -80,7 +97,7 @@ def emit():
                 ch = chr(c)
                 adv = int(round(font.getlength(ch))) if ch in chars else 0
                 if ch in chars and ch != " ":
-                    w, h, xo, yo, data = glyph(font, ch, g)
+                    w, h, xo, yo, data = glyph(font, ch, g, None if g else name)
                 else:
                     w = h = xo = yo = 0; data = b""
                 gl.append((len(bits), w, h, xo, yo, adv))

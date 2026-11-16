@@ -65,6 +65,7 @@ _Static_assert((RW_START % SECTOR) == 0 && (RW_END % SECTOR) == 0, "window not s
 #define REC_SETTINGS 0x0002
 #define REC_VFO_B    0x0003
 #define REC_LAYOUT   0x0004
+#define REC_APRSTEXT 0x0005      /* text of the APRS beacon, RD55_APRS_TEXT_LEN + 1 bytes */
 
 /* Sizes of the stored structures: records of another firmware version with a
  * different layout are ignored instead of being read into the wrong fields */
@@ -109,6 +110,7 @@ static const struct W25QxCfg rawCfg =
 static W25Qx_DEVICE_DEFINE(rawFlash, rawCfg)
 
 static bool storageOk = false;
+static void aprsTextLoad(void);
 static bool flashOk   = false;      /* the known flash answered at start */
 
 static bool inWindow(uint32_t address, size_t len)
@@ -315,6 +317,7 @@ void nvm_init()
                (l.settingsSize == sizeof(settings_t)) &&
                (l.channelSize  == sizeof(channel_t)) &&
                (l.vfoMemSize   == sizeof(vfoMem_t));
+    aprsTextLoad();
     traceState(present, usable);
 }
 
@@ -344,6 +347,59 @@ void nvm_readCalibData(void *buf)
 void nvm_readHwInfo(hwInfo_t *info)
 {
     (void) info;
+}
+
+/*
+ * Text of the APRS beacon. It lives in RAM here, set by the UI; the record is
+ * written by the thread that saves the settings (the emulated EEPROM is not
+ * made for two writers), which nvm_extraHash() wakes up when the text changes.
+ */
+static char     aprsText[RD55_APRS_TEXT_LEN + 1];
+static uint16_t aprsTextCrc = 0;        /* of what the flash holds */
+
+const char *rd55_aprsText(void)
+{
+    return aprsText;
+}
+
+void rd55_aprsTextSet(const char *text)
+{
+    char t[RD55_APRS_TEXT_LEN + 1];
+    memset(t, 0, sizeof(t));
+    if(text != NULL) strncpy(t, text, RD55_APRS_TEXT_LEN);
+    memcpy(aprsText, t, sizeof(aprsText));
+}
+
+uint16_t nvm_extraHash(void)
+{
+    return crc_ccitt(aprsText, sizeof(aprsText));
+}
+
+static void aprsTextLoad(void)
+{
+    char t[RD55_APRS_TEXT_LEN + 1];
+    memset(aprsText, 0, sizeof(aprsText));
+    if(storageOk && (nvm_read(1, 0, REC_APRSTEXT, t, sizeof(t)) >= 0))
+    {
+        t[RD55_APRS_TEXT_LEN] = '\0';
+        // printable characters only: anything else is not a text of ours
+        bool ok = true;
+        for(size_t i = 0; t[i] != '\0'; i++)
+            if((t[i] < 0x20) || (t[i] > 0x7E)) ok = false;
+        if(ok) rd55_aprsTextSet(t);
+    }
+    aprsTextCrc = crc_ccitt(aprsText, sizeof(aprsText));
+}
+
+static int aprsTextSave(void)
+{
+    char t[RD55_APRS_TEXT_LEN + 1];
+    memcpy(t, aprsText, sizeof(t));
+    uint16_t crc = crc_ccitt(t, sizeof(t));
+    if(crc == aprsTextCrc) return 0;
+    if(nvm_write(1, 0, REC_APRSTEXT, t, sizeof(t)) < 0) return -1;
+    aprsTextCrc = crc;
+    return 0;
 }
 
 int nvm_readVfoChannelData(channel_t *channel)
@@ -422,6 +478,7 @@ int nvm_writeSettingsAndVfos(const settings_t *settings, const channel_t *vfo,
         else settingsCrc = crc;
     }
 
+    if(aprsTextSave() < 0) ret = -1;
     return ret;
 }
 
@@ -434,9 +491,10 @@ int nvm_writeSettings(const settings_t *settings)
 {
     if(!storageOk || !layoutOk) return -1;
 
+    int ret = aprsTextSave();
     uint16_t crc = crc_ccitt(settings, sizeof(settings_t));
-    if(crc == settingsCrc) return 0;
+    if(crc == settingsCrc) return ret;
     if(nvm_write(1, 0, REC_SETTINGS, settings, sizeof(settings_t)) < 0) return -1;
     settingsCrc = crc;
-    return 0;
+    return ret;
 }
