@@ -116,8 +116,10 @@ keyboard_t kbd_getKeys()
     if(gpio_readPin(LCD_D2)) keys |= KEY_7;
     if(gpio_readPin(LCD_D3)) keys |= KEY_STAR;
     if(gpio_readPin(LCD_D4)) keys |= KEY_UP;
-    // if(gpio_readPin(LCD_D5))
-    // if(gpio_readPin(LCD_D6))
+    // Front keys P1 / P2, as OpenGD77 DM-1701 (keyboard.c: row 0, D6 left
+    // = P1, D5 right = P2): programmable (MENU -> Radio), ui_default.h
+    if(gpio_readPin(LCD_D5)) keys |= KEY_F4;    // P2
+    if(gpio_readPin(LCD_D6)) keys |= KEY_F3;    // P1
     // if(gpio_readPin(LCD_D7))
 
     gpio_clearPin(KB_ROW1);

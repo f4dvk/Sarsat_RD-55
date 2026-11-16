@@ -20,6 +20,12 @@
 #include <math.h>
 #include "core/utils.h"
 
+/* RD-55 Pro: the drawing code is the bulk of a frame on this MCU, built for
+ * speed while the rest of the firmware stays optimised for size */
+#if defined(PLATFORM_RD55)
+#pragma GCC optimize("O2")
+#endif
+
 #include "qrcode.h"
 
 #include "fonts/adafruit/gfxfont.h"
@@ -88,7 +94,17 @@ static const GFXfont fonts[] = {
  * page: http://mjfrazer.org/mjfrazer/bitfields/
  */
 
+/*
+ * CONFIG_FB_RGB332: the framebuffer holds one byte per pixel (RRRGGGBB)
+ * instead of two, for the targets short of RAM. The drawing code keeps
+ * working on rgb565_t values, FB_GET / FB_PUT convert at the framebuffer and
+ * the display driver expands the bytes while sending them to the panel.
+ */
+#ifdef CONFIG_FB_RGB332
+#define PIXEL_T uint8_t
+#else
 #define PIXEL_T rgb565_t
+#endif
 #define FB_SIZE (CONFIG_SCREEN_HEIGHT * CONFIG_SCREEN_WIDTH)
 
 typedef struct {
@@ -106,6 +122,28 @@ static rgb565_t _true2highColor(color_t true_color)
 
     return high_color;
 }
+
+#ifdef CONFIG_FB_RGB332
+static inline uint8_t _high2fb(rgb565_t c)
+{
+    return (uint8_t) (((c.r >> 2) << 5) | ((c.g >> 3) << 2) | (c.b >> 3));
+}
+
+static inline rgb565_t _fb2high(uint8_t p)
+{
+    uint8_t r = p >> 5, g = (p >> 2) & 7, b = p & 3;
+    rgb565_t c;
+    c.r = (r << 2) | (r >> 1);
+    c.g = (g << 3) | g;
+    c.b = (b << 3) | (b << 1) | (b >> 1);
+    return c;
+}
+#define FB_GET(i)    _fb2high(framebuffer[i])
+#define FB_PUT(i, c) framebuffer[i] = _high2fb(c)
+#else
+#define FB_GET(i)    framebuffer[i]
+#define FB_PUT(i, c) framebuffer[i] = (c)
+#endif
 
 #elif defined CONFIG_PIX_FMT_BW
 
@@ -141,6 +179,31 @@ static PIXEL_T framebuffer[FB_SIZE];
 static PIXEL_T __attribute__((section(".bss.fb"))) framebuffer[FB_SIZE];
 #endif
 static char text[32];
+
+/*
+ * Drawing area: the screen minus a margin on each side (Service -> Marg H /
+ * Marg V), for a front panel window smaller than the display. Coordinates of
+ * every gfx_ function are relative to it, gfx_scrW / gfx_scrH are its size;
+ * nothing is ever drawn in the margin, which stays black.
+ */
+int16_t gfx_scrW = CONFIG_SCREEN_WIDTH;
+int16_t gfx_scrH = CONFIG_SCREEN_HEIGHT;
+static int16_t offX = 0;
+static int16_t offY = 0;
+
+bool gfx_setMargin(uint8_t mx, uint8_t my)
+{
+    if(mx > GFX_MARGIN_MAX) mx = GFX_MARGIN_MAX;
+    if(my > GFX_MARGIN_MAX) my = GFX_MARGIN_MAX;
+    if((mx == offX) && (my == offY)) return false;
+    offX     = mx;
+    offY     = my;
+    gfx_scrW = (int16_t) (CONFIG_SCREEN_WIDTH  - 2 * mx);
+    gfx_scrH = (int16_t) (CONFIG_SCREEN_HEIGHT - 2 * my);
+    /* what was drawn before may now be in the margin */
+    memset(framebuffer, 0x00, FB_SIZE * sizeof(PIXEL_T));
+    return true;
+}
 
 void gfx_init()
 {
@@ -184,8 +247,8 @@ void gfx_clearScreen()
 
 void gfx_fillScreen(color_t color)
 {
-    for (int16_t y = 0; y < CONFIG_SCREEN_HEIGHT; y++) {
-        for (int16_t x = 0; x < CONFIG_SCREEN_WIDTH; x++) {
+    for (int16_t y = 0; y < gfx_scrH; y++) {
+        for (int16_t x = 0; x < gfx_scrW; x++) {
             point_t pos = { x, y };
             gfx_setPixel(pos, color);
         }
@@ -199,40 +262,69 @@ void gfx_drawImage565(point_t pos, uint16_t w, uint16_t h, const uint16_t *pix)
     for(uint16_t y = 0; y < h; y++)
     {
         int16_t sy = pos.y + y;
-        if((sy < 0) || (sy >= CONFIG_SCREEN_HEIGHT)) continue;
+        if((sy < 0) || (sy >= gfx_scrH)) continue;
         int16_t x0 = pos.x, sx = 0;
         if(x0 < 0) { sx = -x0; x0 = 0; }
         int16_t n = w - sx;
-        if(x0 + n > CONFIG_SCREEN_WIDTH) n = CONFIG_SCREEN_WIDTH - x0;
+        if(x0 + n > gfx_scrW) n = gfx_scrW - x0;
         if(n <= 0) continue;
-        memcpy(&framebuffer[x0 + sy * CONFIG_SCREEN_WIDTH], &pix[y * w + sx],
+#ifdef CONFIG_FB_RGB332
+        for(int16_t i = 0; i < n; i++)
+        {
+            uint16_t v = pix[y * w + sx + i];
+            framebuffer[(x0 + i + offX) + (sy + offY) * CONFIG_SCREEN_WIDTH] =
+                (uint8_t) (((v >> 13) << 5) | (((v >> 8) & 7) << 2) | ((v >> 3) & 3));
+        }
+#else
+        memcpy(&framebuffer[(x0 + offX) + (sy + offY) * CONFIG_SCREEN_WIDTH], &pix[y * w + sx],
                (size_t) n * sizeof(uint16_t));
+#endif
     }
 #else
     (void) pos; (void) w; (void) h; (void) pix;
 #endif
 }
 
+#ifdef CONFIG_FB_RGB332
+void gfx_drawImage332(point_t pos, uint16_t w, uint16_t h, const uint8_t *pix)
+{
+    for(uint16_t y = 0; y < h; y++)
+    {
+        int16_t sy = pos.y + y;
+        if((sy < 0) || (sy >= gfx_scrH)) continue;
+        int16_t x0 = pos.x, sx = 0;
+        if(x0 < 0) { sx = -x0; x0 = 0; }
+        int16_t n = w - sx;
+        if(x0 + n > gfx_scrW) n = gfx_scrW - x0;
+        if(n <= 0) continue;
+        memcpy(&framebuffer[(x0 + offX) + (sy + offY) * CONFIG_SCREEN_WIDTH], &pix[y * w + sx],
+               (size_t) n);
+    }
+}
+#endif
+
 inline void gfx_setPixel(point_t pos, color_t color)
 {
-    if (pos.x >= CONFIG_SCREEN_WIDTH || pos.y >= CONFIG_SCREEN_HEIGHT
+    if (pos.x >= gfx_scrW || pos.y >= gfx_scrH
         || pos.x < 0 || pos.y < 0)
-        return; // off the screen
+        return; // off the screen (drawing area)
+
+    pos.x += offX;
+    pos.y += offY;
 
 #ifdef CONFIG_PIX_FMT_RGB565
     // Blend old pixel value and new one
     if (color.alpha < 255) {
         uint8_t alpha = color.alpha;
         rgb565_t new_pixel = _true2highColor(color);
-        rgb565_t old_pixel = framebuffer[pos.x + pos.y * CONFIG_SCREEN_WIDTH];
+        rgb565_t old_pixel = FB_GET(pos.x + pos.y * CONFIG_SCREEN_WIDTH);
         rgb565_t pixel;
         pixel.r = ((255 - alpha) * old_pixel.r + alpha * new_pixel.r) / 255;
         pixel.g = ((255 - alpha) * old_pixel.g + alpha * new_pixel.g) / 255;
         pixel.b = ((255 - alpha) * old_pixel.b + alpha * new_pixel.b) / 255;
-        framebuffer[pos.x + pos.y * CONFIG_SCREEN_WIDTH] = pixel;
+        FB_PUT(pos.x + pos.y * CONFIG_SCREEN_WIDTH, pixel);
     } else {
-        framebuffer[pos.x + pos.y * CONFIG_SCREEN_WIDTH] =
-            _true2highColor(color);
+        FB_PUT(pos.x + pos.y * CONFIG_SCREEN_WIDTH, _true2highColor(color));
     }
 #elif defined CONFIG_PIX_FMT_BW
     // Ignore more than half transparent pixels
@@ -310,10 +402,10 @@ void gfx_drawRect(point_t start, uint16_t width, uint16_t height, color_t color,
     uint16_t x_max = start.x + width - 1;
     uint16_t y_max = start.y + height - 1;
     bool perimeter = 0;
-    if (x_max > (CONFIG_SCREEN_WIDTH - 1))
-        x_max = CONFIG_SCREEN_WIDTH - 1;
-    if (y_max > (CONFIG_SCREEN_HEIGHT - 1))
-        y_max = CONFIG_SCREEN_HEIGHT - 1;
+    if (x_max > (gfx_scrW - 1))
+        x_max = gfx_scrW - 1;
+    if (y_max > (gfx_scrH - 1))
+        y_max = gfx_scrH - 1;
     for (int16_t y = start.y; y <= y_max; y++) {
         for (int16_t x = start.x; x <= x_max; x++) {
             if (y == start.y || y == y_max || x == start.x || x == x_max)
@@ -389,13 +481,13 @@ void gfx_drawCircle(point_t start, uint16_t r, color_t color)
 void gfx_drawHLine(int16_t y, uint16_t height, color_t color)
 {
     point_t start = { 0, y };
-    gfx_drawRect(start, CONFIG_SCREEN_WIDTH, height, color, 1);
+    gfx_drawRect(start, gfx_scrW, height, color, 1);
 }
 
 void gfx_drawVLine(int16_t x, uint16_t width, color_t color)
 {
     point_t start = { x, 0 };
-    gfx_drawRect(start, width, CONFIG_SCREEN_HEIGHT, color, 1);
+    gfx_drawRect(start, width, gfx_scrH, color, 1);
 }
 
 /**
@@ -455,15 +547,15 @@ uint8_t gfx_getFontHeight(fontSize_t size)
 uint16_t gfx_getTextWidth(fontSize_t size, const char *buf)
 {
     GFXfont f = fonts[size];
-    return get_line_size(f, buf, strlen(buf), CONFIG_SCREEN_WIDTH);
+    return get_line_size(f, buf, strlen(buf), gfx_scrW);
 }
 
 point_t gfx_printBuffer(point_t start, fontSize_t size, textAlign_t alignment,
                         color_t color, const char *buf)
 {
     return gfx_printBufferClipped(start, size, alignment, color, buf,
-                                  CONFIG_SCREEN_WIDTH, 0,
-                                  CONFIG_SCREEN_HEIGHT - 1);
+                                  gfx_scrW, 0,
+                                  gfx_scrH - 1);
 }
 
 uint16_t gfx_measureText(fontSize_t size, const char *buf, uint16_t start_x,
@@ -641,9 +733,9 @@ point_t gfx_printLine(uint8_t cur, uint8_t tot, int16_t startY, int16_t endY,
     // Estimate font height by reading the gliph | height
     uint8_t fontH = gfx_getFontHeight(size);
 
-    // If endY is 0 set it to default value = CONFIG_SCREEN_HEIGHT
+    // If endY is 0 set it to default value = gfx_scrH
     if (endY == 0)
-        endY = CONFIG_SCREEN_HEIGHT;
+        endY = gfx_scrH;
 
     // Calculate print coordinates
     int16_t height = endY - startY;
@@ -663,15 +755,15 @@ void gfx_printError(const char *text, fontSize_t size)
     uint16_t box_padding = 16;
     color_t white = { 255, 255, 255, 255 };
     color_t red = { 255, 0, 0, 255 };
-    point_t start = { 0, CONFIG_SCREEN_HEIGHT / 2 + 5 };
+    point_t start = { 0, gfx_scrH / 2 + 5 };
 
     // Print the error message
     point_t text_size = gfx_print(start, size, TEXT_ALIGN_CENTER, white, text);
     text_size.x += box_padding;
     text_size.y += box_padding;
     point_t box_start = { 0, 0 };
-    box_start.x = (CONFIG_SCREEN_WIDTH / 2) - (text_size.x / 2);
-    box_start.y = (CONFIG_SCREEN_HEIGHT / 2) - (text_size.y / 2);
+    box_start.x = (gfx_scrW / 2) - (text_size.x / 2);
+    box_start.y = (gfx_scrH / 2) - (text_size.y / 2);
     // Draw the error box
     gfx_drawRect(box_start, text_size.x, text_size.y, red, false);
 }
@@ -1056,8 +1148,8 @@ void gfx_plotData(point_t start, uint16_t width, uint16_t height,
         pos.x = horizontal_pos;
         pos.y = start.y + (height / 2)
               + ((data[i] * 4) / (2 * SHRT_MAX) * height);
-        if (pos.y > CONFIG_SCREEN_HEIGHT)
-            pos.y = CONFIG_SCREEN_HEIGHT;
+        if (pos.y > gfx_scrH)
+            pos.y = gfx_scrH;
         if (!first_iteration)
             gfx_drawLine(prev_pos, pos, white);
         prev_pos = pos;
@@ -1098,14 +1190,14 @@ void gfx_drawQrCodeBytes(color_t color, color_t background_color, uint8_t *data,
 
     point_t start = { .x = 0, .y = 0 };
     uint16_t qrcode_length = qrcode.size;
-    uint16_t pixel_size = MIN(CONFIG_SCREEN_WIDTH, CONFIG_SCREEN_HEIGHT)
+    uint16_t pixel_size = MIN(gfx_scrW, gfx_scrH)
                         / (qrcode_length + 2);
-    uint16_t offset_left = (CONFIG_SCREEN_WIDTH - (pixel_size * qrcode_length))
+    uint16_t offset_left = (gfx_scrW - (pixel_size * qrcode_length))
                          / 2;
-    uint16_t offset_top = (CONFIG_SCREEN_HEIGHT - (pixel_size * qrcode_length))
+    uint16_t offset_top = (gfx_scrH - (pixel_size * qrcode_length))
                         / 2;
 
-    gfx_drawRect(start, CONFIG_SCREEN_WIDTH, CONFIG_SCREEN_HEIGHT,
+    gfx_drawRect(start, gfx_scrW, gfx_scrH,
                  background_color, true);
 
     for (int i = 0; i < qrcode_length; i++) {

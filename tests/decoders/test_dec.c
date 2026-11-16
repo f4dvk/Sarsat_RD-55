@@ -88,7 +88,7 @@ static void printNew(uint32_t *last)
 int main(int argc, char **argv)
 {
     if(argc < 3) { fprintf(stderr, "usage: %s kind file.wav [shift] [rate]\n", argv[0]); return 2; }
-    const char *names[] = {"sarsat", "aprs", "pocsag", "sonde", "sstv", "ism"};
+    const char *names[DEC_COUNT] = {"sarsat", "aprs", "pocsag", "sonde", "sstv", "ism", "marine"};
     int kind = -1;
     for(int i = 0; i < DEC_COUNT; i++) if(!strcmp(argv[1], names[i])) kind = i;
     if(kind < 0) { fprintf(stderr, "unknown kind\n"); return 2; }

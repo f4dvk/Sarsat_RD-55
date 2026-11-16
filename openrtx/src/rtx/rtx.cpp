@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include "core/crumbs.h"
 #include "interfaces/radio.h"
 #include "hwconfig.h"
 #include <string.h>
@@ -20,6 +21,12 @@ static rssi_t             rssi;         // Current RSSI in dBm
 static uint8_t            noise;        // Current noise level (squelch)
 static bool               reinitFilter; // Flag for RSSI filter re-initialisation
 static int32_t            rssiSum;      // Sum of the RSSI readings of the current block
+
+// Raw RSSI readings of the last ~1.5 s (one per rtx cycle), see rtx_getRssiPeak()
+#define RSSI_HIST 48
+#define RSSI_NONE (-32768)
+static int16_t rssiHist[RSSI_HIST];
+static uint8_t rssiHistIdx = 0;
 static uint8_t            rssiCnt;      // Readings in the current block
 static uint8_t            rssiSkip;     // Readings to drop after a reconfiguration
 
@@ -56,12 +63,29 @@ void rtx_init(pthread_mutex_t *m)
     rtxStatus.aprsListen    = 0;
     rtxStatus.ismScan       = 0;
     rtxStatus.afSpectrum    = 0;
-    rtxStatus.aprsFlat      = 0;
+    rtxStatus.aprsFreq      = 0;
+    rtxStatus.fmDiscri      = 0;
     rtxStatus.micGain       = 0;
+    rtxStatus.txMcu         = 0;
+    rtxStatus.aprsBeacon    = 0;
+    rtxStatus.aprsLevel     = 0;
+    rtxStatus.aprsTxOk      = 0;
+    rtxStatus.aprsDigi      = 0;
+    rtxStatus.aprsKiss      = 0;
+    rtxStatus.tonePtt       = false;
+    rtxStatus.toneHz        = 1750;
+    for(uint8_t i = 0; i < RSSI_HIST; i++) rssiHist[i] = RSSI_NONE;
+    memset(rtxStatus.pwrTrim, 0, sizeof(rtxStatus.pwrTrim));
     rtxStatus.rxToneEn      = 0;
     rtxStatus.rxTone        = 0;
     rtxStatus.txToneEn      = 0;
     rtxStatus.txTone        = 0;
+    rtxStatus.dmrDst        = 9;
+    rtxStatus.dmrCc         = 1;
+    rtxStatus.dmrTs         = 1;
+    rtxStatus.dmrPriv       = 0;
+    rtxStatus.dmrMode       = 0;
+    rtxStatus.dmrRxTs       = 1;
     rtxStatus.invertRxPhase = false;
     rtxStatus.lsfOk         = false;
     rtxStatus.M17_src[0]    = '\0';
@@ -113,6 +137,7 @@ rtxStatus_t rtx_getCurrentStatus()
 void rtx_task()
 {
     // Check if there is a pending new configuration and, in case, read it.
+    crumb(CR_RTX, 1);
     bool reconfigure = false;
     if(pthread_mutex_trylock(cfgMutex) == 0)
     {
@@ -149,8 +174,10 @@ void rtx_task()
         if(currMode->getID() != rtxStatus.opMode)
         {
             // Forward opMode change also to radio driver
+            crumb(CR_RTX, 2);
             radio_setOpmode(static_cast< enum opmode >(rtxStatus.opMode));
 
+            crumb(CR_RTX, 3);
             currMode->disable();
             rtxStatus.opStatus = OFF;
 
@@ -166,10 +193,12 @@ void rtx_task()
                 default:   currMode = &noMode;
             }
 
+            crumb(CR_RTX, 4);
             currMode->enable();
         }
 
         // Tell radio driver that there was a change in its configuration.
+        crumb(CR_RTX, 5);
         radio_updateConfiguration();
     }
 
@@ -198,6 +227,8 @@ void rtx_task()
             rssiSum  = 0;
             rssiCnt  = 0;
             rssiSkip = 1;
+            // readings of the former frequency are not the level of a frame here
+            for(uint8_t i = 0; i < RSSI_HIST; i++) rssiHist[i] = RSSI_NONE;
         }
         else
         {
@@ -218,6 +249,8 @@ void rtx_task()
                 }
                 else
                 {
+                    rssiHist[rssiHistIdx] = (int16_t) raw;
+                    rssiHistIdx = (uint8_t) ((rssiHistIdx + 1) % RSSI_HIST);
                     rssiSum += raw;
                     if(++rssiCnt >= 16)
                     {
@@ -248,12 +281,28 @@ void rtx_task()
      * Call is placed after RSSI update to allow handler's code have a fresh
      * version of the RSSI level.
      */
+    crumb(CR_RTX, 6);
     currMode->update(&rtxStatus, reconfigure);
 }
 
 rssi_t rtx_getRssi()
 {
     return rssi;
+}
+
+rssi_t rtx_getRssiPeak()
+{
+    int16_t best = RSSI_NONE;
+    for(uint8_t i = 0; i < RSSI_HIST; i++)
+        if(rssiHist[i] > best) best = rssiHist[i];
+    return (best == RSSI_NONE) ? rssi : (rssi_t) best;
+}
+
+/* level stored with each decoded frame (protocols/DECODERS/declog.c) */
+extern "C" int16_t declog_rssiNow(void)
+{
+    if(rtxStatus.opStatus != RX) return 0;
+    return (int16_t) rtx_getRssiPeak();
 }
 
 uint8_t rtx_getNoise()

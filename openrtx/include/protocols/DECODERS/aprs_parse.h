@@ -53,9 +53,10 @@ typedef struct {
  * Returns true if anything useful was extracted. */
 bool aprs_parse(const uint8_t *ax25, int len, aprs_info_t *out);
 
-/* The last real digipeater that repeated the frame (AX.25 H bit set, callsign
- * not a WIDEn/TRACEn/RELAY-style alias) -- the station we actually heard it
- * from, e.g. "F8KCS-2". Empty = heard directly. Returns 1 if a call was written. */
+/* The real digipeaters that repeated the frame (AX.25 H bit set, callsign not
+ * a WIDEn/TRACEn/RELAY-style alias), in order, comma-separated, e.g.
+ * "F8KCS-3,F8KCS-2" -- the last one is the station we actually heard. Empty =
+ * heard directly. A path of 8 digis needs cap >= 81. Returns the call count. */
 int ax25_via_str(const uint8_t *ax25, int len, char *out, int cap);
 
 /* Great-circle distance (metres) and initial bearing (deg, 0..359) from

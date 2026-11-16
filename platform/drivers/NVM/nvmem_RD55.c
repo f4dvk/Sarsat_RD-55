@@ -1,0 +1,442 @@
+/***************************************************************************
+ *   Baofeng RD-55 Pro: settings and VFO storage.                          *
+ *                                                                         *
+ *   SPDX-License-Identifier: GPL-3.0-or-later                             *
+ ***************************************************************************/
+
+/*
+ * The settings live in the external 2 MB SPI flash (JEDEC C4 60 15, bit-banged
+ * on PB3/PB4/PB5, CS PA15), to keep the MCU flash for code. That flash also
+ * holds the data of the stock firmware, which must stay as it is:
+ *
+ *   0x000000 - 0x00BFFF   clone configuration (channels, settings)
+ *   0x00C000 - 0x146FFF   calibration (0xC4C0) and stock data
+ *   0x170000 - 0x18FFFF   stock data
+ *   0x190000 - 0x1FDFFF   all zeros in the factory image: unused
+ *   0x1FE000 - 0x1FEFFF   stock data
+ *
+ * OpenRTX only ever writes inside RW_START..RW_END, a 64 KB window in the
+ * unused run: 16 KB of emulated EEPROM (eeep.c) for the settings, then 48 KB
+ * for the memory channels (cps_io_RD55.c). The protection is in the
+ * device itself: the only nvmDevice with write and erase operations given to
+ * the rest of the firmware is the guarded one below, which refuses any range
+ * that is not entirely inside the window. On top of that the storage is only
+ * enabled when
+ *   - the flash answers with the expected JEDEC identifier,
+ *   - the settings area is in a state this driver knows: untouched (all 0x00
+ *     or all 0xFF) or already formatted by it (the channel store checks its
+ *     own area the same way).
+ * Otherwise nothing is written and the radio starts with default settings.
+ * Every write is read back.
+ */
+
+#include "interfaces/nvmem.h"
+#include "interfaces/delays.h"
+#include "core/nvmem_access.h"
+#include "core/nvmem_device.h"
+#include "core/state.h"
+#include "core/utils.h"
+#include "core/crc.h"
+#include "drivers/SPI/spi_bitbang.h"
+#include "drivers/GPIO/gpio_air32f103.h"
+#include "drivers/NVM/W25Qx.h"
+#include "drivers/NVM/eeep.h"
+#include "hwconfig.h"
+#include "nvmem_RD55.h"
+#include <string.h>
+#include <errno.h>
+#include <pthread.h>
+
+#define FLASH_SIZE   0x200000u
+#define SECTOR       4096u
+
+/* The only area OpenRTX may modify: 4 sectors of emulated EEPROM, then the
+ * memory channels */
+#define RW_START     0x1C0000u
+#define EE_END       0x1C4000u
+#define RW_END       (EE_END + RD55_CH_AREA_SIZE)
+
+_Static_assert(RW_START >= 0x190000u, "write window overlaps stock data");
+_Static_assert(RW_END   <= 0x1FE000u, "write window overlaps stock data");
+_Static_assert((RW_START % SECTOR) == 0 && (RW_END % SECTOR) == 0, "window not sector aligned");
+
+/* Virtual addresses of the records */
+#define REC_VFO      0x0001
+#define REC_SETTINGS 0x0002
+#define REC_VFO_B    0x0003
+#define REC_LAYOUT   0x0004
+
+/* Sizes of the stored structures: records of another firmware version with a
+ * different layout are ignored instead of being read into the wrong fields */
+struct layout
+{
+    uint16_t magic;
+    uint8_t  settingsSize;
+    uint8_t  channelSize;
+    uint8_t  vfoMemSize;
+    uint8_t  pad;
+};
+
+#define LAYOUT_MAGIC 0x3552     /* "R5" */
+
+_Static_assert(sizeof(settings_t) < 255, "settings_t does not fit an EEEP record");
+_Static_assert(sizeof(channel_t)  < 255, "channel_t does not fit an EEEP record");
+_Static_assert(sizeof(vfoMem_t)   < 255, "vfoMem_t does not fit an EEEP record");
+
+static const struct spiConfig spiFlashCfg =
+{
+    .clk       = { FLASH_CLK },
+    .mosi      = { FLASH_SDO },     /* PB5, MCU to flash */
+    .miso      = { FLASH_SDI },     /* PB4, flash to MCU */
+    .clkPeriod = SCK_PERIOD_FROM_FREQ(1000000),
+    .flags     = 0
+};
+
+/* The settings are saved from one thread and the channels are read and
+ * written from another: each flash command is sent under this lock, two
+ * commands must never be mixed on the bit-banged bus. */
+static pthread_mutex_t flashMutex = PTHREAD_MUTEX_INITIALIZER;
+
+SPI_BITBANG_DEVICE_DEFINE(flash_spi, spiFlashCfg, &flashMutex)
+
+static const struct W25QxCfg rawCfg =
+{
+    .spi = (const struct spiDevice *) &flash_spi,
+    .cs  = { &GpioA, 15 }
+};
+
+/* Unrestricted driver: never handed out, only used through the guard */
+static W25Qx_DEVICE_DEFINE(rawFlash, rawCfg)
+
+static bool storageOk = false;
+static bool flashOk   = false;      /* the known flash answered at start */
+
+static bool inWindow(uint32_t address, size_t len)
+{
+    if((len == 0) || (len > (RW_END - RW_START))) return false;
+    if(address < RW_START) return false;
+    return (address - RW_START) <= ((RW_END - RW_START) - len);
+}
+
+static int guard_read(const struct nvmDevice *dev, uint32_t address, void *data, size_t len)
+{
+    (void) dev;
+    if((address >= FLASH_SIZE) || (len > (FLASH_SIZE - address))) return -EINVAL;
+    return nvm_devRead(&rawFlash, address, data, len);
+}
+
+static int guard_write(const struct nvmDevice *dev, uint32_t address, const void *data,
+                       size_t len)
+{
+    (void) dev;
+    if(!storageOk || !inWindow(address, len)) return -EACCES;
+
+    int ret = nvm_devWrite(&rawFlash, address, data, len);
+    if(ret < 0) return ret;
+
+    /* read back */
+    const uint8_t *src = (const uint8_t *) data;
+    while(len > 0)
+    {
+        uint8_t chk[32];
+        size_t  n = (len > sizeof(chk)) ? sizeof(chk) : len;
+        ret = nvm_devRead(&rawFlash, address, chk, n);
+        if(ret < 0) return ret;
+        if(memcmp(chk, src, n) != 0) return -EIO;
+        address += n;
+        src     += n;
+        len     -= n;
+    }
+    return 0;
+}
+
+static int guard_erase(const struct nvmDevice *dev, uint32_t address, size_t size)
+{
+    (void) dev;
+    if(!storageOk || !inWindow(address, size)) return -EACCES;
+    if(((address % SECTOR) != 0) || ((size % SECTOR) != 0)) return -EINVAL;
+    return nvm_devErase(&rawFlash, address, size);
+}
+
+static const struct nvmOps guardOps =
+{
+    .read  = guard_read,
+    .write = guard_write,
+    .erase = guard_erase,
+    .sync  = NULL
+};
+
+static const struct nvmDevice eflash =
+{
+    .priv = NULL,
+    .ops  = &guardOps,
+    .info = &W25Qx_info
+};
+
+EEEP_DEVICE_DEFINE(eeep)
+
+static const struct nvmPartition memPartitions[] =
+{
+    {
+        .offset = RW_START,             // Emulated EEPROM: settings and VFOs
+        .size   = EE_END - RW_START
+    },
+    {
+        .offset = EE_END,               // Memory channels (cps_io_RD55.c)
+        .size   = RD55_CH_AREA_SIZE
+    }
+};
+
+static const struct nvmDescriptor extMem[] =
+{
+    {
+        .name       = "External flash",
+        .dev        = &eflash,
+        .baseAddr   = 0x00000000,
+        .size       = FLASH_SIZE,
+        .nbPart     = ARRAY_SIZE(memPartitions),
+        .partitions = memPartitions
+    },
+    {
+        .name       = "Virtual EEPROM",
+        .dev        = &eeep,
+        .baseAddr   = 0x00000000,
+        .size       = 0xFFFFFFFF,       // Dummy value, this device has no physical size
+        .nbPart     = 0,
+        .partitions = NULL
+    }
+};
+
+const struct nvmTable nvmTab =
+{
+    .areas   = extMem,
+    .nbAreas = ARRAY_SIZE(extMem),
+};
+
+static uint16_t settingsCrc;
+static uint16_t vfoCrc;
+static uint16_t vfoBCrc;
+static bool     layoutOk = false;
+
+/* JEDEC identifier of the flash fitted on the RD-55 Pro */
+static uint8_t id[3];
+
+static bool flashPresent(void)
+{
+    const uint8_t cmd = 0x9F;
+    memset(id, 0, sizeof(id));
+
+    spi_acquire(rawCfg.spi);
+    gpioPin_clear(&rawCfg.cs);
+    spi_send(rawCfg.spi, &cmd, 1);
+    spi_receive(rawCfg.spi, id, sizeof(id));
+    gpioPin_set(&rawCfg.cs);
+    spi_release(rawCfg.spi);
+
+    return (id[0] == 0xC4) && (id[1] == 0x60) && (id[2] == 0x15);
+}
+
+/*
+ * The window may be used when it holds an emulated EEPROM (one page marked
+ * active, the others in a state eeep.c writes) or when nobody ever wrote it:
+ * every byte 0x00, as left by the factory, or every byte 0xFF.
+ */
+static bool windowUsable(void)
+{
+    bool active = false;
+    for(uint32_t a = RW_START; a < EE_END; a += SECTOR)
+    {
+        uint32_t hdr;
+        if(nvm_devRead(&rawFlash, a, &hdr, sizeof(hdr)) < 0) return false;
+        if(hdr == 0x000000FFu) active = true;
+        else if((hdr != 0xFFFFFFFFu) && (hdr != 0x00FFFFFFu) &&
+                (hdr != 0x0000FFFFu) && (hdr != 0x00000000u)) return false;
+    }
+    if(active) return true;
+
+    uint8_t first = 0;
+    for(uint32_t a = RW_START; a < EE_END; a += 64)
+    {
+        uint8_t buf[64];
+        if(nvm_devRead(&rawFlash, a, buf, sizeof(buf)) < 0) return false;
+        if(a == RW_START)
+        {
+            first = buf[0];
+            if((first != 0x00) && (first != 0xFF)) return false;
+        }
+        for(size_t i = 0; i < sizeof(buf); i++)
+            if(buf[i] != first) return false;
+    }
+    return true;
+}
+
+#ifdef RD55_TRACE
+void rd55_trace(char tag, const uint16_t *v, uint8_t n);
+
+/* console: N <flash id> <id ok> <window usable> <storage on> <records valid> */
+static void traceState(bool present, bool usable)
+{
+    uint16_t v[5] = { (uint16_t) ((id[0] << 8) | id[1]), id[2],
+                      (uint16_t) ((present ? 1 : 0) | (usable ? 2 : 0)),
+                      storageOk ? 1 : 0, layoutOk ? 1 : 0 };
+    rd55_trace('N', v, 5);
+}
+#else
+#define traceState(p, u)
+#endif
+
+void nvm_init()
+{
+    spiBitbang_init(&flash_spi);
+    W25Qx_init(&rawFlash);
+    delayMs(1);
+
+    bool present = flashPresent();
+    flashOk = present;
+    bool usable  = present && windowUsable();
+    storageOk = usable;
+    if(!storageOk)
+    {
+        traceState(present, usable);
+        return;
+    }
+
+    if(eeep_init(&eeep, 0, 0) < 0)
+    {
+        storageOk = false;
+        traceState(present, usable);
+        return;
+    }
+
+    struct layout l;
+    memset(&l, 0, sizeof(l));
+    layoutOk = (nvm_read(1, 0, REC_LAYOUT, &l, sizeof(l)) >= 0) &&
+               (l.magic == LAYOUT_MAGIC) &&
+               (l.settingsSize == sizeof(settings_t)) &&
+               (l.channelSize  == sizeof(channel_t)) &&
+               (l.vfoMemSize   == sizeof(vfoMem_t));
+    traceState(present, usable);
+}
+
+bool rd55_nvmReady(void)
+{
+    return storageOk;
+}
+
+int rd55_flashRead(uint32_t address, void *data, size_t len)
+{
+    if(!flashOk) return -1;
+    if((address >= FLASH_SIZE) || (len > (FLASH_SIZE - address))) return -1;
+    return (nvm_devRead(&rawFlash, address, data, len) < 0) ? -1 : 0;
+}
+
+void nvm_terminate()
+{
+    if(storageOk) eeep_terminate(&eeep);
+    storageOk = false;
+}
+
+void nvm_readCalibData(void *buf)
+{
+    (void) buf;
+}
+
+void nvm_readHwInfo(hwInfo_t *info)
+{
+    (void) info;
+}
+
+int nvm_readVfoChannelData(channel_t *channel)
+{
+    if(!storageOk || !layoutOk) return -1;
+
+    memset(channel, 0x00, sizeof(channel_t));
+    if(nvm_read(1, 0, REC_VFO, channel, sizeof(channel_t)) < 0) return -1;
+    vfoCrc = crc_ccitt(channel, sizeof(channel_t));
+    return 0;
+}
+
+int nvm_readVfoOther(vfoMem_t *vfo)
+{
+    if(!storageOk || !layoutOk) return -1;
+
+    memset(vfo, 0x00, sizeof(vfoMem_t));
+    if(nvm_read(1, 0, REC_VFO_B, vfo, sizeof(vfoMem_t)) < 0) return -1;
+    vfoBCrc = crc_ccitt(vfo, sizeof(vfoMem_t));
+    return 0;
+}
+
+int nvm_readSettings(settings_t *settings)
+{
+    if(!storageOk || !layoutOk) return -1;
+
+    memset(settings, 0x00, sizeof(settings_t));
+    if(nvm_read(1, 0, REC_SETTINGS, settings, sizeof(settings_t)) < 0) return -1;
+    settingsCrc = crc_ccitt(settings, sizeof(settings_t));
+    return 0;
+}
+
+int nvm_writeSettingsAndVfos(const settings_t *settings, const channel_t *vfo,
+                             const vfoMem_t *other)
+{
+    if(!storageOk) return -1;
+
+    int ret = 0;
+    bool fresh = !layoutOk;     /* nothing valid stored yet: write everything */
+
+    if(fresh)
+    {
+        const struct layout l =
+        {
+            .magic        = LAYOUT_MAGIC,
+            .settingsSize = sizeof(settings_t),
+            .channelSize  = sizeof(channel_t),
+            .vfoMemSize   = sizeof(vfoMem_t),
+            .pad          = 0
+        };
+        if(nvm_write(1, 0, REC_LAYOUT, &l, sizeof(l)) < 0) return -1;
+        layoutOk = true;
+    }
+
+    uint16_t crc = crc_ccitt(vfo, sizeof(channel_t));
+    if(fresh || (crc != vfoCrc))
+    {
+        if(nvm_write(1, 0, REC_VFO, vfo, sizeof(channel_t)) < 0) ret = -1;
+        else vfoCrc = crc;
+    }
+
+    if(other != NULL)
+    {
+        crc = crc_ccitt(other, sizeof(vfoMem_t));
+        if(fresh || (crc != vfoBCrc))
+        {
+            if(nvm_write(1, 0, REC_VFO_B, other, sizeof(vfoMem_t)) < 0) ret = -1;
+            else vfoBCrc = crc;
+        }
+    }
+
+    crc = crc_ccitt(settings, sizeof(settings_t));
+    if(fresh || (crc != settingsCrc))
+    {
+        if(nvm_write(1, 0, REC_SETTINGS, settings, sizeof(settings_t)) < 0) ret = -1;
+        else settingsCrc = crc;
+    }
+
+    return ret;
+}
+
+int nvm_writeSettingsAndVfo(const settings_t *settings, const channel_t *vfo)
+{
+    return nvm_writeSettingsAndVfos(settings, vfo, NULL);
+}
+
+int nvm_writeSettings(const settings_t *settings)
+{
+    if(!storageOk || !layoutOk) return -1;
+
+    uint16_t crc = crc_ccitt(settings, sizeof(settings_t));
+    if(crc == settingsCrc) return 0;
+    if(nvm_write(1, 0, REC_SETTINGS, settings, sizeof(settings_t)) < 0) return -1;
+    settingsCrc = crc;
+    return 0;
+}

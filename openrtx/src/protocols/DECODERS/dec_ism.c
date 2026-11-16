@@ -6,17 +6,20 @@
  * turns that into pulse / gap durations. Here the packet is split into rows
  * at the long gaps between repeats, each row is sliced as PWM (long pulse =
  * 1, remotes) or PPM (long gap = 1, sensors), the repeats are voted bit by
- * bit (the detector flips a few bits per row), then a few common protocols
- * are recognised: EV1527 / PT2262 remotes, Nexus and Prologue sensors.
- * Anything else is shown as "PWM n bits" / "PPM n bits" with the hex code.
+ * bit (the detector flips a few bits per row), then the protocols are tried:
+ * Rubicson (own code, with the 32-bit variant seen on air), 34 rtl_433
+ * weather sensor decoders (rtl433/, inFactory, Nexus, Prologue, Auriol,
+ * LaCrosse, TFA, Bresser, Oregon SL109H...: temperature, humidity,
+ * battery, rain, wind) and EV1527 / PT2262 remotes. Anything else is shown
+ * as "PWM n bits" / "PPM n bits" with the hex code and its timing.
  *
  * Only valid frames are shown: the repeats must confirm the code (two rows
  * identical to the vote, or three rows or more with a clear majority on
- * every bit, then shown as corrected) and the protocol checks must pass
- * (EV1527 code not all 0 / all 1, Nexus constant and ranges, Prologue type
- * and ranges). Bursts of noise or interference are only counted in the
- * status line ("ok" / "rej").
+ * every bit and few bits corrected, then shown as corrected), the protocol
+ * checks must pass and the values be plausible. Bursts of noise or
+ * interference are only counted in the status line ("ok" / "rej").
  */
+#include "protocols/DECODERS/dec_mem.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,9 +27,12 @@
 #include "protocols/DECODERS/declog.h"
 #include "protocols/DECODERS/ookpulse.h"
 #include "protocols/DECODERS/ismscan.h"
+#include "protocols/DECODERS/rtl433.h"
 
 #define ISM_MAX_ROWS  16
 #define ISM_MAX_BITS  96
+#define ISM_PREV_ROWS 4             /* rows kept from an unconfirmed packet */
+#define ISM_PREV_MS   250           /* for the next packet within this time  */
 
 typedef struct
 {
@@ -35,12 +41,27 @@ typedef struct
 }
 row_t;
 
+/* one voted frame of a packet */
+typedef struct
+{
+    int     len;
+    uint8_t bits[ISM_MAX_BITS];
+    int     used;           /* rows in the vote          */
+    int     same;           /* rows equal to the vote    */
+    int     weak;           /* bits under a 2/3 majority */
+    int     disagree;       /* bits not unanimous        */
+    bool    rubi;           /* Rubicson CRC right        */
+}
+vote_t;
+
 /* work buffers of the packet analysis, allocated with the mode only */
 typedef struct
 {
     uint16_t gaps[OOK_MAX_PULSES];
     uint16_t per[OOK_MAX_PULSES];
     row_t    rows[ISM_MAX_ROWS];
+    vote_t   v, fb;             /* candidate vote, first confirmed one */
+    row_t    prev[ISM_PREV_ROWS];   /* rows of the last unconfirmed packet */
 }
 ism_work_t;
 
@@ -48,6 +69,10 @@ static ook_t      *ook  = NULL;
 static ism_work_t *work = NULL;
 static dec_dc_t    dc;
 static uint32_t    blocks, packets, nOk, nRej;
+static uint32_t    rateHz, nSamples;
+static uint32_t    prevAt;              /* sample count at the kept packet */
+static int         nPrev;
+static bool        prevPwm;
 
 /* Two-level clustering of a set of durations (1-D 2-means): centres lo / hi,
  * returns the threshold between them, or 0 if the set is one level only
@@ -142,6 +167,337 @@ static bool rubicsonOk(const uint8_t *bits, int crcAt)
     return crc8(d, 4, 0x31, 0x6c) == (uint8_t) bitsToU64(bits, crcAt, 8);
 }
 
+/* what the card needs from the packet */
+typedef struct
+{
+    const ook_packet_t *pk;
+    const row_t        *rows;
+    int                 nr;
+    bool                pwm, ppm;
+    uint32_t            pLo, pHi, gLo, gHi, rowGap;
+}
+pkCtx_t;
+
+#define OFF_OUT  (-128)
+
+/* lengths of the protocols decoded, preferred on a tie */
+static bool knownLen(int n)
+{
+    static const uint8_t known[] = {24, 32, 36, 37, 40, 42, 44, 48, 52, 64, 68};
+    for(unsigned k = 0; k < sizeof(known); k++)
+        if(known[k] == n) return true;
+    return false;
+}
+
+/* Candidate frame lengths, best first: rows of that length, plus (PPM)
+ * rows one bit off that join the vote; ties: a protocol length, more rows
+ * of the exact length, the longer one. At least two rows. */
+static int pickLengths(const row_t *rows, int nr, bool ppm, int *out, int max)
+{
+    int lens[ISM_MAX_ROWS], score[ISM_MAX_ROWS], exact[ISM_MAX_ROWS];
+    int nl = 0;
+    for(int j = 0; j < nr; j++)
+    {
+        int n = rows[j].n;
+        if(n < 8) continue;
+        bool seen = false;
+        for(int i = 0; i < nl; i++) if(lens[i] == n) seen = true;
+        if(!seen) lens[nl++] = n;
+    }
+    for(int i = 0; i < nl; i++)
+    {
+        exact[i] = score[i] = 0;
+        for(int j = 0; j < nr; j++)
+        {
+            int d = rows[j].n - lens[i];
+            if(d == 0) exact[i]++;
+            if((d == 0) || (ppm && ((d == 1) || (d == -1)))) score[i]++;
+        }
+    }
+    int no = 0;
+    while(no < max)
+    {
+        int b = -1;
+        for(int i = 0; i < nl; i++)
+        {
+            if(score[i] < 2) continue;
+            if(b < 0) { b = i; continue; }
+            int ki = knownLen(lens[i]), kb = knownLen(lens[b]);
+            if((score[i] > score[b]) ||
+               ((score[i] == score[b]) && ((ki > kb) ||
+               ((ki == kb) && ((exact[i] > exact[b]) ||
+               ((exact[i] == exact[b]) && (lens[i] > lens[b])))))))
+                b = i;
+        }
+        if(b < 0) break;
+        out[no++] = lens[b];
+        score[b] = 0;
+    }
+    return no;
+}
+
+/* Bit-by-bit vote of the rows at length L. PPM rows one bit short have
+ * usually lost their first bit (the pulse right after the long sync gap is
+ * the one the detector misses, seen on air) or their last one; rows one bit
+ * longer carry an extra bit at the start or the end: such a row joins the
+ * vote aligned the way it matches the rows of length L (one bit off at
+ * most). off[j]: row bit k = vote bit b - off. */
+static void voteRows(const row_t *rows, int nr, int L, bool ppm, vote_t *v)
+{
+    int8_t off[ISM_MAX_ROWS];
+    int cnt = 0;
+    memset(v, 0, sizeof(*v));
+    v->len = L;
+
+    /* first vote, on the rows of length L */
+    for(int j = 0; j < nr; j++) if(rows[j].n == L) cnt++;
+    for(int b = 0; b < L; b++)
+    {
+        int ones = 0;
+        for(int j = 0; j < nr; j++) if(rows[j].n == L) ones += rows[j].bits[b];
+        v->bits[b] = (ones * 2 > cnt) ? 1 : 0;
+    }
+
+    for(int j = 0; j < nr; j++)
+    {
+        int d = rows[j].n - L;
+        off[j] = (d == 0) ? 0 : OFF_OUT;
+        if(ppm && ((d == -1) || (d == 1)) && (cnt > 0))
+        {
+            const int8_t try[2] = { (int8_t) ((d < 0) ? 1 : -1), 0 };
+            int best = 99, bo = OFF_OUT;
+            for(int c = 0; c < 2; c++)
+            {
+                int m = 0;
+                for(int b = 0; b < L; b++)
+                {
+                    int k = b - try[c];
+                    if((k >= 0) && (k < rows[j].n)) m += (rows[j].bits[k] != v->bits[b]);
+                }
+                if(m < best) { best = m; bo = try[c]; }
+            }
+            if(best <= 1) off[j] = (int8_t) bo;
+        }
+        else if(ppm && ((d == -1) || (d == 1)))
+            off[j] = (d < 0) ? 1 : -1;      /* no row of length L: as the sync loss usually does */
+        if(off[j] != OFF_OUT) v->used++;
+    }
+
+    /* final vote over all the rows kept */
+    for(int b = 0; b < L; b++)
+    {
+        int ones = 0, n = 0;
+        for(int j = 0; j < nr; j++)
+        {
+            if(off[j] == OFF_OUT) continue;
+            int k = b - off[j];
+            if((k < 0) || (k >= rows[j].n)) continue;
+            ones += rows[j].bits[k];
+            n++;
+        }
+        if(n == 0) continue;
+        v->bits[b] = (ones * 2 > n) ? 1 : 0;
+        if((ones != 0) && (ones != n)) v->disagree++;
+        int maj = (ones > n - ones) ? ones : n - ones;
+        if(maj * 3 < n * 2) v->weak++;          /* majority under 2/3 */
+    }
+
+    /* rows identical to the vote, over the bits they carry */
+    for(int j = 0; j < nr; j++)
+    {
+        if(off[j] == OFF_OUT) continue;
+        bool eq = true;
+        for(int b = 0; (b < L) && eq; b++)
+        {
+            int k = b - off[j];
+            if((k >= 0) && (k < rows[j].n)) eq = (rows[j].bits[k] == v->bits[b]);
+        }
+        if(eq) v->same++;
+    }
+
+    /* Rubicson 32-bit variant: a 31-bit vote lost its first bit in every
+     * row, the CRC tells which it was */
+    if(ppm && (v->len == 31))
+    {
+        uint8_t c32[32];
+        for(int p0 = 0; p0 < 2; p0++)
+        {
+            c32[0] = (uint8_t) p0;
+            memcpy(c32 + 1, v->bits, 31);
+            if(rubicsonOk(c32, 24))
+            {
+                memcpy(v->bits, c32, 32);
+                v->len = 32;
+                break;
+            }
+        }
+    }
+    v->rubi = ppm && (((v->len == 32) && rubicsonOk(v->bits, 24)) ||
+                      (((v->len == 36) || (v->len == 37)) &&
+                       (bitsToU64(v->bits, 24, 4) == 0xF) && rubicsonOk(v->bits, 28)));
+#ifdef ISM_DEBUG
+    printf("[vote] len %d used %d same %d weak %d disagree %d rubi %d\n",
+           v->len, v->used, v->same, v->weak, v->disagree, v->rubi);
+#endif
+}
+
+/* Confirmation by the repeats: two rows identical to the vote, or three
+ * rows or more with a 2/3 majority on every bit and few bits corrected (a
+ * vote of three rows always has a 2/3 majority: 14 bits corrected out of 36
+ * was garbage on air), or a right Rubicson CRC over two rows that differ.
+ * All-0 / all-1 is not a code. */
+static bool confirmed(const vote_t *v)
+{
+    if(v->len < 12) return false;
+    int ones = 0;
+    for(int b = 0; b < v->len; b++) ones += v->bits[b];
+    if((ones == 0) || (ones == v->len)) return false;
+    return (v->same >= 2) ||
+           ((v->used >= 3) && (v->weak == 0) && (v->disagree * 8 <= v->len)) ||
+           (v->rubi && (v->used >= 2));
+}
+
+/* the protocols: Rubicson (own, 32-bit variant), the rtl_433 decoders,
+ * EV1527 / PT2262 remotes */
+static bool decodeProto(const vote_t *v, const pkCtx_t *cx, declog_entry_t *e,
+                        char *mic, size_t micLen)
+{
+    const uint8_t *bits = v->bits;
+    if(v->rubi)
+    {
+        int16_t t12 = (int16_t) bitsToU64(bits, 12, 12);
+        if(t12 & 0x800) t12 = (int16_t) (t12 - 0x1000);
+        int t = t12;
+        declog_add(e, DL_TITLE, "Rubicson id %02lX ch%lu", (unsigned long) bitsToU64(bits, 0, 8),
+                   (unsigned long) (bitsToU64(bits, 10, 2) + 1));
+        declog_add(e, DL_INFO, "%s%d.%dC  batt %s", (t < 0) ? "-" : "", abs(t) / 10, abs(t) % 10,
+                   bits[8] ? "OK" : "LOW");
+        snprintf(mic, micLen, "CRC");
+        return true;
+    }
+
+    if(rtl433_decode(bits, v->len, cx->pwm, cx->pwm ? cx->pLo : cx->gLo,
+                     cx->pwm ? cx->pHi : cx->gHi, e, mic, micLen))
+        return true;
+
+    /* EV1527 / PT2262: 24 PWM bits, 20-bit address + 4 data bits */
+    if(cx->pwm && ((v->len == 24) || (v->len == 25)))
+    {
+        uint32_t code = (uint32_t) bitsToU64(bits, 0, 24);
+        declog_add(e, DL_TITLE, "EV1527 %05lX", (unsigned long) (code >> 4));
+        declog_add(e, DL_INFO, "button %lX  code %06lX", (unsigned long) (code & 0xF),
+                   (unsigned long) code);
+        /* PT2262 tri-state view: 00 = 0, 11 = 1, 01 = F */
+        char tri[13];
+        bool isTri = true;
+        for(int i = 0; i < 12; i++)
+        {
+            uint8_t a = bits[2 * i], b = bits[2 * i + 1];
+            tri[i] = (a == 0 && b == 0) ? '0' : (a == 1 && b == 1) ? '1' : (a == 0 && b == 1) ? 'F' : '?';
+            if(tri[i] == '?') isTri = false;
+        }
+        tri[12] = '\0';
+        if(isTri) declog_add(e, DL_DIM, "PT2262 %s", tri);
+        return true;
+    }
+
+    /*
+     * Fixed-code gate and garage remotes, told by their length and their
+     * short pulse (the element time of the Flipper Zero Sub-GHz protocols):
+     * 12 bits at ~320 us CAME, at ~700 us Nice FLO. Neither has a check:
+     * the family is a likely one, the code is what was received. 64-66 bits
+     * at ~400 us is a KeeLoq rolling code (HCS200 / HCS300): the code
+     * changes at each press, only the frame is shown.
+     */
+    if(cx->pwm && ((v->len == 12) || (v->len == 13)))
+    {
+        uint32_t code = (uint32_t) bitsToU64(bits, 0, 12);
+        declog_add(e, DL_TITLE, "%s %03lX", (cx->pLo < 500) ? "CAME 12b" : "Nice FLO 12b",
+                   (unsigned long) code);
+        declog_add(e, DL_INFO, "fixed code, 12 bits");
+        return true;
+    }
+    if(cx->pwm && (v->len >= 64) && (v->len <= 67) && (cx->pLo >= 250) && (cx->pLo <= 600))
+    {
+        declog_add(e, DL_TITLE, "KeeLoq rolling code");
+        declog_add(e, DL_INFO, "%d bits, changes each press", v->len);
+        return true;
+    }
+    return false;
+}
+
+/* hex, timing, corrections, scan channel; unknown protocol: what is needed
+ * to identify it, on the detail view (MENU): pulse width and row separator,
+ * length of every row (a row split in two shows here), the voted bits */
+static void finishCard(declog_entry_t *e, const vote_t *v, const pkCtx_t *cx,
+                       const char *mic, bool unknown)
+{
+    char hex[ISM_MAX_BITS / 4 + 2];
+    hexBits(v->bits, v->len, hex, sizeof(hex));
+    declog_add(e, DL_POS, "%s", hex);
+
+    /* integrity check of the protocol, short: the line is 25 glyphs */
+    const char *m = !strcmp(mic, "CHECKSUM") ? "SUM" : !strcmp(mic, "PARITY") ? "PAR" : mic;
+    if(cx->pwm)
+        declog_add(e, DL_DIM, "pulse %lu/%luus x%d%s%.4s", (unsigned long) cx->pLo,
+                   (unsigned long) cx->pHi, v->used, m[0] ? " " : "", m);
+    else
+        declog_add(e, DL_DIM, "gap %lu/%luus x%d%s%.4s", (unsigned long) cx->gLo,
+                   (unsigned long) cx->gHi, v->used, m[0] ? " " : "", m);
+    if(v->disagree)
+        declog_add(e, DL_WARN, "%d bit(s) corrected", v->disagree);
+
+    /* band scan: the channel where the frame was found */
+    uint32_t f = ismscan_dwellFreq();
+    if(f != 0)
+        declog_add(e, DL_DIM, "%lu.%03lu MHz", (unsigned long) (f / 1000000u),
+                   (unsigned long) ((f % 1000000u) / 1000u));
+    ismscan_validFrame();
+
+    if(unknown)
+    {
+        const ook_packet_t *pk = cx->pk;
+        uint16_t *tmp = work->per;
+        for(int i = 0; i < pk->n; i++) tmp[i] = pk->pulse[i];
+        uint32_t pMed = percentile(tmp, pk->n, 50);
+        int ns = 0;
+        for(int i = 0; i < pk->n - 1; i++)
+            if(pk->gap[i] >= cx->rowGap) tmp[ns++] = pk->gap[i];
+        uint32_t sMed = ns ? percentile(tmp, ns, 50) : 0;
+        declog_add(e, DL_DIM, "pulse %luus sync %luus", (unsigned long) pMed,
+                   (unsigned long) sMed);
+
+        char rl[DECLOG_CHARS];
+        int k = snprintf(rl, sizeof(rl), "rows");
+        for(int j = 0; (j < cx->nr) && (k < (int) sizeof(rl) - 4); j++)
+            k += snprintf(rl + k, sizeof(rl) - (size_t) k, " %d", cx->rows[j].n);
+        declog_add(e, DL_DIM, "%s", rl);
+
+        for(int from = 0; from < v->len; from += 20)      /* 20 fit a line */
+        {
+            char bl[DECLOG_CHARS];
+            int nb = (v->len - from > 20) ? 20 : v->len - from;
+            for(int b = 0; b < nb; b++) bl[b] = (char) ('0' + v->bits[from + b]);
+            bl[nb] = '\0';
+            declog_add(e, DL_DIM, "%s", bl);
+        }
+    }
+
+    nOk++;
+    declog_push(e);
+}
+
+/* the rows of an unconfirmed packet, for the next one (frames of 12 bits
+ * or more only) */
+static void keepRows(const row_t *rows, int nr, bool pwm)
+{
+    nPrev = 0;
+    for(int j = 0; (j < nr) && (nPrev < ISM_PREV_ROWS); j++)
+        if(rows[j].n >= 12) work->prev[nPrev++] = rows[j];
+    prevAt  = nSamples;
+    prevPwm = pwm;
+}
+
 static void onPacket(const ook_packet_t *pk, void *user)
 {
     (void) user;
@@ -174,7 +530,12 @@ static void onPacket(const ook_packet_t *pk, void *user)
     uint32_t pThr = splitLevel(pk->pulse, pk->n, &pLo, &pHi);
     uint32_t gThr = splitLevel(gaps, ng, &gLo, &gHi);
     uint32_t pR = pThr ? (pHi * 100) / (pLo ? pLo : 1) : 0;
-    bool pwm = (pThr != 0) && (pR >= 200);
+    /* long pulses: a fair share of the pulses in PWM; a PPM sensor with a
+     * preamble of longer pulses (inFactory: 4 x 1000 us before the 500 us
+     * data pulses, 9 % of the pulses) stays PPM */
+    int nLong = 0;
+    for(int i = 0; i < pk->n; i++) if(pk->pulse[i] > pThr) nLong++;
+    bool pwm = (pThr != 0) && (pR >= 200) && (nLong * 100 >= pk->n * 15);
     bool ppm = !pwm && (gThr != 0);
     if(!pwm && !ppm)
     {
@@ -203,8 +564,17 @@ static void onPacket(const ook_packet_t *pk, void *user)
                 per[np++] = (uint16_t) ((t > 65535) ? 65535 : t);
             }
         period = percentile(per, np, 25);   /* spans of one period are the majority */
+        uint32_t p75 = percentile(per, np, 75);
         if(period == 0) period = pLo + gHi;
         rowGap = period * 3;
+        /* constant gap, the period follows the pulse (LaCrosse TX: 550 or
+         * 1400 us + 1000 us): a long bit is not a missed pulse, no zeros
+         * re-inserted */
+        if(p75 * 10 > period * 13)
+        {
+            rowGap = p75 * 2;
+            period = 0;
+        }
     }
 
     for(int i = 0; (i < pk->n) && (nr < ISM_MAX_ROWS); i++)
@@ -236,126 +606,11 @@ static void onPacket(const ook_packet_t *pk, void *user)
     }
     if(nr == 0) { nRej++; return; }
 
-    /* row length: a known protocol length when some row has it (24 remotes,
-     * 36 sensors), else the most common one; then a bit-by-bit vote */
-    int bestLen = 0, bestCnt = 0;
-    static const int known[] = {24, 36, 37, 32, 40, 42, 64};
-    for(unsigned k = 0; (k < sizeof(known) / sizeof(known[0])) && (bestCnt == 0); k++)
-        for(int j = 0; j < nr; j++)
-            if(rows[j].n == known[k]) { bestLen = known[k]; bestCnt++; }
-    if(bestCnt > 0)
-    {
-        bestCnt = 0;
-        for(int j = 0; j < nr; j++) if(rows[j].n == bestLen) bestCnt++;
-    }
-    else
-    {
-        for(int i = 0; i < nr; i++)
-        {
-            int c = 0;
-            for(int j = 0; j < nr; j++) if(rows[j].n == rows[i].n) c++;
-            if((c > bestCnt) || ((c == bestCnt) && (rows[i].n > bestLen)))
-            {
-                bestCnt = c; bestLen = rows[i].n;
-            }
-        }
-    }
-    if(bestLen < 8) { nRej++; return; }   /* no stable row length */
 
-    /* first vote, on the rows of the chosen length */
-    uint8_t bits[ISM_MAX_BITS];
-    for(int b = 0; b < bestLen; b++)
-    {
-        int ones = 0;
-        for(int j = 0; j < nr; j++) if(rows[j].n == bestLen) ones += rows[j].bits[b];
-        bits[b] = (ones * 2 > bestCnt) ? 1 : 0;
-    }
-
-    /* PPM: a row one bit short has usually lost its first bit (the pulse
-     * right after the long sync gap is the one the detector misses, seen on
-     * air): it joins the vote shifted by one bit when it matches the vote so
-     * (one bit off at most), or as is when its last bit is the one missing.
-     * shift: -1 left out, 0 full row, 1 lost its first bit, 2 its last bit */
-    int8_t shift[ISM_MAX_ROWS];
-    int used = 0;
-    for(int j = 0; j < nr; j++)
-    {
-        shift[j] = (rows[j].n == bestLen) ? 0 : -1;
-        if(ppm && (rows[j].n == bestLen - 1))
-        {
-            int mR = 0, mL = 0;
-            for(int k = 0; k < rows[j].n; k++)
-            {
-                mR += (rows[j].bits[k] != bits[k + 1]);
-                mL += (rows[j].bits[k] != bits[k]);
-            }
-            if((mR <= 1) && (mR <= mL)) shift[j] = 1;
-            else if(mL <= 1)            shift[j] = 2;
-        }
-        if(shift[j] >= 0) used++;
-    }
-
-    /* final vote over all the rows kept */
-    int disagree = 0, weak = 0;
-    for(int b = 0; b < bestLen; b++)
-    {
-        int ones = 0, cnt = 0;
-        for(int j = 0; j < nr; j++)
-        {
-            int k = (shift[j] == 1) ? b - 1 : b;
-            if((shift[j] < 0) || (k < 0) || (k >= rows[j].n)) continue;
-            ones += rows[j].bits[k];
-            cnt++;
-        }
-        if(cnt == 0) continue;
-        bits[b] = (ones * 2 > cnt) ? 1 : 0;
-        if((ones != 0) && (ones != cnt)) disagree++;
-        int maj = (ones > cnt - ones) ? ones : cnt - ones;
-        if(maj * 3 < cnt * 2) weak++;           /* majority under 2/3 */
-    }
-
-    /* confirmation by the repeats: two rows identical to the vote (over the
-     * bits they carry), or three rows or more with a 2/3 majority on every
-     * bit (then "corrected") */
-    int same = 0;
-    for(int j = 0; j < nr; j++)
-    {
-        if(shift[j] < 0) continue;
-        int off = (shift[j] == 1) ? 1 : 0;
-        if(memcmp(rows[j].bits, bits + off, (size_t) rows[j].n) == 0) same++;
-    }
-    bestCnt = used;
-
-    /* Rubicson 32-bit variant: a 31-bit vote lost its first bit in every
-     * row, the CRC tells which it was */
-    if(ppm && (bestLen == 31))
-    {
-        uint8_t cand[32];
-        for(int p0 = 0; p0 < 2; p0++)
-        {
-            cand[0] = (uint8_t) p0;
-            memcpy(cand + 1, bits, 31);
-            if(rubicsonOk(cand, 24))
-            {
-                memcpy(bits, cand, 32);
-                bestLen = 32;
-                break;
-            }
-        }
-    }
-    bool rubi32 = ppm && (bestLen == 32) && rubicsonOk(bits, 24);
-    bool rubi36 = ppm && ((bestLen == 36) || (bestLen == 37)) &&
-                  (bitsToU64(bits, 24, 4) == 0xF) && rubicsonOk(bits, 28);
-
-    /* a right CRC on the voted bits confirms two rows that differ */
-    bool confirmed = (same >= 2) || ((bestCnt >= 3) && (weak == 0)) ||
-                     ((rubi32 || rubi36) && (bestCnt >= 2));
-    int ones = 0;
-    for(int b = 0; b < bestLen; b++) ones += bits[b];
-    bool flat = (ones == 0) || (ones == bestLen);     /* all 0 / all 1: not a code */
 #ifdef ISM_DEBUG
-    printf("[vote] rows %d len %d cnt %d same %d weak %d disagree %d flat %d\n",
-           nr, bestLen, bestCnt, same, weak, disagree, flat);
+    printf("[rows] %d %s pThr %lu (%lu/%lu) gThr %lu (%lu/%lu) rowGap %lu\n", nr, pwm ? "PWM" : "PPM",
+           (unsigned long) pThr, (unsigned long) pLo, (unsigned long) pHi, (unsigned long) gThr,
+           (unsigned long) gLo, (unsigned long) gHi, (unsigned long) rowGap);
     for(int j = 0; j < nr; j++)
     {
         printf("  row %2d n %2d ", j, rows[j].n);
@@ -363,157 +618,86 @@ static void onPacket(const ook_packet_t *pk, void *user)
         putchar('\n');
     }
 #endif
-    if(!confirmed || flat || (bestLen < 12)) { nRej++; return; }
 
-    char hex[ISM_MAX_BITS / 4 + 2];
-    hexBits(bits, bestLen, hex, sizeof(hex));
-    bool unknown = false;
+    /* frame length: up to three candidates, the lengths most rows support
+     * (PPM: rows one bit off count too), each voted; the first one a
+     * protocol recognises is shown, else the first confirmed one as raw
+     * bits. rtl_433 decoders want the exact length: inFactory rows on air
+     * were 41 41 40 41 41 40 bits for a 40-bit frame. */
+    int cand[3];
+    int nc = pickLengths(rows, nr, ppm, cand, 3);
+
+    /* Repeats sent as separate packets (silence over 30 ms between them:
+     * Auriol HG02832 61 ms) give one row per packet, never confirmed alone:
+     * the rows of a packet without two rows of one length are kept a moment
+     * and vote with the next such packet of the same slicing. */
+    int nOwn = nr;
+    if((nc == 0) && (nPrev > 0) && (prevPwm == pwm) &&
+       (nSamples - prevAt < rateHz / 1000u * ISM_PREV_MS))
+    {
+        for(int j = 0; (j < nPrev) && (nr < ISM_MAX_ROWS); j++) rows[nr++] = work->prev[j];
+        nc = pickLengths(rows, nr, ppm, cand, 3);
+    }
+    nPrev = 0;
+    if(nc == 0)                         /* no stable row length */
+    {
+        keepRows(rows, nOwn, pwm);
+        nRej++;
+        return;
+    }
+
+    pkCtx_t cx = { pk, rows, nr, pwm, ppm, pLo, pHi, gLo, gHi, rowGap };
+    vote_t *v  = &work->v;
+    vote_t *fb = &work->fb;
+    bool haveFb = false;
+    for(int c = 0; c < nc; c++)
+    {
+        voteRows(rows, nr, cand[c], ppm, v);
+        if(!confirmed(v)) continue;
+
+        declog_entry_t e;
+        declog_init(&e, dec_hash(v->bits, (size_t) v->len, 0));
+        char mic[12] = "";
+        if(decodeProto(v, &cx, &e, mic, sizeof(mic)))
+        {
+            finishCard(&e, v, &cx, mic, false);
+            return;
+        }
+        if(!haveFb)
+        {
+            *fb = *v;
+            haveFb = true;
+        }
+    }
+    if(!haveFb)
+    {
+        keepRows(rows, nOwn, pwm);
+        nRej++;
+        return;
+    }
 
     declog_entry_t e;
-    declog_init(&e, dec_hash(bits, (size_t) bestLen, 0));
-
-    /* Rubicson family, 32-bit variant or 36-bit */
-    if(rubi32 || rubi36)
-    {
-        int16_t t12 = (int16_t) bitsToU64(bits, 12, 12);
-        if(t12 & 0x800) t12 = (int16_t) (t12 - 0x1000);
-        int t = t12;
-        declog_add(&e, DL_TITLE, "Rubicson id %02lX ch%lu", (unsigned long) bitsToU64(bits, 0, 8),
-                   (unsigned long) (bitsToU64(bits, 10, 2) + 1));
-        declog_add(&e, DL_INFO, "%s%d.%dC  batt %s", (t < 0) ? "-" : "", abs(t) / 10, abs(t) % 10,
-                   bits[8] ? "OK" : "LOW");
-    }
-    /* EV1527 / PT2262: 24 PWM bits, 20-bit address + 4 data bits */
-    else if(pwm && ((bestLen == 24) || (bestLen == 25)))
-    {
-        uint32_t code = (uint32_t) bitsToU64(bits, 0, 24);
-        declog_add(&e, DL_TITLE, "EV1527 %05lX", (unsigned long) (code >> 4));
-        declog_add(&e, DL_INFO, "button %lX  code %06lX", (unsigned long) (code & 0xF),
-                   (unsigned long) code);
-        /* PT2262 tri-state view: 00 = 0, 11 = 1, 01 = F */
-        char tri[13];
-        bool isTri = true;
-        for(int i = 0; i < 12; i++)
-        {
-            uint8_t a = bits[2 * i], b = bits[2 * i + 1];
-            tri[i] = (a == 0 && b == 0) ? '0' : (a == 1 && b == 1) ? '1' : (a == 0 && b == 1) ? 'F' : '?';
-            if(tri[i] == '?') isTri = false;
-        }
-        tri[12] = '\0';
-        if(isTri) declog_add(&e, DL_DIM, "PT2262 %s", tri);
-    }
-    /* 36-bit PPM sensors (Prologue rows may carry a 37th bit, as in rtl_433) */
-    else if(ppm && ((bestLen == 36) || (bestLen == 37)))
-    {
-        uint32_t id   = (uint32_t) bitsToU64(bits, 0, 8);
-        int16_t  t12  = (int16_t) bitsToU64(bits, 12, 12);
-        if(t12 & 0x800) t12 = (int16_t) (t12 - 0x1000);
-        uint32_t cst  = (uint32_t) bitsToU64(bits, 24, 4);
-        uint32_t hum  = (uint32_t) bitsToU64(bits, 28, 8);
-        int      t    = t12;
-        bool nexus = (cst == 0xF) && (hum <= 100) && (t > -500) && (t < 700);
-        if(nexus)
-        {
-            declog_add(&e, DL_TITLE, "Nexus id %02lX ch%lu", (unsigned long) id,
-                       (unsigned long) (bitsToU64(bits, 10, 2) + 1));
-            declog_add(&e, DL_INFO, "%s%d.%dC  %lu%%  batt %s", (t < 0) ? "-" : "",
-                       abs(t) / 10, abs(t) % 10, (unsigned long) hum, bits[8] ? "OK" : "LOW");
-        }
-        else
-        {
-            /* Prologue: type(4) id(8) batt(1) button(1) ch(2) temp(12) hum(8) */
-            uint32_t type = (uint32_t) bitsToU64(bits, 0, 4);
-            int16_t  pt   = (int16_t) bitsToU64(bits, 16, 12);
-            if(pt & 0x800) pt = (int16_t) (pt - 0x1000);
-            uint32_t ph   = (uint32_t) bitsToU64(bits, 28, 8);
-            int      tt   = pt;
-            if(((type == 0x5) || (type == 0x9)) && (tt > -500) && (tt < 700))
-            {
-                declog_add(&e, DL_TITLE, "Prologue id %02lX ch%lu",
-                           (unsigned long) bitsToU64(bits, 4, 8),
-                           (unsigned long) (bitsToU64(bits, 14, 2) + 1));
-                if(ph <= 100)
-                    declog_add(&e, DL_INFO, "%s%d.%dC  %lu%%", (tt < 0) ? "-" : "",
-                               abs(tt) / 10, abs(tt) % 10, (unsigned long) ph);
-                else
-                    declog_add(&e, DL_INFO, "%s%d.%dC", (tt < 0) ? "-" : "",
-                               abs(tt) / 10, abs(tt) % 10);
-            }
-            else
-                declog_add(&e, DL_TITLE, "PPM 36 bits");
-        }
-    }
-    else
-    {
-        declog_add(&e, DL_TITLE, "%s %d bits", pwm ? "PWM" : "PPM", bestLen);
-        unknown = true;
-    }
-
-    declog_add(&e, DL_POS, "%s", hex);
-    if(pwm)
-        declog_add(&e, DL_DIM, "pulse %lu/%luus x%d", (unsigned long) pLo,
-                   (unsigned long) pHi, bestCnt);
-    else
-        declog_add(&e, DL_DIM, "gap %lu/%luus x%d", (unsigned long) gLo,
-                   (unsigned long) gHi, bestCnt);
-    if(disagree)
-        declog_add(&e, DL_WARN, "%d bit(s) corrected", disagree);
-
-    /* band scan: the channel where the frame was found */
-    uint32_t f = ismscan_dwellFreq();
-    if(f != 0)
-        declog_add(&e, DL_DIM, "%lu.%03lu MHz", (unsigned long) (f / 1000000u),
-                   (unsigned long) ((f % 1000000u) / 1000u));
-    ismscan_validFrame();
-
-    /* unknown protocol: what is needed to identify it, on the detail view
-     * (MENU): pulse width and row separator, length of every row (a row
-     * split in two shows here), the voted bits */
-    if(unknown)
-    {
-        uint16_t *tmp = work->per;
-        for(int i = 0; i < pk->n; i++) tmp[i] = pk->pulse[i];
-        uint32_t pMed = percentile(tmp, pk->n, 50);
-        int ns = 0;
-        for(int i = 0; i < pk->n - 1; i++)
-            if(pk->gap[i] >= rowGap) tmp[ns++] = pk->gap[i];
-        uint32_t sMed = ns ? percentile(tmp, ns, 50) : 0;
-        declog_add(&e, DL_DIM, "pulse %luus sync %luus", (unsigned long) pMed,
-                   (unsigned long) sMed);
-
-        char rl[DECLOG_CHARS];
-        int k = snprintf(rl, sizeof(rl), "rows");
-        for(int j = 0; (j < nr) && (k < (int) sizeof(rl) - 4); j++)
-            k += snprintf(rl + k, sizeof(rl) - (size_t) k, " %d", rows[j].n);
-        declog_add(&e, DL_DIM, "%s", rl);
-
-        for(int from = 0; from < bestLen; from += 20)      /* 20 fit a line */
-        {
-            char bl[DECLOG_CHARS];
-            int nb = (bestLen - from > 20) ? 20 : bestLen - from;
-            for(int b = 0; b < nb; b++) bl[b] = (char) ('0' + bits[from + b]);
-            bl[nb] = '\0';
-            declog_add(&e, DL_DIM, "%s", bl);
-        }
-    }
-
-    nOk++;
-    declog_push(&e);
+    declog_init(&e, dec_hash(fb->bits, (size_t) fb->len, 0));
+    declog_add(&e, DL_TITLE, "%s %d bits", pwm ? "PWM" : "PPM", fb->len);
+    finishCard(&e, fb, &cx, "", true);
 }
 
 static bool start(uint32_t rate)
 {
-    ook  = (ook_t *) malloc(sizeof(ook_t));
-    work = (ism_work_t *) malloc(sizeof(ism_work_t));
+    ook  = (ook_t *) dec_alloc(sizeof(ook_t));
+    work = (ism_work_t *) dec_alloc(sizeof(ism_work_t));
     if((ook == NULL) || (work == NULL))
     {
-        free(ook);  ook  = NULL;
-        free(work); work = NULL;
+        dec_free(ook);  ook  = NULL;
+        dec_free(work); work = NULL;
         return false;
     }
     ook_init(ook, (float) rate, onPacket, NULL);
     memset(&dc, 0, sizeof(dc));
     blocks = packets = nOk = nRej = 0;
+    rateHz = rate;
+    nSamples = prevAt = 0;
+    nPrev = 0;
     declog_status("listening OOK");
     return true;
 }
@@ -522,7 +706,10 @@ static void feed(const int16_t *adc, size_t n)
 {
     if(ook == NULL) return;
     for(size_t i = 0; i < n; i++)
+    {
+        nSamples++;
         ook_sample(ook, (float) dec_sample(&dc, adc[i]));
+    }
 
     if((++blocks % 10) == 0)
     {
@@ -536,8 +723,8 @@ static void feed(const int16_t *adc, size_t n)
 static void stop(void)
 {
     if(ook != NULL) ook_flush(ook);
-    free(ook);  ook  = NULL;
-    free(work); work = NULL;
+    dec_free(ook);  ook  = NULL;
+    dec_free(work); work = NULL;
 }
 
 const decoder_t dec_ism = { "ISM", 32000, start, feed, stop };

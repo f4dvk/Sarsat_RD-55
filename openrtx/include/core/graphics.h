@@ -88,6 +88,25 @@ typedef enum {
 } textAlign_t;
 
 /**
+ * Drawing area: the screen minus a margin on each side, for a front panel
+ * window smaller than the display. All gfx_ coordinates are relative to it;
+ * SCREEN_W / SCREEN_H are its size, CONFIG_SCREEN_WIDTH / HEIGHT stay the
+ * physical display size.
+ */
+#define GFX_MARGIN_MAX 6
+extern int16_t gfx_scrW;
+extern int16_t gfx_scrH;
+#define SCREEN_W gfx_scrW
+#define SCREEN_H gfx_scrH
+
+/**
+ * Set the blank margin, pixels on the left and right (mx) and at the top and
+ * bottom (my), at most GFX_MARGIN_MAX. A change clears the framebuffer.
+ * @return true when the margin changed.
+ */
+bool gfx_setMargin(uint8_t mx, uint8_t my);
+
+/**
  * This function calls the correspondent method of the low level interface display.h
  * It initializes the display.
  */
@@ -156,6 +175,12 @@ void gfx_drawLine(point_t start, point_t end, color_t color);
  * Copy an RGB565 image (row-major, w x h) into the framebuffer at pos.
  */
 void gfx_drawImage565(point_t pos, uint16_t w, uint16_t h, const uint16_t *pix);
+
+/**
+ * Same with RGB332 pixels (RRRGGGBB), only with the 1 byte per pixel
+ * framebuffer (CONFIG_FB_RGB332).
+ */
+void gfx_drawImage332(point_t pos, uint16_t w, uint16_t h, const uint8_t *pix);
 
 /**
  * Draw a horizontal line with specified vertical position and width.

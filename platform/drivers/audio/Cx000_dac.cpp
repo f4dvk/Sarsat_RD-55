@@ -51,11 +51,13 @@ static pthread_cond_t   wakeup_cond;
  * other ones hold the vocoder interface mode (0x21 in DMR, as the official
  * firmware and OpenGD77, against 0x20 in FM).
  */
+extern "C" void c6000_write06(uint8_t val, uint8_t mask);
+
 static void openMusic(bool on)
 {
-    uint8_t r = c6000->readCfgRegister(0x06);
-    r = on ? (uint8_t) (r | 0x02) : (uint8_t) (r & ~0x02);
-    c6000->writeCfgRegister(0x06, r);
+    /* through the 0x06 shadow: a read back of the register can be wrong
+     * and the write then cleared the V_SPI bit (2026-11-13) */
+    c6000_write06(on ? 0x02 : 0x00, 0x02);
 }
 
 static inline void stopStream()

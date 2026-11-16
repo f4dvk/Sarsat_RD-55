@@ -9,6 +9,12 @@
 #include "ui/ui_font.h"
 #include "ui/ui_fonts_data.h"
 
+/* RD-55 Pro: the drawing code is the bulk of a frame on this MCU, built for
+ * speed while the rest of the firmware stays optimised for size */
+#if defined(PLATFORM_RD55)
+#pragma GCC optimize("O2")
+#endif
+
 static const aafont_t *const fontTable[] = { &AAF_FREQ, &AAF_FREQS, &AAF_VAL, &AAF_TXT, &AAF_TINY,
                                              &AAF_TITLE };
 
@@ -38,7 +44,7 @@ static void blit(const uint8_t *bits, const aaglyph_t *g, int16_t x, int16_t y,
             uint8_t v = (i & 1) ? (p[i >> 1] & 0x0F) : (p[i >> 1] >> 4);
             if(v == 0) continue;
             int16_t px = (int16_t) (x0 + q);
-            if((px < 0) || (py < 0) || (px >= CONFIG_SCREEN_WIDTH) || (py >= CONFIG_SCREEN_HEIGHT))
+            if((px < 0) || (py < 0) || (px >= SCREEN_W) || (py >= SCREEN_H))
                 continue;
             color_t cc = c;
             cc.alpha = (uint8_t) (((uint16_t) v * 17u * k) / 255u);

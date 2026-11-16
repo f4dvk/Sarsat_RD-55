@@ -29,8 +29,16 @@ extern "C" {
 
 /* Window re-analysed every hop: any burst of (WINDOW - HOP) ms lands whole
  * in at least one window (a full FGB burst is ~520 ms incl. carrier). */
+#ifdef PLATFORM_RD55
+/* RD-55: 96 KB of RAM, about 30 KB of heap left for a decoder. 750 + 150 ms
+ * at 12 kHz is 21.6 KB instead of 40 KB, and a whole burst (520 ms) still
+ * lands in a window (750 - 150 = 600 ms). */
+#define SARSAT_ENGINE_WINDOW_MS   750
+#define SARSAT_ENGINE_HOP_MS      150
+#else
 #define SARSAT_ENGINE_WINDOW_MS   1000
 #define SARSAT_ENGINE_HOP_MS      250
+#endif
 
 /* Buffer the caller must provide: window + one hop of samples. */
 #define SARSAT_ENGINE_BUF_SAMPLES(rate) \

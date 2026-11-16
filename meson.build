@@ -35,6 +35,7 @@ openrtx_def += {'SARSAT_QUIET_DECODER': ''}   # no stdout chatter from the T.001
 ##
 
 openrtx_src = ['openrtx/src/core/state.c',
+               'openrtx/src/core/crumbs.c',
                'openrtx/src/core/threads.c',
                'openrtx/src/core/battery.c',
                'openrtx/src/core/graphics.c',
@@ -72,13 +73,58 @@ openrtx_src = ['openrtx/src/core/state.c',
                'openrtx/src/protocols/DMR/ambe.c',
                'openrtx/src/protocols/DMR/dmr_rx.c',
                'openrtx/src/protocols/DECODERS/declog.c',
+               'openrtx/src/protocols/DECODERS/dec_mem.c',
                'openrtx/src/protocols/DECODERS/ismscan.c',
                'openrtx/src/protocols/DECODERS/decoders.c',
                'openrtx/src/protocols/DECODERS/dec_sarsat.c',
                'openrtx/src/protocols/DECODERS/dec_aprs.c',
+               'openrtx/src/protocols/DECODERS/aprs_tx.c',
+               'openrtx/src/protocols/DECODERS/aprs_digi.c',
                'openrtx/src/protocols/DECODERS/dec_pocsag.c',
                'openrtx/src/protocols/DECODERS/dec_sonde.c',
                'openrtx/src/protocols/DECODERS/dec_ism.c',
+               'openrtx/src/protocols/DECODERS/dec_marine.c',
+               'openrtx/src/protocols/DECODERS/flex.c',
+               'openrtx/src/protocols/DECODERS/ais.c',
+               'openrtx/src/protocols/DECODERS/dsc.c',
+               # rtl_433 device decoders (GPL-2.0-or-later), see rtl433/decoder.h
+               'openrtx/src/protocols/DECODERS/rtl433/alecto.c',
+               'openrtx/src/protocols/DECODERS/rtl433/auriol_4ld5661.c',
+               'openrtx/src/protocols/DECODERS/rtl433/auriol_aft77b2.c',
+               'openrtx/src/protocols/DECODERS/rtl433/auriol_afw2a1.c',
+               'openrtx/src/protocols/DECODERS/rtl433/auriol_ahfl.c',
+               'openrtx/src/protocols/DECODERS/rtl433/auriol_hg02832.c',
+               'openrtx/src/protocols/DECODERS/rtl433/bitbuffer.c',
+               'openrtx/src/protocols/DECODERS/rtl433/bresser_3ch.c',
+               'openrtx/src/protocols/DECODERS/rtl433/companion_wtr001.c',
+               'openrtx/src/protocols/DECODERS/rtl433/efth800.c',
+               'openrtx/src/protocols/DECODERS/rtl433/esperanza_ews.c',
+               'openrtx/src/protocols/DECODERS/rtl433/eurochron.c',
+               'openrtx/src/protocols/DECODERS/rtl433/gt_wt_02.c',
+               'openrtx/src/protocols/DECODERS/rtl433/gt_wt_03.c',
+               'openrtx/src/protocols/DECODERS/rtl433/infactory.c',
+               'openrtx/src/protocols/DECODERS/rtl433/inovalley-kw9015b.c',
+               'openrtx/src/protocols/DECODERS/rtl433/kedsum.c',
+               'openrtx/src/protocols/DECODERS/rtl433/lacrosse.c',
+               'openrtx/src/protocols/DECODERS/rtl433/lacrosse_tx141x.c',
+               'openrtx/src/protocols/DECODERS/rtl433/missil_ml0757.c',
+               'openrtx/src/protocols/DECODERS/rtl433/nexus.c',
+               'openrtx/src/protocols/DECODERS/rtl433/oregon_scientific_sl109h.c',
+               'openrtx/src/protocols/DECODERS/rtl433/prologue.c',
+               'openrtx/src/protocols/DECODERS/rtl433/rtl433_glue.c',
+               'openrtx/src/protocols/DECODERS/rtl433/rubicson_48659.c',
+               'openrtx/src/protocols/DECODERS/rtl433/rubicson.c',
+               'openrtx/src/protocols/DECODERS/rtl433/s3318p.c',
+               'openrtx/src/protocols/DECODERS/rtl433/solight_te44.c',
+               'openrtx/src/protocols/DECODERS/rtl433/springfield.c',
+               'openrtx/src/protocols/DECODERS/rtl433/tfa_30_3221.c',
+               'openrtx/src/protocols/DECODERS/rtl433/tfa_drop_30.3233.c',
+               'openrtx/src/protocols/DECODERS/rtl433/tfa_pool_thermometer.c',
+               'openrtx/src/protocols/DECODERS/rtl433/tfa_twin_plus_30.3049.c',
+               'openrtx/src/protocols/DECODERS/rtl433/thermopro_tx2.c',
+               'openrtx/src/protocols/DECODERS/rtl433/util.c',
+               'openrtx/src/protocols/DECODERS/rtl433/vauno_en8822c.c',
+               'openrtx/src/protocols/DECODERS/rtl433/wec2103.c',
                'openrtx/src/protocols/DECODERS/dec_sstv.cpp',
                'openrtx/src/protocols/DECODERS/aprs_rx.c',
                'openrtx/src/protocols/DECODERS/aprs_parse.c',
@@ -374,6 +420,28 @@ at32f423_def = {'AT32F423CCT7':'', 'AT32F423xx':''}
 at32f423_src += miosix_cm4f_src
 at32f423_inc += miosix_cm4f_inc
 at32f423_def += miosix_cm4f_def
+
+##
+## AIR32F103 / MH2103A (STM32F103 compatible, Cortex-M3)
+##
+
+air32f103_src = ['platform/mcu/AIR32F103/boot/startup.cpp',
+                 'platform/mcu/AIR32F103/boot/bsp.cpp',
+                 'platform/mcu/AIR32F103/boot/libc_integration.cpp',
+                 'platform/mcu/AIR32F103/drivers/delays.cpp',
+                 'platform/mcu/AIR32F103/drivers/USART1.cpp',
+                 'platform/mcu/AIR32F103/system_air32f103.c',
+                 'platform/drivers/GPIO/gpio_air32f103.c']
+
+air32f103_inc = ['platform/mcu/AIR32F103',
+                 'platform/mcu/AIR32F103/drivers',
+                 'platform/mcu/CMSIS/Include']
+
+air32f103_def = {'AIR32F103xx':''}
+
+air32f103_src += miosix_cm3_src
+air32f103_inc += miosix_cm3_inc
+air32f103_def += miosix_cm3_def
 
 ##
 ## ----------------------- Platform specializations ----------------------------
@@ -692,6 +760,30 @@ rt4d_inc += openrtx_inc + at32f423_inc
 rt4d_def += openrtx_def + at32f423_def
 
 ##
+## Baofeng RD-55 Pro
+##
+
+rd55_src = ['platform/targets/RD-55/platform.c',
+            'platform/drivers/display/ST7735S_RD55.c',
+            'platform/drivers/keyboard/keyboard_RD55.c',
+            'platform/drivers/NVM/nvmem_RD55.c',
+            'platform/drivers/NVM/W25Qx.c',
+            'platform/drivers/NVM/eeep.c',
+            'platform/drivers/SPI/spi_custom.c',
+            'platform/drivers/SPI/spi_bitbang.c',
+            'platform/drivers/CPS/cps_io_RD55.c',
+            'platform/drivers/audio/audio_RD55.c',
+            'platform/drivers/audio/adc_stream_RD55.cpp',
+            'platform/drivers/audio/dac_stream_RD55.cpp',
+            'platform/drivers/baseband/radio_RD55.c']
+rd55_inc = ['platform/targets/RD-55']
+rd55_def = {'PLATFORM_RD55': '', 'timegm': 'mktime'}
+
+rd55_src += openrtx_src_nom17 + air32f103_src + ui_src_default
+rd55_inc += openrtx_inc + air32f103_inc
+rd55_def += openrtx_def + air32f103_def
+
+##
 ## -------------------------- Compilation arguments ----------------------------
 ##
 
@@ -822,6 +914,15 @@ foreach k, v : rt4d_def
   endif
 endforeach
 
+rd55_args = []
+foreach k, v : rd55_def
+  if v == ''
+    rd55_args += '-D@0@'.format(k)
+  else
+    rd55_args += '-D@0@=@1@'.format(k, v)
+  endif
+endforeach
+
 linux_opts = {
   'sources'            : linux_default_src,
   'include_directories': linux_inc,
@@ -911,6 +1012,15 @@ rt4d_opts = {
   'cpp_args'           : rt4d_args,
   'link_args'          : ['-Wl,-T../platform/mcu/AT32F423/linker_script.ld',
                           '-Wl,--print-memory-usage'],
+}
+
+rd55_opts = {
+  'sources'            : rd55_src,
+  'include_directories': rd55_inc,
+  'dependencies'       : [codec2_dep],
+  'c_args'             : rd55_args,
+  'cpp_args'           : rd55_args,
+  'link_args'          : ['-Wl,-T../platform/mcu/AIR32F103/linker_script.ld'],
 }
 
 ttwrplus_opts = {
@@ -1024,6 +1134,14 @@ targets = [
   {
     'name'     : 'rt4d',
     'opts'     : rt4d_opts,
+    'flashable': true,
+    'wrap'     : ' ',
+    'load_addr': ' ',
+    'cpu'      : 'cm4'
+  },
+  {
+    'name'     : 'rd55',
+    'opts'     : rd55_opts,
     'flashable': true,
     'wrap'     : ' ',
     'load_addr': ' ',

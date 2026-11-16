@@ -21,6 +21,14 @@
  */
 extern "C" { volatile uint8_t c6000_e2Mic = 0; }
 
+/*
+ * Register 0x06 as last written (bit 5 V_SPI vocoder interface, bit 1
+ * OpenMusic, bit 0 MCU vocoder control). It is never read back: a
+ * read-modify-write of the OpenMusic bit with a wrong read cleared the V_SPI
+ * bit and the next DMR TX had no voice (2026-11-13). See c6000_write06().
+ */
+extern "C" { volatile uint8_t c6000_reg06 = 0x20; }
+
 template <>
 void HR_Cx000< C5000_SpiOpModes >::setDacGain(int8_t gain)
 {

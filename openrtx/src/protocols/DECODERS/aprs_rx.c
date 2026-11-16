@@ -240,9 +240,11 @@ bool aprs_try_fix_cross(aprs_rx_t *r, int chain, uint8_t *d, int len)
 static void aprs_deliver(aprs_rx_t *r, const uint8_t *d, int plen, bool fixed,
                          int chain, int ui)
 {
-    /* de-dup: the same frame usually decodes on several chains at once */
+    /* de-dup: the same frame usually decodes on several chains at once,
+     * within a few bits. 250 ms is shorter than any real frame, so the same
+     * packet sent again is delivered */
     if (r->last_len == plen &&
-        (r->now - r->last_at) < (uint32_t)(APRS_RX_SAMPLE_RATE_HZ * 3 / 2) &&
+        (r->now - r->last_at) < (uint32_t)(APRS_RX_SAMPLE_RATE_HZ / 4) &&
         memcmp(r->last, d, (size_t)plen) == 0) {
         APRS_DIAG(d, plen, APRS_RXR_DEDUP, ui);
         return;

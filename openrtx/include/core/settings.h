@@ -47,7 +47,8 @@ typedef struct
             macroMenuLatch  : 1,  // Automatic latch of macro menu
             _reserved       : 3;
     bool    m17_can_rx;           // Check M17 CAN on RX
-    char    m17_dest[10];         // M17 destination
+    char    m17_dest[4];          // M17 destination (no M17 here: always empty), shortened from 10
+    int8_t  pwr_trim[6];          // TX power trim, APC DAC steps: VHF L / M / H, UHF L / M / H (v6 Service PwrL/M/H), was m17_dest
     bool    showBatteryIcon;      // Battery display true: icon, false: percentage
     bool    gpsSetTime;           // Use GPS to ajust RTC time
     char    M17_meta_text[8];     // M17 Meta Text (no M17 here: only "OpenRTX" ever stored)
@@ -59,7 +60,15 @@ typedef struct
     uint8_t dmr_cc;               // DMR: colour code + 1 (0 = CC 1)
     uint8_t dmr_ts;               // DMR: timeslot - 1 (0 = TS 1)
     uint8_t dmr_call;             // DMR: call type, 0 group, 1 private
-    uint8_t _spare2[17];          // Zero (rest of the former 53-byte M17 meta text), no settings reset
+    uint8_t dmr_mode;             // DMR: 0 DMO simplex, 1 DCDM (dual TS), 2 DCDM TS split, 3 repeater
+    uint8_t dmr_rxts;             // DMR: receive timeslot - 1 of the TS split (TX: dmr_ts)
+    uint8_t scr_mx;               // Display: blank margin left and right, pixels (front window smaller than the LCD)
+    uint8_t scr_my;               // Display: blank margin top and bottom, pixels
+    uint8_t keyfn2[4];            // Front keys P1 / P2 (DM-1701), short / long: 0 = default, else function + 1
+    uint8_t vfo_sel;              // VFO shown: 0 = A, 1 = B (the other one is saved apart, vfoMem_t)
+    int8_t  dmr_txcal;            // DMR TX frequency trim, HR_C6000 TX Q centre 0x04 (~20 Hz steps at 432 MHz)
+    uint8_t aprs_pos[6];          // APRS TX: position, SSID and "set" flag packed (aprs_cfgPos), was spare (former M17 meta text)
+    uint8_t aprs_cfg;             // APRS TX: bits 3:0 symbol index, bits 5:4 path (APRS_PATH_x), was spare
     uint8_t sarsat_gain;          // SARSAT: AT1846S RX audio gain for the ADC tap (0-15)
     uint8_t audio_atten;          // FM RX audio: reduction of the AT1846S RX gain, Gain RX = 15 - this (0-15)
     uint8_t dac_test;             // 0 = volume knob, else raw HR_C6000 register 0x37 value (test)
@@ -76,7 +85,9 @@ typedef struct
     uint8_t  aprs_popup;          // APRS popup time, index in v6 aprsPopTimes[] (0 = 10 s)
     uint8_t  aprs_bl;             // 0: screen lit by a decoded APRS frame only (v6 "Light on frame"), 1: by the squelch
     uint8_t  afspec_off;          // 0: audio spectrum on the VFO screen, 1: S-meter bar
-    uint8_t  _spare[3];           // Zero by default: room for later fields, no settings reset
+    uint8_t  aprs_beacon;         // APRS TX: beacon period, index in aprsBeaconMin[] (0 = off), was spare
+    uint8_t  aprs_lvl;            // APRS TX: audio level 1..15, 0 = default (APRS_LVL_DEF), was spare
+    int8_t   tone_trim;           // Key function 1750: tone frequency - 1750 Hz (Service -> Tone), was spare
 }
 __attribute__((packed)) settings_t;
 
@@ -102,6 +113,7 @@ static const settings_t default_settings =
     0,                            // not used
     false,                        // Check M17 CAN on RX
     "",                           // Empty M17 destination
+    {0},                          // TX power trim: none
     false,                        // Display battery icon
     false,                        // Update RTC with GPS
     "OpenRTX",                    // Default M17 meta text
@@ -113,16 +125,33 @@ static const settings_t default_settings =
     0,                            // DMR CC 1
     0,                            // DMR TS 1
     0,                            // DMR group call
-    {0},                          // Spare
+    0,                            // DMR mode: DMO simplex
+    0,                            // DMR RX TS 1 (TS split)
+    0,                            // Display margin left / right: none
+    0,                            // Display margin top / bottom: none
+    {0},                          // P1 / P2 keys: default functions
+    0,                            // VFO A shown
+    0,                            // DMR TX frequency trim: none
+    {0},                          // APRS TX position: not set
+    0,                            // APRS TX symbol / path: first symbol, direct
+#ifdef PLATFORM_RD55
+    8,                            // Decoders audio gain (FD6818 output DAC, 0-15)
+#else
     12,                           // SARSAT audio gain
+#endif
     0,                            // Speaker attenuation, 1.5 dB steps
     0,                            // DAC register test: off
     0,                            // VFO offset, Hz
     0,                            // VFO offset direction: off
     4,                            // VFO step: 12.5 kHz
     0,                            // Last mode: SARSAT
+#ifdef PLATFORM_DM1701
+    -19,                          // RSSI correction VHF: measured on a DM-1701 (bench, 2026-11-15)
+    -7,                           // RSSI correction UHF: same
+#else
     0,                            // RSSI correction VHF
     0,                            // RSSI correction UHF
+#endif
     0,                            // Frequency correction
     0,                            // Battery correction
     0,                            // TX lock off
@@ -130,8 +159,63 @@ static const settings_t default_settings =
     0,                            // APRS popup 10 s
     0,                            // APRS backlight on frame
     0,                            // Audio spectrum on
-    {0},                          // Spare
+    0,                            // APRS TX beacon: off
+    0,                            // APRS TX level: default
+    0,                            // 1750 Hz key: 1750 Hz
 };
+
+/*
+ * APRS TX position: 48 bits, little endian. Bits 20:0 latitude + 540000,
+ * bits 42:21 longitude + 1080000 (both in 0.01 minute, the resolution of an
+ * APRS position), bits 46:43 SSID, bit 47 = position set.
+ */
+#ifdef PLATFORM_RD55
+#define APRS_LVL_DEF 5      /* 0 dB: 3 kHz on the RD-55 (radio_RD55.c, measured) */
+#else
+#define APRS_LVL_DEF 7      /* +6 dB: 3 kHz without the HR_C6000 deviation limiter (+9 dB clipped the AFSK) */
+#endif
+#define TONE_KEY_LVL 8      /* +9 dB: gain of the 1750 Hz key, whatever AprCal is */
+static inline uint64_t aprs_cfgRaw(const settings_t *s)
+{
+    uint64_t v = 0;
+    for(int i = 5; i >= 0; i--) v = (v << 8) | s->aprs_pos[i];
+    return v;
+}
+
+static inline void aprs_cfgStore(settings_t *s, uint64_t v)
+{
+    for(int i = 0; i < 6; i++) { s->aprs_pos[i] = (uint8_t) v; v >>= 8; }
+}
+
+/* true when a position has been entered; lat / lon in 0.01 minute */
+static inline bool aprs_cfgPos(const settings_t *s, int32_t *lat_cm, int32_t *lon_cm)
+{
+    uint64_t v = aprs_cfgRaw(s);
+    bool set = ((v >> 47) & 1) != 0;
+    *lat_cm = set ? (int32_t) (v & 0x1FFFFF) - 540000 : 0;
+    *lon_cm = set ? (int32_t) ((v >> 21) & 0x3FFFFF) - 1080000 : 0;
+    return set;
+}
+
+static inline void aprs_cfgSetPos(settings_t *s, int32_t lat_cm, int32_t lon_cm)
+{
+    uint64_t v = aprs_cfgRaw(s) & ((uint64_t) 0x0F << 43);
+    v |= (uint64_t) (uint32_t) (lat_cm + 540000) & 0x1FFFFF;
+    v |= ((uint64_t) (uint32_t) (lon_cm + 1080000) & 0x3FFFFF) << 21;
+    v |= (uint64_t) 1 << 47;
+    aprs_cfgStore(s, v);
+}
+
+static inline uint8_t aprs_cfgSsid(const settings_t *s)
+{
+    return (uint8_t) ((aprs_cfgRaw(s) >> 43) & 0x0F);
+}
+
+static inline void aprs_cfgSetSsid(settings_t *s, uint8_t ssid)
+{
+    uint64_t v = aprs_cfgRaw(s) & ~((uint64_t) 0x0F << 43);
+    aprs_cfgStore(s, v | ((uint64_t) (ssid & 0x0F) << 43));
+}
 
 /* DMR settings, defaults when zero: no ID, TG 9, CC 1, TS 1, group call */
 static inline uint32_t dmr_cfgId(const settings_t *s)
@@ -153,6 +237,25 @@ static inline uint8_t dmr_cfgCc(const settings_t *s)
 static inline uint8_t dmr_cfgTs(const settings_t *s)
 {
     return (s->dmr_ts != 0) ? 2 : 1;
+}
+
+/* DMR channel access modes */
+enum dmrMode
+{
+    DMR_MODE_DMO    = 0,          // direct, simplex: the timing of the call heard
+    DMR_MODE_DCDM   = 1,          // direct, two timeslots (TDMA direct syncs)
+    DMR_MODE_SPLIT  = 2,          // DCDM, RX and TX on different timeslots
+    DMR_MODE_RPT    = 3           // through a repeater (TX on the input frequency)
+};
+
+static inline uint8_t dmr_cfgMode(const settings_t *s)
+{
+    return (s->dmr_mode <= (uint8_t) DMR_MODE_RPT) ? s->dmr_mode : (uint8_t) DMR_MODE_DMO;
+}
+
+static inline uint8_t dmr_cfgRxTs(const settings_t *s)
+{
+    return (s->dmr_rxts != 0) ? 2 : 1;
 }
 
 static inline void dmr_put24(uint8_t *d, uint32_t v)

@@ -87,3 +87,5 @@ tests/sarsat/test_engine_wav
 tests/decoders/test_dec
 tests/decoders/*.o
 tests/decoders/sstv_out.ppm
+tests/rd55_nvm/test_nvm
+tools/dmr_rptsim/logs/

@@ -96,6 +96,14 @@ static bool sdk_key_code_to_key(SDL_Keycode sym, keyboard_t *key)
             *key = KEY_MONI;
             return true;
 
+        case SDLK_o:                /* DM-1701 front key P1 */
+            *key = KEY_F3;
+            return true;
+
+        case SDLK_p:                /* DM-1701 front key P2 */
+            *key = KEY_F4;
+            return true;
+
         case SDLK_PAGEUP:
             *key = KNOB_LEFT;
             return true;

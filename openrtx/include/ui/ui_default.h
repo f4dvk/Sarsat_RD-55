@@ -285,11 +285,14 @@ typedef struct ui_state_t
     uint8_t   bn_key;             /* multi-tap: last digit key + 1, 0 none */
     uint8_t   bn_tap;             /* multi-tap: index in the key letters  */
     long long bn_ts;              /* multi-tap: time of the last tap      */
+    bool      bn_call;            /* the editor holds the callsign (APRS), not the boot name */
+    bool      bn_chan;            /* the editor holds the name of the memory channel to save */
     /* decoder modes */
     uint8_t   dec_kind;           /* enum decoderKind of the open mode    */
     uint8_t   dec_cursor;         /* launcher cursor                      */
     uint8_t   dec_scroll;         /* first visible entry                  */
     uint8_t   dec_view;           /* 0 = list, 1 = level, 2 = detail      */
+    bool      dec_fin;            /* frequency entry in a mode (#): digits in v6_digits / v6_ndigits */
     uint32_t  dec_seq;            /* last entry sequence seen             */
     uint32_t  aprs_seq;           /* background APRS: last entry seen      */
     long long aprs_pop_until;     /* APRS popup deadline (getTick), 0 = none */
@@ -360,6 +363,7 @@ void v6_updateVfoTx(void);
 void v6_drawSqlMes(ui_state_t *ui);
 void v6_drawAmbe(ui_state_t *ui);
 void v6_drawDmrRx(ui_state_t *ui);
+void v6_drawCrumbs(void);
 /* Boot name editor (Display -> BootNm): draw, keys; false when it closed */
 void v6_drawBootName(ui_state_t *ui);
 bool v6_bootNameKey(ui_state_t *ui, kbd_msg_t msg);
@@ -387,15 +391,25 @@ void _ui_drawDecoder(ui_state_t *ui);
 #define APRS_POP_N 6
 extern const uint8_t aprsPopTimes[APRS_POP_N];
 
-/* Programmable side keys (UV-K5 style): slots F1 short / long, MONI short /
- * long, F2 short / long; functions below, names for the menu */
+/* Programmable keys (UV-K5 style): slots F1 short / long, MONI short /
+ * long, F2 short / long (side keys), then P1 short / long, P2 short / long
+ * (DM-1701 front keys); functions below, names for the menu */
 enum keyFn
 {
     KF_NONE = 0, KF_MODES, KF_MACRO, KF_MONITOR, KF_POWER, KF_WN, KF_LOCK,
     KF_SPECTRE, KF_VFOMR, KF_APRS, KF_SARSAT, KF_SCREEN, KF_BRIGHT, KF_VOICE,
+    KF_VFOAB, KF_BEACON, KF_1750,
     KF_COUNT
 };
-#define KEY_SLOTS 6
+#define KEY_SLOTS 10
+
+/* DM-1701 front keys P1 and P2 (keyboard_DM1701.c) */
+#define KEY_P1 KEY_F3
+#define KEY_P2 KEY_F4
+
+/* VFO A / B: swap the VFO shown with the other one (state.vfo_other), with
+ * their TX offset and step; from a memory channel, back to the VFO screen */
+void v6_vfoSwap(bool *sync_rtx);
 
 /* Boot screen name (MENU -> Display -> BootNm), "MULTIRX" when not set;
  * out holds at least BOOTNAME_LEN + 1 chars. Drawn in AA_TITLE when it fits
@@ -403,7 +417,12 @@ enum keyFn
 #define BOOTNAME_LEN 12
 void ui_bootName(char *out);
 void ui_drawBootName(int16_t yBase, const char *name, int8_t cursor, bool blink);
+
+/* About screen: logo, MULTIRX, firmware version, model, build date */
+void ui_drawAbout(void);
 extern const char *const keyFnNames[KF_COUNT];
+/* Load a memory channel as the current one, -1 when it does not exist */
+int     ui_loadChannel(int16_t channel_index, bool *sync_rtx);
 uint8_t ui_keyFn(uint8_t slot);
 void    ui_setKeyFn(uint8_t slot, uint8_t fn);
 

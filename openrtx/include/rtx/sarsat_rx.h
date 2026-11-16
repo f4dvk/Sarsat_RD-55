@@ -24,6 +24,7 @@ typedef struct
     uint32_t        seq;          /* bumps on every new/refreshed decode     */
     bool            repeat;       /* last decode was a repeat of the previous */
     uint32_t        decodedAt;    /* getTick() of the last decode            */
+    int16_t         rssi;         /* receiver level at the last decode, dBm (0 = unknown) */
     uint32_t        nDecoded;
     uint32_t        nBchFail;
     uint32_t        nNoSync;

@@ -74,7 +74,8 @@ inline void IRQbootlog(const char *string)
  * kernel is running.
  * \param fmt format string
  */
-#ifdef WITH_ERRLOG
+// RD-55 Pro (Cortex-M3): no printf on the error path, it allocates memory
+#if defined(WITH_ERRLOG) && !defined(_ARCH_CORTEXM3)
 inline void errorLog(const char *fmt, ...)
 {
     va_list arg;
@@ -91,7 +92,14 @@ inline void errorLog(const char *fmt, ...)
  * paused, or within an IRQ.
  * \param string to print
  */
-#ifdef WITH_ERRLOG
+#if defined(WITH_ERRLOG) && defined(_ARCH_CORTEXM3)
+// RD-55 Pro: straight to the polled USART1 transmitter, no console device
+extern "C" void usart1_IRQwrite(const char *str);
+inline void IRQerrorLog(const char *string)
+{
+    usart1_IRQwrite(string);
+}
+#elif defined(WITH_ERRLOG)
 inline void IRQerrorLog(const char *string)
 {
     miosix::DefaultConsole::instance().IRQget()->IRQwrite(string);

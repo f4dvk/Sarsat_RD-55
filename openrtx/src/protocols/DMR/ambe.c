@@ -36,6 +36,8 @@
 #include "drivers/audio/c6000_i2s.h"
 void    audio_c6000Write(uint8_t reg, uint8_t val);
 uint8_t audio_c6000Read(uint8_t reg);
+void    c6000_write06(uint8_t val, uint8_t mask);
+uint8_t c6000_read06(void);
 void    audio_c6000InputGain(int8_t dB);
 uint8_t audio_getDacReg(void);
 int8_t  audio_rxInputGain(void);
@@ -389,7 +391,7 @@ static void codecRestore(uint8_t oldE0)
     if(pE0 == PARROT_ROUTE_DMR)
     {
         audio_c6000Write(0x22, old22);
-        audio_c6000Write(0x06, old06);
+        c6000_write06(old06, 0xFF);
         audio_c6000Write(0x10, old10);
     }
     if(pE0 == PARROT_ROUTE_V86) audio_c6000Write(0x22, old22);
@@ -495,7 +497,7 @@ static void *parrotThread(void *arg)
              */
             oldE0 = audio_c6000Read(0xE0);
             old10 = audio_c6000Read(0x10);
-            old06 = audio_c6000Read(0x06);
+            old06 = c6000_read06();
             old22 = audio_c6000Read(0x22);
             if(pE0 == PARROT_ROUTE_ATX)
             {
@@ -506,7 +508,7 @@ static void *parrotThread(void *arg)
             if(pE0 == PARROT_ROUTE_DMR)
             {
                 audio_c6000Write(0x10, 0x6C);
-                audio_c6000Write(0x06, 0x21);
+                c6000_write06(0x21, 0xFF);
                 audio_c6000Write(0xE0, 0x8B);
                 audio_c6000Write(0x22, 0x86);
             }

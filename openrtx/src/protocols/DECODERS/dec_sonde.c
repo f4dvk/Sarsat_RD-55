@@ -7,6 +7,7 @@
  * correlation, fixed-rate integration, checksum, GPS + telemetry). One card
  * per sonde (key = serial number), updated every frame.
  */
+#include "protocols/DECODERS/dec_mem.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,7 +41,7 @@ static void pushRs41(const sonde_rs41_result_t *r)
         declog_fmtDeg(la, sizeof(la), r->lat_e5);
         declog_fmtDeg(lo, sizeof(lo), r->lon_e5);
         declog_add(&e, DL_POS, "%s %s", la, lo);
-        declog_add(&e, DL_INFO, "alt %ld m", (long) r->alt_m);
+        declog_add(&e, DL_ALT, "alt %ld m", (long) r->alt_m);
     }
     else
         declog_add(&e, DL_DIM, "position unknown");
@@ -60,43 +61,55 @@ static void pushM10(const m10_gps_t *g)
     declog_fmtDeg(lo, sizeof(lo), g->lon_e5);
     declog_add(&e, DL_POS, "%s %s", la, lo);
 
-    char tl[40];
-    int k = snprintf(tl, sizeof(tl), "alt %ldm", (long) g->alt_m);
-    if(g->temp_c10 != INT16_MIN)
-        k += snprintf(tl + k, sizeof(tl) - k, " %s%d.%dC", (g->temp_c10 < 0) ? "-" : "",
-                      abs(g->temp_c10) / 10, abs(g->temp_c10) % 10);
-    if(g->rh_pct != 255)
-        snprintf(tl + k, sizeof(tl) - k, " %u%%", g->rh_pct);
-    declog_add(&e, DL_INFO, "%s", tl);
-
+    /* one category per line, each in its colour: altitude and climb,
+     * horizontal movement, weather, GPS */
     if(g->vh_dms != 0xFFFF)
     {
         int vv = g->vv_dms;
-        declog_add(&e, DL_INFO, "vs %s%d.%d  hs %u.%u m/s", (vv < 0) ? "-" : "+",
-                   abs(vv) / 10, abs(vv) % 10, g->vh_dms / 10, g->vh_dms % 10);
+        declog_add(&e, DL_ALT, "alt %ldm  vs %s%d.%dm/s", (long) g->alt_m, (vv < 0) ? "-" : "+",
+                   abs(vv) / 10, abs(vv) % 10);
+        if(g->heading_deg != 0xFFFF)
+            declog_add(&e, DL_MOVE, "hs %u.%um/s  hdg %03u", g->vh_dms / 10, g->vh_dms % 10,
+                       g->heading_deg);
+        else
+            declog_add(&e, DL_MOVE, "hs %u.%u m/s", g->vh_dms / 10, g->vh_dms % 10);
     }
-    if((g->heading_deg != 0xFFFF) || (g->sats != 255))
+    else
     {
-        char h[10] = "", s[10] = "";
-        if(g->heading_deg != 0xFFFF) snprintf(h, sizeof(h), "hdg %03u ", g->heading_deg);
-        if(g->sats != 255)           snprintf(s, sizeof(s), "sats %u", g->sats);
-        declog_add(&e, DL_DIM, "%s%s", h, s);
+        declog_add(&e, DL_ALT, "alt %ldm", (long) g->alt_m);
+        if(g->heading_deg != 0xFFFF) declog_add(&e, DL_MOVE, "hdg %03u", g->heading_deg);
     }
-    if(g->hh != 255)
-        declog_add(&e, DL_DIM, "GPS %02u:%02u:%02u", g->hh, g->mm, g->ss);
+
+    if((g->temp_c10 != INT16_MIN) || (g->rh_pct != 255))
+    {
+        char t[12] = "", h[12] = "";
+        if(g->temp_c10 != INT16_MIN)
+            snprintf(t, sizeof(t), "%s%d.%dC  ", (g->temp_c10 < 0) ? "-" : "",
+                     abs(g->temp_c10) / 10, abs(g->temp_c10) % 10);
+        if(g->rh_pct != 255) snprintf(h, sizeof(h), "RH %u%%", g->rh_pct);
+        declog_add(&e, DL_METEO, "%s%s", t, h);
+    }
+
+    if((g->hh != 255) || (g->sats != 255))
+    {
+        char t[16] = "", s2[12] = "";
+        if(g->hh != 255) snprintf(t, sizeof(t), "GPS %02u:%02u:%02u  ", g->hh, g->mm, g->ss);
+        if(g->sats != 255) snprintf(s2, sizeof(s2), "%u sats", g->sats);
+        declog_add(&e, DL_TIME, "%s%s", t, s2);
+    }
     declog_push(&e);
 }
 
 static bool start(uint32_t rate)
 {
-    st = (sonde_state_t *) malloc(sizeof(sonde_state_t));
+    st = (sonde_state_t *) dec_alloc(sizeof(sonde_state_t));
     int cap = (int) (M10_RX_MAX_SYMBOLS * (rate / 9600.0f)) + M10_RX_PREROLL +
               M10_RX_OFFSET_FWD + 64;
-    m10buf = (int16_t *) malloc((size_t) cap * sizeof(int16_t));
+    m10buf = (int16_t *) dec_alloc((size_t) cap * sizeof(int16_t));
     if((st == NULL) || (m10buf == NULL))
     {
-        free(st); st = NULL;
-        free(m10buf); m10buf = NULL;
+        dec_free(st); st = NULL;
+        dec_free(m10buf); m10buf = NULL;
         return false;
     }
     memset(st, 0, sizeof(*st));
@@ -148,8 +161,8 @@ static void feed(const int16_t *adc, size_t n)
 
 static void stop(void)
 {
-    free(st);     st     = NULL;
-    free(m10buf); m10buf = NULL;
+    dec_free(st);     st     = NULL;
+    dec_free(m10buf); m10buf = NULL;
 }
 
 const decoder_t dec_sonde = { "SONDE", 48000, start, feed, stop };   /* M10: 32 kHz decodes nothing, 48 kHz = the reference */

@@ -136,6 +136,10 @@ const unsigned char MAX_OPEN_FILES=8;
 /// Uncomment for debug information on stdout.
 /// By default it is defined (error information is printed)
 // #define WITH_ERRLOG
+// RD-55 Pro: fault reports on the K plug console (see kernel/logging.h)
+#if defined(_ARCH_CORTEXM3)
+#define WITH_ERRLOG
+#endif
 
 
 

@@ -43,7 +43,11 @@ static uint8_t spiC6000_func(const void *priv, uint8_t value)
         else
             GPIOE->BSRR = 1 << 20;  // Clear PE4 (MOSI)
 
-        // ~70ns delay
+        // ~70ns delay. 2026-11-13: a ~300ns clock high time (mov r1, #12,
+        // meant to fix the wrong single reads of configuration registers)
+        // distorted the DMR reception on the DM-1701 (garbled audio in DMO,
+        // none in DCDM): keep the original timing; read configuration
+        // registers with a burst (dmr_rx.c cfgRead()) instead.
         asm volatile("           mov   r1, #1     \n"
                      "___loop_1: cmp   r1, #0     \n"
                      "           itt   ne         \n"

@@ -37,6 +37,14 @@ typedef struct {
     bool    ism_scan;             // ISM mode: 433 MHz band scan running
     bool    monitor;              // Side key MONITOR: squelch held open
     bool    dmr_test;             // DMR RX test screen: VFO received in DMR
+    bool    chan_mem;             // the channel is a codeplug one (MEM screen last)
+    uint32_t dmr_dst;             // DMR in use: TX destination (TG or private ID)
+    uint8_t  dmr_cc;              // DMR in use: colour code
+    uint8_t  dmr_ts;              // DMR in use: timeslot, 1 or 2
+    bool     dmr_priv;            // DMR in use: private call
+    uint8_t  dmr_mode;            // DMR in use: channel access mode (enum dmrMode)
+    uint8_t  dmr_rxts;            // DMR in use: receive timeslot (dmr_ts: transmit)
+    char     dmr_ct[17];          // DMR in use: codeplug contact name, "" none
     bool    dec_restore;          // a decoder mode retuned the channel...
     freq_t  dec_rx, dec_tx;       // ...from these frequencies (what gets saved)
     uint8_t tuner_mode;
@@ -44,10 +52,13 @@ typedef struct {
     uint16_t channel_index;
     channel_t channel;
     channel_t vfo_channel;
+    vfoMem_t  vfo_other;          // VFO A / B: the one not shown (settings.vfo_sel)
     bool bank_enabled;
     uint16_t bank;
     uint8_t rtxStatus;
     bool tone_enabled;
+    bool aprs_kiss;               // KISS TNC on the USB serial port (APRS menu, not kept at power-off)
+    bool tone_key;                // Key function 1750: transmit with the 1750 Hz tone while the key is held
 
     bool emergency;
     settings_t settings;
@@ -59,6 +70,18 @@ typedef struct {
     bool txDisable;
     uint8_t step_index;
 } state_t;
+
+/* DMR channel access mode of a codeplug channel: the menu choice if any,
+ * else a repeater when TX and RX differ (the official firmware: more than
+ * 0x1000 x 10 Hz), else DCDM when the codeplug allows it, else DMO */
+static inline uint8_t dmr_chanMode(const channel_t *ch)
+{
+    if(ch->dmr.mode != 0) return (uint8_t) ((ch->dmr.mode - 1) & 0x03);
+    freq_t d = (ch->tx_frequency > ch->rx_frequency) ? (ch->tx_frequency - ch->rx_frequency)
+                                                     : (ch->rx_frequency - ch->tx_frequency);
+    if(d > 40960) return DMR_MODE_RPT;
+    return ch->dmr.dcdm ? (uint8_t) DMR_MODE_DCDM : (uint8_t) DMR_MODE_DMO;
+}
 
 extern const uint32_t freq_steps[];
 extern const size_t n_freq_steps;

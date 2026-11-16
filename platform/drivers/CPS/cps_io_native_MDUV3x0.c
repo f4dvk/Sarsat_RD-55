@@ -44,6 +44,8 @@ static int _readChannelAtAddress(channel_t *channel, uint32_t addr)
     channel->mode            = chData.channel_mode;
     channel->bandwidth       = (chData.bandwidth == 0) ? 0 : 1;     // Consider 20kHz as 25kHz
     channel->rx_only         = chData.rx_only;
+    channel->discri          = 0;       // not in the TYT codeplug: FM voice audio
+    channel->_unused         = 0;
     channel->rx_frequency    = bcdToBin(chData.rx_frequency) * 10;
     channel->tx_frequency    = bcdToBin(chData.tx_frequency) * 10;
     channel->scanList_index  = chData.scan_list_index;
@@ -136,6 +138,9 @@ static int _readChannelAtAddress(channel_t *channel, uint32_t addr)
         channel->dmr.dmr_timeslot      = chData.repeater_slot;
         channel->dmr.rxColorCode       = chData.colorcode;
         channel->dmr.txColorCode       = chData.colorcode;
+        channel->dmr.dcdm              = chData.dcdm_switch_dis ? 0 : 1;   // TYT inverted flag
+        channel->dmr.mode              = 0;
+        channel->dmr.rxSlot            = 0;
     }
 
     return 0;
@@ -255,7 +260,9 @@ int cps_readContact(contact_t *contact, uint16_t pos)
                          | (contactData.id[2] << 16);
 
     // Copy contact details
-    contact->info.dmr.contactType = contactData.type;
+    // TYT call type: 1 group, 2 private, 3 all call
+    contact->info.dmr.contactType = (contactData.type == 2) ? PRIVATE :
+                                    (contactData.type == 3) ? ALL : GROUP;
     contact->info.dmr.rx_tone     = contactData.receive_tone ? true : false;
 
     return 0;

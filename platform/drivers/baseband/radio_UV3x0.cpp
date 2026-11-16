@@ -8,6 +8,7 @@
 #include "interfaces/delays.h"
 #include "interfaces/nvmem.h"
 #include "interfaces/radio.h"
+#include "core/settings.h"
 #include "peripherals/gpio.h"
 #include "calibration/calibInfo_MDx.h"
 #include "hwconfig.h"
@@ -93,7 +94,7 @@ void radio_terminate()
     RCC->APB1ENR &= ~RCC_APB1ENR_DACEN;
 }
 
-static bool fmFlat = false;      // AT1846S FM RX audio flat (APRS frequency)
+static bool fmFlat = false;      // AT1846S FM RX audio flat (discriminator audio)
 
 /* AT1846S DMR reception profile under test (DMR RX screen, key 2):
  * bits 1:0 = 0 OpenGD77, 1 official DM-1701 (0x58 = 9CDD), 2 official (9CCD);
@@ -199,6 +200,25 @@ extern "C" uint16_t radio_at1846sRead(uint8_t reg)
 extern "C" void radio_rxBiasApply(void)
 {
     C6000.setModOffset(rxModBias);
+}
+
+/*
+ * DMR TX frequency (2026-11-14, DM-1701, spectrum analyser + SDR against an
+ * AT-D878 the repeater accepts): setModOffset() also writes the factory VCXO
+ * trim into 0x04 (TX Q centre, mod2), which in a digital transmission ADDS
+ * to the two-point bias 0x47 / 0x48: ~20 Hz per step at 431.85 MHz, and the
+ * trim read on this radio is 0x00 (0x04 = 0x80, full scale) -> the DMR
+ * carrier 3.2 kHz low (repeater wake-up ignored) while FM was right. 0x04 =
+ * 0 brings DMR to FM's frequency (FrCali for the rest); 0x02 (TX I centre,
+ * mod1) has no effect. RT3S untouched (official value) until measured.
+ */
+static void applyDmrTxCentre()
+{
+#ifdef PLATFORM_DM1701
+    // Service -> DmrCal: fine trim of the DMR carrier on top of it, about
+    // 20 Hz per step (0 = the 0x04 = 0 above, measured -0.4..-0.55 kHz here)
+    C6000.writeCfgRegister(0x04, static_cast< uint8_t >(config->dmrTxCal));
+#endif
 }
 
 /* rtx thread (dmr_rx.c): select and apply at once when in DMR */
@@ -334,15 +354,17 @@ void radio_enableRx()
         // On an APRS frequency at least the decoders' gain ("Gain dec", as
         // the APRS mode): distant packets need the level at the ADC tap.
         uint8_t g = config->rxAudioGain;
-        if(config->aprsFlat && (config->sarsatGain > g)) g = config->sarsatGain;
+        if(config->aprsFreq && (config->sarsatGain > g)) g = config->sarsatGain;
         at1846s.setRxAudioGain(g, g);
 
         // receive with the HR_C6000 input gain of the volume law
         C6000.setInputGain(audio_rxInputGain());
 
-        // APRS frequency with the background APRS: flat RX audio (see
-        // threads.c); written on a change only, setOpMode() resets it
-        bool flat = (config->aprsFlat != 0);
+        // Discriminator audio (channel W/N "DISC W" / "DISC N"): flat RX
+        // audio, de-emphasis and voice high-pass bypassed, the voice
+        // low-pass kept (anti-alias of the ADC tap); written on a change
+        // only, setOpMode() resets it
+        bool flat = (config->fmDiscri != 0);
         if(flat != fmFlat)
         {
             at1846s.setFmFlat(flat);
@@ -352,10 +374,66 @@ void radio_enableRx()
     radioStatus = RX;
 }
 
+/*
+ * FM modulation input gain: -3 dB of the TYT firmware plus the operator's
+ * Audio -> Mic (the volume law may have lowered it in RX), or the level of
+ * the MCU audio.
+ */
+static int8_t fmTxGain()
+{
+    int g = -3 + config->micGain;
+    if(g < -12) g = -12;
+    if(g > 36)  g = 36;
+    // APRS: the AFSK comes from the MCU at full scale (8-bit PWM), the
+    // deviation is set here: Level 1..15 = -12..+30 dB in 3 dB steps
+    if(config->txMcu)
+    {
+        uint8_t lvl = config->aprsLevel;
+        if((lvl == 0) || (lvl > 15)) lvl = APRS_LVL_DEF;
+        // the 1750 Hz key (txMcu 2) has its own fixed gain: its level is
+        // set by the amplitude of the tone (OpMode_FM TONE_KEY_AMP) and must
+        // not follow the AprCal setting
+        if(config->txMcu == 2) lvl = TONE_KEY_LVL;
+        g = -12 + 3 * (lvl - 1);
+    }
+    return (int8_t) g;
+}
+
+/*
+ * Audio source of a running FM transmission, from config->txMcu, without
+ * touching the carrier: the 1750 Hz key pressed while the PTT is held
+ * (OpMode_FM) puts the tone in place of the microphone, then gives it back.
+ * Same codec settings as HR_C6000 startAnalogTx().
+ */
+extern "C" void radio_txAudioSource(void)
+{
+    if((radioStatus != TX) || (config->opMode != OPMODE_FM)) return;
+
+    C6000.setInputGain(fmTxGain());
+    if(config->txMcu)
+    {
+        C6000.writeCfgRegister(0xE0, 0x83);         // MCU tone input
+        C6000.writeCfgRegister(0x34, static_cast< uint8_t >(FmConfig::BW_25kHz));
+    }
+    else
+    {
+        FmConfig cfg = (config->bandwidth == BW_12_5) ? FmConfig::BW_12p5kHz
+                                                      : FmConfig::BW_25kHz;
+        C6000.writeCfgRegister(0xE0, 0xC1);         // microphone
+        C6000.writeCfgRegister(0x34, static_cast< uint8_t >(cfg | FmConfig::PREEMPH_EN));
+    }
+}
+
+// backlight fully on while transmitting (backlight_MDx.c): its dimming
+// switches the LED current at 1 kHz, heard in the modulation
+extern "C" { extern volatile bool backlight_txHold; }
+
 void radio_enableTx()
 {
     if(config->txDisable == 1) return;
     if(config->opMode == OPMODE_DECODER) return;   // receive-only mode
+
+    backlight_txHold = true;
 
     gpio_clearPin(VHF_LNA_EN);
     gpio_clearPin(UHF_LNA_EN);
@@ -363,17 +441,12 @@ void radio_enableTx()
     gpio_clearPin(RF_APC_SW);
 
     C6000.setModOffset(txModBias);
+    if(inDmr) applyDmrTxCentre();
     at1846s.setFrequency(calFreq(config->txFrequency));
 
-    // the modulation input gain: -3 dB of the TYT firmware plus the
-    // operator's Audio -> Mic (the volume law may have lowered it in RX)
+    // the modulation input gain
     if(config->opMode == OPMODE_FM)
-    {
-        int g = -3 + config->micGain;
-        if(g < -12) g = -12;
-        if(g > 36)  g = 36;
-        C6000.setInputGain((int8_t) g);
-    }
+        C6000.setInputGain(fmTxGain());
 
     // transmit with the FM voice profile (pre-emphasis), RX flat comes back
     // with radio_enableRx()
@@ -389,6 +462,15 @@ void radio_enableTx()
     float pwrHi  = static_cast< float >(txpwr_hi);
     float pwrLo  = static_cast< float >(txpwr_lo);
     float apc    = pwrLo + (pwrHi - pwrLo)/4.0f*(power - 1.0f);
+
+    // operator's trim of the level in use (Service -> PwrL / PwrM / PwrH),
+    // per band: the factory calibration can be well off the nominal power
+    {
+        int lvl  = (power < 1.75f) ? 0 : (power < 3.75f) ? 1 : 2;
+        int band = (currTxBand == BND_VHF) ? 0 : 3;
+        apc += static_cast< float >(config->pwrTrim[band + lvl]);
+        apc  = std::max(std::min(apc, 255.0f), 0.0f);
+    }
     DAC->DHR12L1 = static_cast< uint8_t >(apc) * 0xFF;
 
     switch(config->opMode)
@@ -397,7 +479,12 @@ void radio_enableTx()
         {
             FmConfig cfg = (config->bandwidth == BW_12_5) ? FmConfig::BW_12p5kHz
                                                           : FmConfig::BW_25kHz;
-            C6000.startAnalogTx(TxAudioSource::MIC, cfg | FmConfig::PREEMPH_EN);
+            // APRS: flat 25 kHz path from the MCU (the tones are pre-emphasised
+            // by the generator), otherwise the microphone
+            if(config->txMcu)
+                C6000.startAnalogTx(TxAudioSource::LINE_IN, FmConfig::BW_25kHz);
+            else
+                C6000.startAnalogTx(TxAudioSource::MIC, cfg | FmConfig::PREEMPH_EN);
         }
             break;
 
@@ -432,7 +519,11 @@ void radio_enableTx()
     gpio_setPin(RF_APC_SW);
 
     at1846s.disableCtcss();
-    if(dcs_selValid(config->txDcs))
+    if(config->txMcu && (config->opMode == OPMODE_FM))
+    {
+        // APRS frame: no sub-tone
+    }
+    else if(dcs_selValid(config->txDcs))
     {
         at1846s.enableDcs(dcs_codeWord(config->txDcs));
     }
@@ -441,7 +532,7 @@ void radio_enableTx()
         at1846s.enableTxCtcss(config->txTone);
     }
 
-    if (config->toneEn)
+    if (config->toneEn && !config->txMcu)
     {
         at1846s.enableTone(17500);
     }
@@ -467,6 +558,7 @@ void radio_disableRtx()
     at1846s.disableCtcss();
     at1846s.setFuncMode(AT1846S_FuncMode::OFF);
     radioStatus = OFF;
+    backlight_txHold = false;
 }
 
 void radio_updateConfiguration()

@@ -37,3 +37,12 @@ miosix_cm7_src = miosix_src + ['lib/miosix-kernel/miosix/arch/cortexM7/portabili
                                'lib/miosix-kernel/miosix/arch/common/core/mpu_cortexMx.cpp',
                                'lib/miosix-kernel/miosix/arch/common/core/interrupts_cortexMx.cpp']
 miosix_cm7_def = miosix_def + {'_ARCH_CORTEXM7' : ''}
+
+
+##
+## ARM Cortex M3 (no FPU)
+##
+miosix_cm3_inc = miosix_inc + ['lib/miosix-kernel/miosix/arch/cortexM3']
+miosix_cm3_src = miosix_src + ['lib/miosix-kernel/miosix/arch/cortexM3/portability.cpp',
+                               'lib/miosix-kernel/miosix/arch/common/core/interrupts_cortexMx.cpp']
+miosix_cm3_def = miosix_def + {'_ARCH_CORTEXM3' : ''}

@@ -53,9 +53,13 @@
 #include <math.h>
 #include "ui/ui_default.h"
 #include "rtx/rtx.h"
+#include "rtx/aprstx.h"
 #include "interfaces/platform.h"
 #include "interfaces/display.h"
 #include "interfaces/cps_io.h"
+#ifdef PLATFORM_RD55
+#include "drivers/NVM/nvmem_RD55.h"
+#endif
 #include "interfaces/nvmem.h"
 #include "interfaces/delays.h"
 #include <string.h>
@@ -469,7 +473,7 @@ static void _ui_calculateLayout(layout_t *layout)
     static const uint16_t line3_pos = top_h + top_pad + line1_h + line2_h + line3_h - small_line_v_pad - text_v_offset;
     static const uint16_t line4_pos = top_h + top_pad + line1_h + line2_h + line3_h + line4_h - small_line_v_pad - text_v_offset;
     static const uint16_t line3_large_pos = top_h + top_pad + line1_h + line2_h + line3_large_h - big_line_v_pad - text_v_offset;
-    static const uint16_t bottom_pos = CONFIG_SCREEN_HEIGHT - bottom_pad - status_v_pad - text_v_offset;
+    const uint16_t bottom_pos = SCREEN_H - bottom_pad - status_v_pad - text_v_offset;
 
     layout_t new_layout =
     {
@@ -516,12 +520,12 @@ static void _ui_calculateLayout(layout_t *layout)
 static void _ui_drawLowBatteryScreen()
 {
     gfx_clearScreen();
-    uint16_t bat_width = CONFIG_SCREEN_WIDTH / 2;
-    uint16_t bat_height = CONFIG_SCREEN_HEIGHT / 3;
-    point_t bat_pos = {CONFIG_SCREEN_WIDTH / 4, CONFIG_SCREEN_HEIGHT / 8};
+    uint16_t bat_width = SCREEN_W / 2;
+    uint16_t bat_height = SCREEN_H / 3;
+    point_t bat_pos = {SCREEN_W / 4, SCREEN_H / 8};
     gfx_drawBattery(bat_pos, bat_width, bat_height, 10);
-    point_t text_pos_1 = {0, CONFIG_SCREEN_HEIGHT * 2 / 3};
-    point_t text_pos_2 = {0, CONFIG_SCREEN_HEIGHT * 2 / 3 + 16};
+    point_t text_pos_1 = {0, SCREEN_H * 2 / 3};
+    point_t text_pos_2 = {0, SCREEN_H * 2 / 3 + 16};
 
     gfx_print(text_pos_1,
               FONT_SIZE_6PT,
@@ -632,8 +636,16 @@ static bool _ui_drawDarkOverlay()
 {
     color_t alpha_grey = {0, 0, 0, 255};
     point_t origin = {0, 0};
-    gfx_drawRect(origin, CONFIG_SCREEN_WIDTH, CONFIG_SCREEN_HEIGHT, alpha_grey, true);
+    gfx_drawRect(origin, SCREEN_W, SCREEN_H, alpha_grey, true);
     return true;
+}
+
+static int _ui_fsm_loadChannel(int16_t channel_index, bool *sync_rtx);
+
+/* memory channel for the VFO A / B swap (ui_v6.c) */
+int ui_loadChannel(int16_t channel_index, bool *sync_rtx)
+{
+    return _ui_fsm_loadChannel(channel_index, sync_rtx);
 }
 
 static int _ui_fsm_loadChannel(int16_t channel_index, bool *sync_rtx)
@@ -1212,6 +1224,13 @@ static void _ui_numberInputDel(uint32_t *num)
     ui_state.input_set = 0;
 }
 
+/* blank margin of Service -> Marg H / Marg V: drawing area and layout */
+static void applyMargin(const settings_t *s)
+{
+    if(gfx_setMargin(s->scr_mx, s->scr_my))
+        layout_ready = false;
+}
+
 void ui_init()
 {
     last_event_tick = getTick();
@@ -1240,7 +1259,7 @@ void ui_bootName(char *out)
  */
 void ui_drawBootName(int16_t yBase, const char *name, int8_t cursor, bool blink)
 {
-    const int16_t W = CONFIG_SCREEN_WIDTH;
+    const int16_t W = SCREEN_W;
     aaFontId_t f = AA_TITLE;
     if(aa_width(f, name) > W - 12) f = AA_VAL;
     int16_t w = (int16_t) aa_width(f, name);
@@ -1262,19 +1281,18 @@ void ui_drawBootName(int16_t yBase, const char *name, int8_t cursor, bool blink)
     }
 }
 
-/*
- * Boot screen, HUD style: scan lines and corner brackets, the logo (globe,
- * satellite on its orbit, beacon waves, tools/splash.py), the MULTIRX title
- * with its halo, the radio model and the modes.
- */
-void ui_drawSplashScreen()
-{
-    const int16_t W = CONFIG_SCREEN_WIDTH, H = CONFIG_SCREEN_HEIGHT;
-    const color_t bg   = {  0,   2,   8, 255};
-    const color_t cyan = {  0, 229, 255, 255};
-    const color_t brk  = {  0, 150, 200, 255};
+/* HUD background of the boot and About screens: scan lines, corner
+ * brackets, the logo (globe, satellite on its orbit, beacon waves,
+ * tools/splash.py) at the top */
+static const color_t hudBg   = {  0,   2,   8, 255};
+static const color_t hudCyan = {  0, 229, 255, 255};
 
-    gfx_fillScreen(bg);
+static void _ui_drawHud(void)
+{
+    const int16_t W = SCREEN_W, H = SCREEN_H;
+    const color_t brk = {  0, 150, 200, 255};
+
+    gfx_fillScreen(hudBg);
     for(int16_t y = 1; y < H; y += 3)
     {
         point_t p = {0, y};
@@ -1296,36 +1314,110 @@ void ui_drawSplashScreen()
     /* logo: halo, globe, orbit and satellite, beacon waves */
     int16_t lx = (int16_t) ((W - SPL_LOGO_W) / 2), ly = 3;
     aa_bitmap(lx, ly, SPL_LOGO_W, SPL_LOGO_H, spl_glow,  th_rgb(0, 90, 140), 255);
-    aa_bitmap(lx, ly, SPL_LOGO_W, SPL_LOGO_H, spl_globe, cyan, 255);
+    aa_bitmap(lx, ly, SPL_LOGO_W, SPL_LOGO_H, spl_globe, hudCyan, 255);
     aa_bitmap(lx, ly, SPL_LOGO_W, SPL_LOGO_H, spl_orbit, th_rgb(255, 43, 214), 255);
     aa_bitmap(lx, ly, SPL_LOGO_W, SPL_LOGO_H, spl_waves, th_rgb(255, 184, 0), 255);
+}
+
+/*
+ * The boot and About screens are laid out for the full 128 rows. With a
+ * vertical margin (Service -> Marg V, front window smaller than the LCD) the
+ * text under the logo moves up by the rows lost, so that the last line stays
+ * inside (2026-11-15: it was cut at the bottom).
+ */
+static int16_t _ui_hudLift(void)
+{
+    int16_t d = (int16_t) (128 - SCREEN_H);
+    return (d > 0) ? d : 0;
+}
+
+/* the radio model */
+static const char *_ui_model(void)
+{
+#if defined(PLATFORM_MDUV3x0)
+    return "RT3S";
+#else
+    return "DM-1701";
+#endif
+}
+
+/* a thin cyan line fading out to both sides */
+static void _ui_drawHudLine(int16_t y)
+{
+    const int16_t W = SCREEN_W;
+    th_hgrad(12, y, (uint16_t) (W / 2 - 12), 1, hudBg, hudCyan);
+    th_hgrad((int16_t) (W / 2), y, (uint16_t) (W / 2 - 12), 1, hudCyan, hudBg);
+}
+
+static void _ui_drawCentred(aaFontId_t f, int16_t y, color_t c, const char *t)
+{
+    int16_t w = (int16_t) aa_width(f, t);
+    aa_text(f, (int16_t) ((SCREEN_W - w) / 2), y, c, t);
+}
+
+/*
+ * About screen (MENU -> Service -> About): the logo, MULTIRX, the firmware
+ * version (git tag, "+" when built from modified sources), the radio model
+ * and the build date, the projects it is built on.
+ */
+void ui_drawAbout(void)
+{
+    const int16_t W = SCREEN_W;
+    const int16_t up = _ui_hudLift();
+    _ui_drawHud();
+    ui_drawBootName((int16_t) (88 - up), "MULTIRX", -1, false);
+
+    /* "v1.0.0-dirty" -> "v1.0.0+" */
+    char ver[32];
+    snprintf(ver, sizeof(ver), "%s", GIT_VERSION);
+    char *d = strstr(ver, "-dirty");
+    if(d != NULL) strcpy(d, "+");
+    const color_t amber = {255, 184, 0, 255};
+    aaFontId_t vf = (aa_width(AA_VAL, ver) <= W - 16) ? AA_VAL : AA_TINY;
+    int16_t vw = (int16_t) aa_width(vf, ver);
+    aa_glow(vf, (int16_t) ((W - vw) / 2), (int16_t) (102 - up), amber, th_rgb(90, 56, 0), ver, 0);
+    _ui_drawHudLine((int16_t) (107 - up));
+
+    char line[40];
+    snprintf(line, sizeof(line), "%s  %s", _ui_model(), __DATE__);
+    _ui_drawCentred(AA_TINY, (int16_t) (115 - up), th_text, line);
+    _ui_drawCentred(AA_TINY, (int16_t) (123 - up), th_dim, "OpenRTX + rtl_433");
+}
+
+/*
+ * Boot screen, HUD style: the HUD background and logo, the MULTIRX title
+ * with its halo, the radio model and the modes.
+ */
+void ui_drawSplashScreen()
+{
+    applyMargin(&state.settings);
+    const int16_t W = SCREEN_W;
+    const int16_t up = _ui_hudLift();
+    _ui_drawHud();
 
     /* name (MENU -> Display -> BootNm) */
     char name[BOOTNAME_LEN + 1];
     ui_bootName(name);
-    ui_drawBootName(88, name, -1, false);
+    ui_drawBootName((int16_t) (88 - up), name, -1, false);
 
     /* model, a line, the modes */
-#if defined(PLATFORM_MDUV3x0)
-    const char *model = "RT3S";
-#else
-    const char *model = "DM-1701";
-#endif
+    const char *model = _ui_model();
     const color_t amber = {255, 184, 0, 255};
     int16_t mw = (int16_t) aa_width(AA_VAL, model);
-    aa_glow(AA_VAL, (int16_t) ((W - mw) / 2), 104, amber, th_rgb(90, 56, 0), model, 0);
-    th_hgrad(12, 109, (uint16_t) (W / 2 - 12), 1, bg, cyan);
-    th_hgrad((int16_t) (W / 2), 109, (uint16_t) (W / 2 - 12), 1, cyan, bg);
+    aa_glow(AA_VAL, (int16_t) ((W - mw) / 2), (int16_t) (104 - up), amber, th_rgb(90, 56, 0), model, 0);
+    _ui_drawHudLine((int16_t) (109 - up));
     /* the modes, each in its colour */
-    static const char *const modes[DEC_COUNT] = {"406", "APRS", "POCSAG", "SONDE", "SSTV", "ISM"};
+    /* the six modes that fit on the line */
+    enum { NSPL = 6 };
+    static const char *const modes[NSPL] = {"406", "APRS", "POCSAG", "SONDE", "SSTV", "ISM"};
     int16_t tw = 0;
-    for(int i = 0; i < DEC_COUNT; i++) tw = (int16_t) (tw + aa_width(AA_TINY, modes[i]));
-    int16_t gap = (int16_t) ((W - 14 - tw) / (DEC_COUNT - 1));
+    for(int i = 0; i < NSPL; i++) tw = (int16_t) (tw + aa_width(AA_TINY, modes[i]));
+    int16_t gap = (int16_t) ((W - 14 - tw) / (NSPL - 1));
     if(gap > 6) gap = 6;
-    int16_t x = (int16_t) ((W - (tw + gap * (DEC_COUNT - 1))) / 2);
-    for(int i = 0; i < DEC_COUNT; i++)
+    int16_t x = (int16_t) ((W - (tw + gap * (NSPL - 1))) / 2);
+    for(int i = 0; i < NSPL; i++)
     {
-        aa_text(AA_TINY, x, 121, th_modeColor((uint8_t) i), modes[i]);
+        aa_text(AA_TINY, x, (int16_t) (121 - up), th_modeColor((uint8_t) i), modes[i]);
         x = (int16_t) (x + aa_width(AA_TINY, modes[i]) + gap);
     }
 
@@ -1428,9 +1520,14 @@ const uint8_t aprsPopTimes[APRS_POP_N] = {10, 20, 30, 60, 0, 5};
 /* FM listening where the background APRS decoder runs (threads.c aprsListen) */
 static bool _ui_aprsBand(void)
 {
+#ifdef PLATFORM_RD55
+    return (state.settings.aprs_fm_off == 0) && (state.channel.mode == OPMODE_FM) &&
+           cps_rd55_isAprsFreq(state.channel.rx_frequency);
+#else
     return (state.settings.aprs_fm_off == 0) && (state.channel.mode == OPMODE_FM) &&
            (state.channel.rx_frequency >= 144000000) &&
            (state.channel.rx_frequency <= 148000000);
+#endif
 }
 
 /*
@@ -1482,21 +1579,8 @@ static void _ui_aprsTick(long long now)
     uint8_t idx = (state.settings.aprs_popup < APRS_POP_N) ? state.settings.aprs_popup : 0;
     if(aprsPopTimes[idx] == 0) return;
 
-    /* the same station again within 30 s (its packet repeated by a
-     * digipeater, seen on air a few seconds after the first one): the card
-     * count goes up, but no new popup and the screen stays as it is */
-    static uint32_t  lastKey = 0;
-    static long long lastPop = 0;
-    declog_entry_t   top;
-    uint32_t         total;
-    if(declog_getTop(&top, &total))
-    {
-        bool again = (top.key != 0) && (top.key == lastKey) && ((now - lastPop) < 30000);
-        lastKey = top.key;
-        if(again && (ui_state.aprs_pop_until == 0)) return;
-    }
-    lastPop = now;
-
+    /* every decoded frame gets its popup, also the same station again a
+     * few seconds later: only the digipeater filters repeats (aprs_digi.c) */
     ui_state.aprs_pop_until = now + 1000LL * aprsPopTimes[idx];
     _ui_exitStandby(now);
 }
@@ -1517,7 +1601,11 @@ void _ui_openMode(uint8_t kind, bool *sync_rtx)
     }
 
     freq_t f = state.channel.rx_frequency;
-    if((m->def != 0) && ((f < m->lo) || (f > m->hi)) && _ui_freq_check_limits(m->def))
+    /* sondes re-tuned for amateur use transmit in the 70 cm band: a VFO
+     * already on 430-440 MHz is kept */
+    bool hamSonde = (kind == DEC_SONDE) && (f >= 430000000) && (f <= 440000000);
+    ui_state.dec_fin = false;
+    if((m->def != 0) && ((f < m->lo) || (f > m->hi)) && !hamSonde && _ui_freq_check_limits(m->def))
     {
         if(!ui_state.dec_retuned)
         {
@@ -1576,6 +1664,60 @@ static void _ui_sarsatEnter(bool *sync_rtx)
     _ui_openMode(DEC_SARSAT, sync_rtx);
 }
 
+/*
+ * Frequency entry inside a mode (#): six digits MHz.kHz, whatever the VFO
+ * step, applied once complete or on MENU (zeros behind); EXIT deletes a
+ * digit then gives up. The VFO gets its own frequency back when the mode is
+ * left. lo / hi: limits of the mode (0: those of the radio only).
+ */
+static void _ui_decFreqKeys(kbd_msg_t msg, bool *sync_rtx, freq_t lo, freq_t hi)
+{
+    bool apply = false;
+    if(input_isNumberPressed(msg))
+    {
+        if(!msg.long_press && (ui_state.v6_ndigits < 6))
+            ui_state.v6_digits[ui_state.v6_ndigits++] = input_getPressedNumber(msg);
+        apply = (ui_state.v6_ndigits >= 6);
+    }
+    else if(msg.keys & KEY_ENTER)
+        apply = (ui_state.v6_ndigits > 0);
+    else if(msg.keys & KEY_ESC)
+    {
+        if(ui_state.v6_ndigits > 1) ui_state.v6_ndigits--;
+        else ui_state.dec_fin = false;
+    }
+    else
+        ui_state.dec_fin = false;
+
+    if(apply)
+    {
+        uint32_t khz = 0;
+        for(uint8_t i = 0; i < 6; i++)
+            khz = khz * 10 + ((i < ui_state.v6_ndigits) ? ui_state.v6_digits[i] : 0);
+        freq_t nf = (freq_t) khz * 1000u;
+        bool ok = _ui_freq_check_limits(nf);
+        if((hi != 0) && ((nf < lo) || (nf > hi))) ok = false;
+        if(ok)
+        {
+            if(!ui_state.dec_retuned)
+            {
+                ui_state.dec_prev_rx = state.channel.rx_frequency;
+                ui_state.dec_prev_tx = state.channel.tx_frequency;
+                ui_state.dec_retuned = true;
+                state.dec_rx      = ui_state.dec_prev_rx;
+                state.dec_tx      = ui_state.dec_prev_tx;
+                state.dec_restore = true;
+            }
+            state.channel.rx_frequency = nf;
+            state.channel.tx_frequency = nf;
+            state.ism_scan = false;
+            *sync_rtx = true;
+        }
+        ui_state.dec_fin = false;
+    }
+    if(!ui_state.dec_fin) ui_state.v6_ndigits = 0;
+}
+
 static void _ui_sarsatExit(bool *sync_rtx)
 {
     _ui_closeMode(sync_rtx);
@@ -1598,34 +1740,56 @@ static void _ui_openLauncher(void)
 const char *const keyFnNames[KF_COUNT] =
 {
     "OFF", "MODES", "MACRO", "MON", "POWER", "W/N", "LOCK",
-    "SPEC", "VFO/MR", "APRS", "SARSAT", "SCREEN", "BRIGHT", "VOICE"
+    "SPEC", "VFO/MR", "APRS", "SARSAT", "SCREEN", "-", "VOICE",
+    "A/B", "BEACON", "1750"
 };
 
 /* defaults (stored 0): F1 modes / lock, MONI OpenRTX macro menu as before,
- * F2 modes / monitor */
+ * F2 modes / monitor, P1 VFO A/B / VFO-MR, P2 power / W-N */
+#ifdef PLATFORM_RD55
+/* RD-55 Pro. The VFO/MR key (F1) and the A/B key (F2) do what is printed on
+ * them, at once (no long press function), and are not settable. The three
+ * other keys are: P1 the key right of A/B (modes / lock), MONI and P2 the two
+ * side keys (macro menu, power / W-N) */
 static const uint8_t keyFnDefault[KEY_SLOTS] =
 {
-    KF_MODES, KF_LOCK, KF_MACRO, KF_MACRO, KF_MODES, KF_MONITOR
+    KF_VFOMR, KF_NONE, KF_MACRO, KF_MACRO, KF_VFOAB, KF_NONE,
+    KF_MODES, KF_LOCK, KF_POWER, KF_WN
 };
+#define KEY_SLOT_FIXED(slot) (((slot) < 2) || (((slot) >= 4) && ((slot) < 6)))
+#else
+static const uint8_t keyFnDefault[KEY_SLOTS] =
+{
+    KF_MODES, KF_LOCK, KF_MACRO, KF_MACRO, KF_MODES, KF_MONITOR,
+    KF_VFOAB, KF_VFOMR, KF_POWER, KF_WN
+};
+#define KEY_SLOT_FIXED(slot) (false)
+#endif
+
+/* where a slot is stored: side keys in keyfn[], P1 / P2 in keyfn2[] */
+static uint8_t *keyFnStore(uint8_t slot)
+{
+    return (slot < 6) ? &state.settings.keyfn[slot] : &state.settings.keyfn2[slot - 6];
+}
 
 uint8_t ui_keyFn(uint8_t slot)
 {
     if(slot >= KEY_SLOTS) return KF_NONE;
-    uint8_t v = state.settings.keyfn[slot];
+    if(KEY_SLOT_FIXED(slot)) return keyFnDefault[slot];
+    uint8_t v = *keyFnStore(slot);
     if((v == 0) || (v > KF_COUNT)) return keyFnDefault[slot];
     return (uint8_t) (v - 1);
 }
 
 void ui_setKeyFn(uint8_t slot, uint8_t fn)
 {
-    if((slot >= KEY_SLOTS) || (fn >= KF_COUNT)) return;
-    state.settings.keyfn[slot] = (fn == keyFnDefault[slot]) ? 0 : (uint8_t) (fn + 1);
+    if((slot >= KEY_SLOTS) || (fn >= KF_COUNT) || KEY_SLOT_FIXED(slot)) return;
+    *keyFnStore(slot) = (fn == keyFnDefault[slot]) ? 0 : (uint8_t) (fn + 1);
 }
 
 static void _ui_keyFnRun(uint8_t fn, bool *sync_rtx)
 {
     static const uint32_t pwr[3] = {1000, 2500, 5000};
-    static const uint8_t  bright[3] = {100, 50, 20};
 
     if(ui_state.input_locked && (fn != KF_LOCK)) return;
 
@@ -1677,6 +1841,10 @@ static void _ui_keyFnRun(uint8_t fn, bool *sync_rtx)
         case KF_APRS:
             _ui_openMode(DEC_APRS, sync_rtx);
             break;
+        case KF_BEACON:
+            /* APRS beacon on the current FM frequency */
+            if(state.channel.mode == OPMODE_FM) aprstx_request();
+            break;
         case KF_SARSAT:
             _ui_openMode(DEC_SARSAT, sync_rtx);
             break;
@@ -1684,35 +1852,51 @@ static void _ui_keyFnRun(uint8_t fn, bool *sync_rtx)
             _ui_enterStandby();
             break;
         case KF_BRIGHT:
-        {
-            uint8_t b = state.settings.brightness;
-            state.settings.brightness = (b > 60) ? bright[1] : (b > 30) ? bright[2] : bright[0];
-            display_setBacklightLevel(state.settings.brightness);
+            /* former brightness steps: the backlight is no longer dimmed
+             * (1 kHz buzz in the audio); the slot keeps the numbering of
+             * the stored key functions */
             break;
-        }
         case KF_VOICE:
             if(state.settings.vpLevel > vpBeep)
                 vp_replayLastPrompt();
+            break;
+        case KF_VFOAB:
+            v6_vfoSwap(sync_rtx);
             break;
         default:
             break;
     }
 }
 
-/* Returns true when the event was a side key press / long press / release
- * handled here. MONI with the MACRO function keeps the OpenRTX macro menu
- * (MONI held + a digit, long press latches it). */
+/* Returns true when the event was a side key (or P1 / P2) press / long press
+ * / release handled here. MONI with the MACRO function keeps the OpenRTX
+ * macro menu (MONI held + a digit, long press latches it). */
 static bool _ui_sideKeys(kbd_msg_t msg, bool *sync_rtx)
 {
-    static const uint32_t mask[3] = {KEY_F1, KEY_MONI, KEY_F2};
+    static const uint32_t mask[5] = {KEY_F1, KEY_MONI, KEY_F2, KEY_P1, KEY_P2};
     static uint8_t pending = 0;               /* key + 1 waiting for its release */
+    static uint8_t toneKey = 0;               /* key + 1 holding the 1750 Hz tone */
 
     bool mainScr = ((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM)) &&
                    (ui_state.edit_mode == false);
     if(!mainScr || macro_menu)
     {
         pending = 0;
+        if(state.tone_key) { state.tone_key = false; *sync_rtx = true; }
+        toneKey = 0;
         return false;
+    }
+
+    /* function 1750: transmission with the tone as long as the key is held */
+    if(toneKey != 0)
+    {
+        if((msg.keys & mask[toneKey - 1]) == 0)
+        {
+            toneKey = 0;
+            state.tone_key = false;
+            *sync_rtx = true;
+        }
+        return true;
     }
 
     /* release of a key that waited: its short function */
@@ -1724,19 +1908,42 @@ static bool _ui_sideKeys(kbd_msg_t msg, bool *sync_rtx)
         return true;
     }
 
-    for(uint8_t k = 0; k < 3; k++)
+    for(uint8_t k = 0; k < 5; k++)
     {
         if((msg.keys & mask[k]) == 0) continue;
         uint8_t fs = ui_keyFn((uint8_t) (2 * k));
         uint8_t fl = ui_keyFn((uint8_t) (2 * k + 1));
         if((k == 1) && (fs == KF_MACRO)) return false;      /* legacy MONI */
 
+        bool lockd = ui_state.input_locked;
         if(msg.long_press)
         {
             if(pending == k + 1)
             {
                 pending = 0;
-                _ui_keyFnRun(fl, sync_rtx);
+                if(fl == KF_1750)
+                {
+                    /* on the long press: tone from now until the release */
+                    if(!lockd && (state.channel.mode == OPMODE_FM))
+                    {
+                        toneKey = (uint8_t) (k + 1);
+                        state.tone_key = true;
+                        *sync_rtx = true;
+                    }
+                }
+                else
+                    _ui_keyFnRun(fl, sync_rtx);
+            }
+            return true;
+        }
+        if(fs == KF_1750)
+        {
+            /* on the short press: at once, the long function is not used */
+            if(!lockd && (state.channel.mode == OPMODE_FM))
+            {
+                toneKey = (uint8_t) (k + 1);
+                state.tone_key = true;
+                *sync_rtx = true;
             }
             return true;
         }
@@ -1745,6 +1952,38 @@ static bool _ui_sideKeys(kbd_msg_t msg, bool *sync_rtx)
         return true;
     }
     return false;
+}
+
+static bool mrRestored = false;     /* VFO / MR choice of the shown VFO restored at power-on */
+
+/*
+ * Codeplug channel or VFO: where the DMR channel settings come from (the
+ * menus keep the main screen they were opened from), what the flash keeps as
+ * the VFO (state.c savedChannel) and the VFO / MR choice of the VFO shown for
+ * the next power-on. Run on every event: a side key that switches VFO <-> MR
+ * returns before the end of the key handling, and the state then stayed
+ * "VFO" until another key (2026-11-15: MR not restored after a restart, and
+ * the memory channel saved as the VFO frequency).
+ */
+static void _ui_syncMem(bool *sync_rtx)
+{
+    if(!mrRestored) return;             /* not before the power-on restore */
+
+    bool mem = state.chan_mem;
+    if(state.ui_screen == MAIN_MEM) mem = true;
+    if((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_VFO_INPUT)) mem = false;
+    if(mem != state.chan_mem)
+    {
+        state.chan_mem = mem;
+        *sync_rtx = true;
+    }
+    uint8_t cm = mem ? 1 : 0;
+    if((state.vfo_other.cur_mr != cm) ||
+       (mem && (state.vfo_other.cur_chan != state.channel_index)))
+    {
+        state.vfo_other.cur_mr   = cm;
+        state.vfo_other.cur_chan = state.channel_index;
+    }
 }
 
 void ui_updateFSM(bool *sync_rtx)
@@ -1762,11 +2001,28 @@ void ui_updateFSM(bool *sync_rtx)
     redraw_needed = true;
     if(standby) redraw_needed = false;
 
+    // Power-on: the VFO shown comes back on its memory channel when it was
+    // left on one (VFO / MR kept per VFO, like the UV-K5 v6)
+    if(!mrRestored && (state.ui_screen == MAIN_VFO))
+    {
+        mrRestored = true;
+        if(state.vfo_other.cur_mr == 1)
+        {
+            state.vfo_channel = state.channel;
+            if(_ui_fsm_loadChannel((int16_t) state.vfo_other.cur_chan, sync_rtx) != -1)
+            {
+                state.ui_screen = MAIN_MEM;
+                state.chan_mem  = true;
+            }
+        }
+    }
+    _ui_syncMem(sync_rtx);
+
     // Check if battery has enough charge to operate.
     // Check is skipped if there is an ongoing transmission, since the voltage
     // drop caused by the RF PA power absorption causes spurious triggers of
     // the low battery alert.
-    bool txOngoing = platform_getPttStatus();
+    bool txOngoing = platform_getPttStatus() || state.tone_key;
 #if !defined(PLATFORM_TTWRPLUS)
     if ((!state.emergency) && (!txOngoing) && (state.charge <= 0))
     {
@@ -2011,6 +2267,18 @@ void ui_updateFSM(bool *sync_rtx)
             // Decoder modes other than SARSAT
             case MAIN_DECODER:
                 if(msg.keys == 0) break;
+                if(ui_state.dec_fin)
+                {
+                    _ui_decFreqKeys(msg, sync_rtx, 0, 0);
+                    break;
+                }
+                if((msg.keys & KEY_HASH) && !msg.long_press && (ui_state.dec_kind != DEC_SSTV))
+                {
+                    ui_state.dec_fin    = true;
+                    ui_state.v6_ndigits = 0;
+                    ui_state.dec_view   = 0;
+                    break;
+                }
                 if(msg.keys & KEY_ESC)
                 {
                     if(ui_state.dec_view != 0) ui_state.dec_view = 0;
@@ -2025,6 +2293,19 @@ void ui_updateFSM(bool *sync_rtx)
                 else if((msg.keys & KEY_5) && !msg.long_press)
                 {
                     ui_state.dec_view = (ui_state.dec_view == 1) ? 0 : 1;
+                }
+                else if((msg.keys & KEY_STAR) && (ui_state.dec_kind == DEC_MARINE) && !msg.long_press)
+                {
+                    // Marine: AIS 1 (161.975), AIS 2 (162.025), DSC channel 70
+                    // (156.525), then back; ATIS is heard on the voice channel
+                    // tuned before the mode was opened
+                    static const freq_t ch[3] = {161975000, 162025000, 156525000};
+                    uint8_t k = 0;
+                    for(uint8_t i = 0; i < 3; i++)
+                        if(state.channel.rx_frequency == ch[i]) k = (uint8_t) ((i + 1) % 3);
+                    state.channel.rx_frequency = ch[k];
+                    state.channel.tx_frequency = ch[k];
+                    *sync_rtx = true;
                 }
                 else if((msg.keys & KEY_STAR) && (ui_state.dec_kind == DEC_ISM) && !msg.long_press)
                 {
@@ -2071,7 +2352,21 @@ void ui_updateFSM(bool *sync_rtx)
                 }
                 break;
             case MAIN_SARSAT:
-                if(msg.keys & KEY_ESC)
+                if(ui_state.dec_fin)
+                {
+                    // frequency entry (#), beacons on 406.028, 406.037...
+                    if(msg.keys != 0)
+                        _ui_decFreqKeys(msg, sync_rtx, _ui_modeDef(DEC_SARSAT)->lo,
+                                        _ui_modeDef(DEC_SARSAT)->hi);
+                    break;
+                }
+                if((msg.keys & KEY_HASH) && !msg.long_press)
+                {
+                    ui_state.dec_fin     = true;
+                    ui_state.v6_ndigits  = 0;
+                    ui_state.sarsat_view = 0;
+                }
+                else if(msg.keys & KEY_ESC)
                 {
                     _ui_sarsatExit(sync_rtx);
                 }
@@ -2138,7 +2433,7 @@ void ui_updateFSM(bool *sync_rtx)
                         {
                             _ui_textInputConfirm(ui_state.new_callsign);
                             // Save selected dst ID and disable input mode
-                            strncpy(state.settings.m17_dest, ui_state.new_callsign, 10);
+                            strncpy(state.settings.m17_dest, ui_state.new_callsign, sizeof(state.settings.m17_dest) - 1);
                             ui_state.edit_mode = false;
                             *sync_rtx = true;
                             vp_announceM17Info(NULL,  ui_state.edit_mode,
@@ -2179,6 +2474,11 @@ void ui_updateFSM(bool *sync_rtx)
                         // Save VFO channel
                         state.vfo_channel = state.channel;
                         int result = _ui_fsm_loadChannel(state.channel_index, sync_rtx);
+                        #ifdef PLATFORM_RD55
+                        // no channel of the user (left): the APRS one
+                        if(result == -1)
+                            result = _ui_fsm_loadChannel(RD55_APRS_POS, sync_rtx);
+                        #endif
                         // Read successful and channel is valid
                         if(result != -1)
                         {
@@ -2285,7 +2585,7 @@ void ui_updateFSM(bool *sync_rtx)
                         {
                             _ui_textInputConfirm(ui_state.new_callsign);
                             // Save selected dst ID and disable input mode
-                            strncpy(state.settings.m17_dest, ui_state.new_callsign, 10);
+                            strncpy(state.settings.m17_dest, ui_state.new_callsign, sizeof(state.settings.m17_dest) - 1);
                             ui_state.edit_mode = false;
                             *sync_rtx = true;
                         }
@@ -2386,14 +2686,22 @@ void ui_updateFSM(bool *sync_rtx)
                     }
                     else if(msg.keys & KEY_UP || msg.keys & KNOB_RIGHT)
                     {
+                        #ifdef PLATFORM_RD55
+                        _ui_fsm_loadChannel(cps_rd55_step(state.channel_index, 1), sync_rtx);
+                        #else
                         _ui_fsm_loadChannel(state.channel_index + 1, sync_rtx);
+                        #endif
                         vp_announceChannelName(&state.channel,
                                                state.channel_index+1,
                                                queueFlags);
                     }
                     else if(msg.keys & KEY_DOWN || msg.keys & KNOB_LEFT)
                     {
+                        #ifdef PLATFORM_RD55
+                        _ui_fsm_loadChannel(cps_rd55_step(state.channel_index, -1), sync_rtx);
+                        #else
                         _ui_fsm_loadChannel(state.channel_index - 1, sync_rtx);
+                        #endif
                         vp_announceChannelName(&state.channel,
                                                state.channel_index+1,
                                                queueFlags);
@@ -2427,7 +2735,11 @@ void ui_updateFSM(bool *sync_rtx)
                     else if(state.ui_screen == MENU_CHANNEL)
                     {
                         channel_t channel;
+                        #ifdef PLATFORM_RD55
+                        if(cps_readChannel(&channel, cps_rd55_listPos(ui_state.menu_selected + 1)) != -1)
+                        #else
                         if(cps_readChannel(&channel, ui_state.menu_selected + 1) != -1)
+                        #endif
                             ui_state.menu_selected += 1;
                     }
                     else if(state.ui_screen == MENU_CONTACTS)
@@ -2468,7 +2780,11 @@ void ui_updateFSM(bool *sync_rtx)
                         // If we were in VFO mode, save VFO channel
                         if(ui_state.last_main_state == MAIN_VFO)
                             state.vfo_channel = state.channel;
+                        #ifdef PLATFORM_RD55
+                        _ui_fsm_loadChannel((int16_t) cps_rd55_listPos(ui_state.menu_selected), sync_rtx);
+                        #else
                         _ui_fsm_loadChannel(ui_state.menu_selected, sync_rtx);
+                        #endif
                         // Switch to MEM screen
                         state.ui_screen = MAIN_MEM;
                     }
@@ -3208,6 +3524,8 @@ void ui_updateFSM(bool *sync_rtx)
                 break;
         }
 
+        _ui_syncMem(sync_rtx);
+
         // Enable Tx only if in MAIN_VFO or MAIN_MEM states, or on the DMR
         // screen (DMR transmission with the PTT)
         bool inMemOrVfo = (state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM) ||
@@ -3259,8 +3577,54 @@ void ui_updateFSM(bool *sync_rtx)
         if(_ui_modeActivity())
             _ui_exitStandby(now);
 
-        bool sqlLight = rtx_rxSquelchOpen() && !_ui_quietSquelch();
-        if (txOngoing || sqlLight || (state.volume != last_state.volume))
+        /*
+         * What keeps the screen lit past BLTime (2026-11-14 review):
+         * - a reception: the squelch opened by a signal, not held open by
+         *   MON or Sql 0 (the screen then never went dark);
+         * - the volume knob turned (see below);
+         * - a transmission.
+         *
+         * Volume knob, zones of the audio law (audio_MDx.cpp DAC_OFF /
+         * DAC_ON): at its stop the reading jumps 0..8 (user, Pot/reg,
+         * 2026-11-14), the DAC is off at 10 or less and back on at 16 or
+         * more. In the zero zone nothing counts; leaving it or coming back
+         * to it lights the screen; above it a step of 4 or more from where
+         * the screen last saw the knob.
+         */
+        static bool    volInit = false, volZero = false;
+        static uint8_t volRef  = 0;
+#ifdef PLATFORM_RD55
+        /* RD-55: steady reading, 0 at the stop and audible from the first
+         * step (1 of 128, here 2 of 255) */
+        const uint8_t  VOL_OFF = 1, VOL_ON = 2, VOL_STEP = 4;
+#else
+        const uint8_t  VOL_OFF = 10, VOL_ON = 16, VOL_STEP = 4;
+#endif
+        uint8_t vk = state.volume;
+        bool volMoved = false;
+        if(!volInit)
+        {
+            volInit = true;
+            volZero = (vk < VOL_ON);
+            volRef  = vk;
+        }
+        else if(volZero)
+        {
+            if(vk >= VOL_ON) { volZero = false; volRef = vk; volMoved = true; }
+        }
+        else if(vk <= VOL_OFF)
+        {
+            volZero  = true;
+            volMoved = true;
+        }
+        else
+        {
+            int dv = (int) vk - (int) volRef;
+            if((dv >= VOL_STEP) || (dv <= -VOL_STEP)) { volRef = vk; volMoved = true; }
+        }
+        bool sqlForced = state.monitor || (state.settings.sqlLevel == 0);
+        bool sqlLight = rtx_rxSquelchOpen() && !_ui_quietSquelch() && !sqlForced;
+        if (txOngoing || sqlLight || volMoved)
         {
             _ui_exitStandby(now);
             return;
@@ -3290,6 +3654,7 @@ bool ui_updateGUI()
     if(redraw_needed == false)
         return false;
 
+    applyMargin(&last_state.settings);
     if(!layout_ready)
     {
         _ui_calculateLayout(&layout);

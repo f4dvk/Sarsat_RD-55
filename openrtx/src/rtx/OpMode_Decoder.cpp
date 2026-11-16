@@ -3,6 +3,7 @@
  *
  * OpMode_Decoder.cpp -- see OpMode_Decoder.hpp.
  */
+#include "protocols/DECODERS/dec_mem.h"
 #include "interfaces/platform.h"
 #include "interfaces/delays.h"
 #include "interfaces/radio.h"
@@ -125,6 +126,11 @@ void OpMode_Decoder::dwellCheck()
     }
 }
 
+#ifdef RD55_TRACE
+extern "C" void rd55_trace(char tag, const uint16_t *v, uint8_t n);
+extern "C" uint16_t rd55_adc1(uint8_t channel);
+#endif
+
 OpMode_Decoder::~OpMode_Decoder()
 {
     stopCapture();
@@ -170,10 +176,10 @@ void OpMode_Decoder::startCapture(uint8_t k)
 
     // 50 ms halves of a circular double buffer
     streamHalf = dec->rate / 20;
-    streamBuf  = (stream_sample_t *) malloc(2 * streamHalf * sizeof(stream_sample_t));
+    streamBuf  = (stream_sample_t *) dec_alloc(2 * streamHalf * sizeof(stream_sample_t));
     if((streamBuf == NULL) || (dec->start(dec->rate) == false))
     {
-        free(streamBuf);
+        dec_free(streamBuf);
         streamBuf = NULL;
         declog_noMemory();
         return;
@@ -199,7 +205,7 @@ void OpMode_Decoder::stopCapture()
         dec->stop();
     running = false;
 
-    free(streamBuf);
+    dec_free(streamBuf);
     streamBuf = NULL;
     declog_end();
 }
@@ -228,6 +234,17 @@ void OpMode_Decoder::measureLevel(const stream_sample_t *s, size_t n)
     while((r + 1) * (r + 1) <= ms) r++;          // integer square root, small
     declog_level((uint16_t) r, (uint16_t) pk, (uint16_t) mean,
                  (uint8_t) ((clip * 100) / n));
+#ifdef RD55_TRACE
+    static uint8_t div = 0;
+    if(++div >= 10)
+    {
+        div = 0;
+        uint16_t v[6] = { (uint16_t) r, (uint16_t) pk, (uint16_t) mean,
+                          (uint16_t) ((clip * 100) / n),
+                          rd55_adc1(8), rd55_adc1(0) };
+        rd55_trace('D', v, 6);
+    }
+#endif
 }
 
 void OpMode_Decoder::update(rtxStatus_t *const status, const bool newCfg)

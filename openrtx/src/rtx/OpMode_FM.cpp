@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include "protocols/DECODERS/dec_mem.h"
 #include "interfaces/platform.h"
 #include "interfaces/delays.h"
 #include "interfaces/radio.h"
@@ -14,7 +15,15 @@
 #include "protocols/DECODERS/declog.h"
 #include "core/afspec.h"
 #include "rtx/fmcap.h"
+#include "rtx/aprstx.h"
+#include "protocols/DECODERS/aprs_tx.h"
+#include "protocols/DECODERS/aprs_digi.h"
+#include "core/state.h"
+#ifdef PLATFORM_RD55
+#include "drivers/NVM/nvmem_RD55.h"
+#endif
 #include <stdlib.h>
+#include <string.h>
 
 #if defined(PLATFORM_TTWRPLUS)
 #include "drivers/baseband/AT1846S.h"
@@ -45,6 +54,10 @@ void _setVolume()
 
 /* capture diagnostics (fmcap.h), written by the rtx thread */
 static fmcap_stats_t capStats;
+#ifdef RD55_TRACE
+extern "C" void rd55_trace(char tag, const uint16_t *v, uint8_t n);
+extern "C" uint32_t declog_seq(void);
+#endif
 static long long     capLastGet = 0;
 
 extern "C" void fmcap_getStats(fmcap_stats_t *s)
@@ -77,9 +90,158 @@ static void capLevel(const stream_sample_t *d, size_t n)
     capStats.clip = (uint8_t) ((clip * 100) / n);
 }
 
+/*
+ * APRS beacon transmission, see rtx/aprstx.h. 24 kHz, 20 samples per bit,
+ * 40 ms blocks: the output stream paces the update loop while on the air.
+ */
+static const uint32_t APRS_TX_RATE = 24000;
+static const size_t   APRS_TX_HALF = 960;
+static const uint16_t APRS_TX_DELAY_MS   = 300;     // flags ahead of the frame
+static const long long APRS_TX_MAX_MS    = 4500;    // a beacon is ~1 s, a repeated frame up to ~2.5 s: safety stop
+static const long long APRS_WAIT_MS      = 10000;   // wait for a clear channel
+static const long long APRS_FIRST_MS     = 30000;   // first automatic beacon
+static const long long APRS_RETRY_MS     = 60000;   // beacon again after a busy channel
+static const long long APRS_CAL_MAX_MS   = 60000;   // calibration tone: safety stop
+static const int16_t   APRS_TX_AMP       = 30000;   // 2200 Hz peak, full scale for the PWM
+// 1750 Hz key: the tone on the same path as the AFSK, at its own fixed input
+// gain (+9 dB, TONE_KEY_LVL; the former AprCal default). 28 kHz = exactly 16 samples per cycle.
+// Level like an AT-D878 (2.85 kHz measured), which opens a repeater that a
+// 1.1 kHz tone at 1750 Hz did not open (2026-11-15: a Yaesu FT-2D opens it
+// with 1.1 kHz, but at 1736 Hz). The HR_C6000 limits the deviation near
+// 3 kHz, the level is not proportional up there (LibreSDR, steady part of
+// the tone): 28500 -> 3.07 kHz, 26450 -> 2.99 kHz; the linear law (1.29 kHz
+// at 30000 with 9 dB less gain) would give 3.46 and 3.21 kHz. 24200 is the
+// estimate for 2.85 kHz.
+static const int16_t   TONE_KEY_AMP      = 24200;
+static const uint32_t  TONE_KEY_RATE     = 28000;
+static const long long TONE_KEY_MAX_MS   = 30000;   // safety stop, then the key must be released
+
+const char *const aprsSymNames[APRS_SYM_N] =
+{
+    "Person", "Car", "House", "Bike", "Moto", "Truck", "Van", "Boat",
+    "Yagi", "Digi", "Dot", "X"
+};
+const char aprsSymCodes[APRS_SYM_N][2] =
+{
+    {'/', '['}, {'/', '>'}, {'/', '-'}, {'/', 'b'}, {'/', '<'}, {'/', 'k'},
+    {'/', 'v'}, {'/', 'Y'}, {'/', 'y'}, {'/', '#'}, {'/', '/'}, {'/', '.'}
+};
+const uint8_t aprsBeaconMin[APRS_BCN_N] = {0, 1, 2, 5, 10, 30, 60};
+
+static volatile bool    aprsTxReq   = false;
+static volatile uint8_t aprsTxState = APRSTX_IDLE;
+static volatile uint16_t aprsTxCount = 0;
+static uint8_t          aprsTxFrame[APRS_TX_MAX_FRAME];
+static afsk_tx_t        aprsAfsk;
+static void keyAprsTx(rtxStatus_t *const status, uint32_t mW = 0, bool tone = false);
+
+// frequency of the 1750 key tone (Service -> Tone), kept inside 1650..1850 Hz
+static uint32_t toneHz(const rtxStatus_t *status)
+{
+    uint32_t f = status->toneHz;
+    return ((f < 1650) || (f > 1850)) ? 1750 : f;
+}
+
+// audio source of a running transmission, from status->txMcu (radio_UV3x0.cpp)
+#ifdef PLATFORM_RD55
+extern "C" bool radio_rd55ChannelBusy(freq_t freq);
+#endif
+#if defined(PLATFORM_DM1701) || defined(PLATFORM_MDUV3x0) || defined(PLATFORM_RD55)
+extern "C" void radio_txAudioSource(void);
+#else
+static void radio_txAudioSource(void) { }
+#endif
+
+/*
+ * Frames to transmit other than the beacon: one repeated by the digipeater,
+ * or one received from a KISS client on the USB serial port. One slot: it is
+ * free again once the frame has been sent (or given up, channel busy).
+ */
+static uint8_t          aprsQFrame[330];
+static volatile uint16_t aprsQLen   = 0;
+static bool             aprsQOnAir  = false;
+static aprs_digi_t      aprsDigiSt;
+static kiss_rx_t        aprsKissRx;
+static uint8_t          aprsDigiMode = 0;       // copies of the rtx status for the tap
+static bool             aprsKissOn   = false;
+
+// USB serial port (STM32 targets); the emulator has none
+#if defined(PLATFORM_DM1701) || defined(PLATFORM_MDUV3x0)
+extern "C" {
+ssize_t vcom_writeBlock(const void *buf, size_t len);
+ssize_t vcom_readBlock(void *buf, size_t len);
+bool    vcom_configured(void);
+bool    vcom_reading(void);
+}
+static bool kissHost() { return vcom_configured() && vcom_reading(); }
+#else
+static ssize_t vcom_writeBlock(const void *buf, size_t len) { (void) buf; return (ssize_t) len; }
+static ssize_t vcom_readBlock(void *buf, size_t len) { (void) buf; (void) len; return 0; }
+static bool kissHost() { return false; }
+#endif
+
+// every intact frame heard by the background APRS decoder (rtx thread)
+static void aprsFrameTap(const uint8_t *ax25, int len)
+{
+    if(aprsKissOn && kissHost())
+    {
+        static uint8_t k[2 * 330 + 4];
+        int n = kiss_encode(ax25, len, k, sizeof(k));
+        if(n > 0) vcom_writeBlock(k, (size_t) n);
+    }
+    if((aprsDigiMode != 0) && (aprsQLen == 0) && aprstx_callOk(state.settings.callsign))
+    {
+        int n = aprs_digi_process(&aprsDigiSt, aprsDigiMode, state.settings.callsign,
+                                  aprs_cfgSsid(&state.settings), ax25, len,
+                                  (uint32_t) getTick(), aprsQFrame, sizeof(aprsQFrame));
+        if(n > 0) aprsQLen = (uint16_t) n;
+    }
+}
+
+static volatile bool    aprsCalReq  = false;
+static volatile bool    aprsCalAir  = false;
+
+static volatile uint32_t aprsCalMwReq = 0;      // carrier only, mW (0: 2200 Hz tone)
+
+extern "C" void aprstx_cal(bool on)
+{
+    aprsCalMwReq = 0;
+    aprsCalReq   = on;
+}
+
+extern "C" void aprstx_carrier(uint32_t mW)
+{
+    aprsCalMwReq = mW;
+    aprsCalReq   = (mW != 0);
+}
+
+extern "C" bool aprstx_calOn(void)
+{
+    return aprsCalAir;
+}
+
+extern "C" void aprstx_request(void)
+{
+    aprsTxState = APRSTX_WAIT;
+    aprsTxReq   = true;
+}
+
+extern "C" uint8_t aprstx_state(void)
+{
+    return aprsTxState;
+}
+
+extern "C" uint16_t aprstx_count(void)
+{
+    return aprsTxCount;
+}
+
 OpMode_FM::OpMode_FM() : rfSqlOpen(false), sqlOpen(false), enterRx(true),
                          aprsPath(-1), aprsId(-1), aprsBuf(NULL), aprsHalf(0),
-                         aprsRun(false)
+                         aprsRun(false), aprsTxOn(false), aprsTxTail(0),
+                         aprsTxPath(-1), aprsTxId(-1), aprsTxBuf(NULL),
+                         aprsTxT0(0), aprsWaitT0(0), beaconNext(0), beaconMin(0),
+                         sideTone(false), toneLatch(false), pttTone(false), aprsCal(false), aprsCalLvl(0), aprsCalPh(0), aprsCalMw(0)
 {
 }
 
@@ -100,7 +262,7 @@ void OpMode_FM::startCapture()
 
     // 30 ms halves: the ADC paces the update loop at the usual 33 Hz
     aprsHalf = (rate * 3) / 100;
-    aprsBuf  = (stream_sample_t *) malloc(2 * aprsHalf * sizeof(stream_sample_t));
+    aprsBuf  = (stream_sample_t *) dec_alloc(2 * aprsHalf * sizeof(stream_sample_t));
     if(aprsBuf == NULL) return;
 
     aprsPath = audioPath_request(SOURCE_RTX, SINK_MCU, PRIO_RX);
@@ -119,7 +281,7 @@ void OpMode_FM::stopCapture()
     aprsId   = -1;
     aprsPath = -1;
 
-    free(aprsBuf);
+    dec_free(aprsBuf);
     aprsBuf = NULL;
     afspec_reset();
 }
@@ -128,6 +290,9 @@ void OpMode_FM::startAprs()
 {
     const decoder_t *dec = decoder_get(DEC_APRS);
 
+    aprs_digi_init(&aprsDigiSt);
+    kiss_rx_init(&aprsKissRx);
+    dec_aprs_setTap(aprsFrameTap);
     dec_aprs_setOpen(true);
     if(dec->start(dec->rate) == false)
     {
@@ -140,6 +305,7 @@ void OpMode_FM::startAprs()
 
 void OpMode_FM::stopAprs()
 {
+    dec_aprs_setTap(NULL);
     if(aprsRun)
     {
         decoder_get(DEC_APRS)->stop();
@@ -149,12 +315,380 @@ void OpMode_FM::stopAprs()
     aprsRun = false;
 }
 
+bool OpMode_FM::startAprsTx(rtxStatus_t *const status)
+{
+    // the frame, from the settings
+    aprs_beacon_t b;
+    memset(&b, 0, sizeof(b));
+    strncpy(b.call, state.settings.callsign, sizeof(b.call) - 1);
+    b.ssid = aprs_cfgSsid(&state.settings);
+    bool posOk = aprs_cfgPos(&state.settings, &b.lat_cm, &b.lon_cm);
+    uint8_t sym = state.settings.aprs_cfg & 0x0F;
+    if(sym >= APRS_SYM_N) sym = 0;
+    b.sym_table = aprsSymCodes[sym][0];
+    b.sym_code  = aprsSymCodes[sym][1];
+    b.path      = (state.settings.aprs_cfg >> 4) & 0x03;
+    b.comment   = NULL;
+
+    // a repeated frame or one from the KISS client goes first, as it is
+    const uint8_t *frame = aprsTxFrame;
+    int len;
+    aprsQOnAir = (aprsQLen != 0);
+    if(aprsQOnAir)
+    {
+        frame = aprsQFrame;
+        len   = aprsQLen;
+    }
+    else
+    {
+        len = posOk ? aprstx_buildBeacon(&b, aprsTxFrame, sizeof(aprsTxFrame)) : 0;
+        if(len == 0)
+        {
+            aprsTxState = APRSTX_NOCFG;
+            return false;
+        }
+    }
+
+    if(!openAprsTx(status))
+    {
+        aprsTxState = APRSTX_FAIL;
+        return false;
+    }
+
+    // full scale for the 8-bit PWM: the level (settings aprs_lvl) is the
+    // HR_C6000 input gain, see radio_enableTx()
+    afsk_begin(&aprsAfsk, frame, len, APRS_TX_RATE, APRS_TX_AMP, true, APRS_TX_DELAY_MS);
+
+    // first block ready before the carrier, silence in the second one
+    afsk_fill(&aprsAfsk, aprsTxBuf, APRS_TX_HALF);
+    memset(aprsTxBuf + APRS_TX_HALF, 0, APRS_TX_HALF * sizeof(stream_sample_t));
+
+    status->txMcu = 1;
+    keyAprsTx(status);
+    aprsTxId = audioStream_start(aprsTxPath, aprsTxBuf, 2 * APRS_TX_HALF,
+                                 APRS_TX_RATE, STREAM_OUTPUT | BUF_CIRC_DOUBLE);
+
+    status->opStatus = TX;
+    aprsTxOn    = true;
+    aprsCal     = false;
+    aprsTxTail  = 0;
+    aprsTxT0    = getTick();
+    aprsTxState = APRSTX_TX;
+    if(aprsTxId < 0) endAprsTx(status, APRSTX_FAIL);
+    return aprsTxOn;
+}
+
+/* transmitter on with the MCU as audio source. txDisable also covers the
+ * menus (PTT off there): the APRS frames have their own permission, aprsTxOk */
+static void keyAprsTx(rtxStatus_t *const status, uint32_t mW, bool tone)
+{
+    uint8_t  dis = status->txDisable;
+    uint32_t pwr = status->txPower;
+    status->txMcu     = tone ? 2 : 1;       // 2: 1750 Hz key, lower input gain
+    status->txDisable = 0;
+    if(mW != 0) status->txPower = mW;       // power setting: the level being trimmed
+#ifdef PLATFORM_RD55
+    // The APRS frames always go out on the APRS channel (memory 200), whatever
+    // the VFO or the memory channel in use; not the 1750 Hz key, which belongs
+    // to the frequency shown. The receiver comes back to it afterwards.
+    freq_t  txf = status->txFrequency;
+    uint8_t ten = status->txToneEn;
+    if(!tone && (mW == 0))                  // not the power trim carrier either
+    {
+        status->txFrequency = cps_rd55_aprsTxFreq();
+        status->txToneEn    = 0;
+    }
+#endif
+    radio_enableTx();
+#ifdef PLATFORM_RD55
+    status->txFrequency = txf;
+    status->txToneEn    = ten;
+#endif
+    status->txDisable = dis;
+    status->txPower   = pwr;
+}
+
+/*
+ * 1750 Hz key pressed while the PTT is held: the tone replaces the
+ * microphone on the running transmission, the carrier is not touched (a
+ * repeater that wants the carrier to go on after the tone).
+ */
+bool OpMode_FM::startPttTone(rtxStatus_t *const status)
+{
+    audioPath_release(txAudioPath);         // MIC -> RTX excludes MCU -> RTX
+    aprsTxBuf = (stream_sample_t *) dec_alloc(2 * APRS_TX_HALF * sizeof(stream_sample_t));
+    if(aprsTxBuf != NULL)
+        aprsTxPath = audioPath_request(SOURCE_MCU, SINK_RTX, PRIO_TX);
+    if((aprsTxBuf == NULL) || (aprsTxPath < 0))
+    {
+        dec_free(aprsTxBuf);
+        aprsTxBuf  = NULL;
+        aprsTxPath = -1;
+        txAudioPath = audioPath_request(SOURCE_MIC, SINK_RTX, PRIO_TX);
+        return false;
+    }
+
+    aprsCalPh = 0;
+    afsk_tone(&aprsCalPh, toneHz(status), TONE_KEY_RATE, TONE_KEY_AMP, aprsTxBuf, 2 * APRS_TX_HALF);
+    status->txMcu = 2;
+    radio_txAudioSource();
+    aprsTxId = audioStream_start(aprsTxPath, aprsTxBuf, 2 * APRS_TX_HALF, TONE_KEY_RATE,
+                                 STREAM_OUTPUT | BUF_CIRC_DOUBLE);
+    pttTone  = true;
+    aprsTxT0 = getTick();
+    if(aprsTxId < 0)
+    {
+        endPttTone(status, true);
+        return false;
+    }
+    return true;
+}
+
+void OpMode_FM::endPttTone(rtxStatus_t *const status, bool backToMic)
+{
+    if(aprsTxId >= 0) audioStream_terminate(aprsTxId);
+    if(aprsTxPath >= 0) audioPath_release(aprsTxPath);
+    aprsTxId   = -1;
+    aprsTxPath = -1;
+    dec_free(aprsTxBuf);
+    aprsTxBuf = NULL;
+    pttTone   = false;
+
+    status->txMcu = 0;
+    if(backToMic)
+    {
+        txAudioPath = audioPath_request(SOURCE_MIC, SINK_RTX, PRIO_TX);
+        radio_txAudioSource();
+    }
+}
+
+/* receiver side closed, buffer and MCU -> RTX path ready */
+bool OpMode_FM::openAprsTx(rtxStatus_t *const status)
+{
+    if(sqlOpen) audioPath_release(rxAudioPath);
+    sqlOpen = false;
+    stopAprs();
+    stopCapture();
+    radio_disableRtx();
+
+    aprsTxBuf = (stream_sample_t *) dec_alloc(2 * APRS_TX_HALF * sizeof(stream_sample_t));
+    if(aprsTxBuf != NULL)
+        aprsTxPath = audioPath_request(SOURCE_MCU, SINK_RTX, PRIO_TX);
+    if((aprsTxBuf == NULL) || (aprsTxPath < 0))
+    {
+        dec_free(aprsTxBuf);
+        aprsTxBuf   = NULL;
+        aprsTxPath  = -1;
+        enterRx     = true;
+        status->opStatus = OFF;
+        return false;
+    }
+    return true;
+}
+
+/* calibration: steady 2200 Hz at the level of the frames, or a plain carrier;
+ * key = the 1750 Hz of the key function (a window on the screen tells it,
+ * nothing in the speaker) */
+bool OpMode_FM::startAprsCal(rtxStatus_t *const status, bool key)
+{
+    if(!openAprsTx(status))
+    {
+        aprsCalReq = false;
+        return false;
+    }
+
+    aprsCalPh = 0;
+    aprsCalMw = key ? 0 : aprsCalMwReq;
+    if(key)
+        afsk_tone(&aprsCalPh, toneHz(status), TONE_KEY_RATE, TONE_KEY_AMP, aprsTxBuf, 2 * APRS_TX_HALF);
+    else if(aprsCalMw != 0)
+        memset(aprsTxBuf, 0, 2 * APRS_TX_HALF * sizeof(stream_sample_t));   // plain carrier
+    else
+        afsk_tone(&aprsCalPh, 2200, APRS_TX_RATE, APRS_TX_AMP, aprsTxBuf, 2 * APRS_TX_HALF);
+
+    status->txMcu = 1;
+    aprsCalLvl    = status->aprsLevel;
+    memcpy(aprsCalTrim, status->pwrTrim, sizeof(aprsCalTrim));
+    keyAprsTx(status, aprsCalMw, key);
+    sideTone = key;
+    aprsTxId = audioStream_start(aprsTxPath, aprsTxBuf, 2 * APRS_TX_HALF,
+                                 key ? TONE_KEY_RATE : APRS_TX_RATE,
+                                 STREAM_OUTPUT | BUF_CIRC_DOUBLE);
+
+    status->opStatus = TX;
+    aprsTxOn   = true;
+    aprsCal    = true;
+    aprsCalAir = true;
+    aprsTxT0   = getTick();
+    if(aprsTxId < 0) endAprsTx(status, aprsTxState);
+    return aprsTxOn;
+}
+
+void OpMode_FM::stepAprsTx(rtxStatus_t *const status)
+{
+    platform_ledOff(GREEN);
+    platform_ledOn(RED);
+
+    if(aprsCal)
+    {
+        // tone until switched off; a new level is applied by keying again
+        bool over = sideTone ? (!status->tonePtt || ((getTick() - aprsTxT0) > TONE_KEY_MAX_MS))
+                             : (!aprsCalReq || ((getTick() - aprsTxT0) > APRS_CAL_MAX_MS));
+        if(over || (audioPath_getStatus(aprsTxPath) != PATH_OPEN))
+        {
+            if(sideTone && status->tonePtt) toneLatch = true;   // stopped with the key still held
+            endAprsTx(status, aprsTxState);
+            return;
+        }
+        if(!sideTone &&
+           ((status->aprsLevel != aprsCalLvl) || (aprsCalMwReq != aprsCalMw) ||
+            (memcmp(aprsCalTrim, status->pwrTrim, sizeof(aprsCalTrim)) != 0)))
+        {
+            aprsCalLvl = status->aprsLevel;
+            aprsCalMw  = aprsCalMwReq;
+            memcpy(aprsCalTrim, status->pwrTrim, sizeof(aprsCalTrim));
+            radio_disableRtx();
+            keyAprsTx(status, aprsCalMw);
+        }
+        stream_sample_t *idle = outputStream_getIdleBuffer(aprsTxId);
+        if(idle == NULL)
+        {
+            endAprsTx(status, aprsTxState);
+            return;
+        }
+        if(sideTone)
+            afsk_tone(&aprsCalPh, toneHz(status), TONE_KEY_RATE, TONE_KEY_AMP, idle, APRS_TX_HALF);
+        else if(aprsCalMw != 0)
+            memset(idle, 0, APRS_TX_HALF * sizeof(stream_sample_t));
+        else
+            afsk_tone(&aprsCalPh, 2200, APRS_TX_RATE, APRS_TX_AMP, idle, APRS_TX_HALF);
+        if(outputStream_sync(aprsTxId, true) == false)
+            sleepFor(0u, 30u);
+        return;
+    }
+
+    if(((getTick() - aprsTxT0) > APRS_TX_MAX_MS) ||
+       (audioPath_getStatus(aprsTxPath) != PATH_OPEN))
+    {
+        endAprsTx(status, APRSTX_FAIL);
+        return;
+    }
+
+    // the block the DMA is not playing: next part of the frame, or silence
+    stream_sample_t *idle = outputStream_getIdleBuffer(aprsTxId);
+    if(idle == NULL)
+    {
+        endAprsTx(status, APRSTX_FAIL);
+        return;
+    }
+
+    if(aprsTxTail == 0)
+    {
+        int n = afsk_fill(&aprsAfsk, idle, APRS_TX_HALF);
+        if(n < (int) APRS_TX_HALF) aprsTxTail = 1;      // this block, then stop
+    }
+    else
+    {
+        // silence behind the last block of the frame, off once it is played
+        memset(idle, 0, APRS_TX_HALF * sizeof(stream_sample_t));
+        outputStream_sync(aprsTxId, true);
+        endAprsTx(status, APRSTX_SENT);
+        return;
+    }
+
+    // waits for the block being played: 40 ms
+    if(outputStream_sync(aprsTxId, true) == false)
+        sleepFor(0u, 30u);
+}
+
+void OpMode_FM::endAprsTx(rtxStatus_t *const status, uint8_t result)
+{
+    if(aprsTxId >= 0) audioStream_terminate(aprsTxId);
+    if(aprsTxPath >= 0) audioPath_release(aprsTxPath);
+    aprsTxId   = -1;
+    aprsTxPath = -1;
+    radio_disableRtx();
+    dec_free(aprsTxBuf);
+    aprsTxBuf = NULL;
+
+    status->txMcu    = 0;
+    status->opStatus = OFF;
+    aprsTxOn    = false;
+    enterRx     = true;
+    sqlOpen     = false;
+    rfSqlOpen   = false;
+    // a queued frame keeps the state of the beacon untouched
+    if(aprsQOnAir)
+    {
+        aprsQOnAir = false;
+        aprsQLen   = 0;
+        result     = aprsTxState;
+        if(result == APRSTX_TX) result = APRSTX_IDLE;
+    }
+    aprsTxState = result;
+    if((result == APRSTX_SENT) && !aprsCal) aprsTxCount++;
+    if(aprsCal && !sideTone) aprsCalReq = false;
+    sideTone    = false;
+    aprsCal     = false;
+    aprsCalAir  = false;
+    platform_ledOff(RED);
+}
+
+/*
+ * Tone squelch (CTCSS / DCS) filter. The compare flag of the AT1846S is not
+ * steady: speech puts energy under 300 Hz and the flag drops for tens to
+ * hundreds of milliseconds while the station talks. Read raw, the audio was
+ * chopped. So:
+ *  - opening: the flag on three polls in a row (~90 ms), which also keeps
+ *    noise and a neighbouring tone from opening on a single hit;
+ *  - while open, a missing flag is bridged as long as the carrier is there
+ *    (RF squelch open, or low noise when the squelch is at 0), up to
+ *    TONE_HOLD_MS;
+ *  - carrier gone (RF squelch closed) and no flag: closed after
+ *    TONE_TAIL_MS, so the end of a transmission stays short.
+ */
+static const uint8_t   TONE_OPEN_POLLS = 3;
+static const long long TONE_HOLD_MS    = 700;
+static const long long TONE_TAIL_MS    = 120;
+
+void OpMode_FM::toneReset()
+{
+    toneOk  = false;
+    toneCnt = 0;
+}
+
+bool OpMode_FM::toneFilter(bool raw, bool carrier)
+{
+    long long now = getTick();
+    if(raw)
+    {
+        toneLast = now;
+        if(toneCnt < TONE_OPEN_POLLS) toneCnt++;
+        if(toneCnt >= TONE_OPEN_POLLS) toneOk = true;
+        return toneOk;
+    }
+
+    toneCnt = 0;
+    if(toneOk)
+    {
+        long long hold = carrier ? TONE_HOLD_MS : TONE_TAIL_MS;
+        if((now - toneLast) > hold) toneOk = false;
+    }
+    return toneOk;
+}
+
 void OpMode_FM::enable()
 {
+    aprsTxReq  = false;
+    aprsCalReq = false;
+    beaconNext = 0;
+    beaconMin  = 0;
+    aprsWaitT0 = 0;
     // When starting, close squelch and prepare for entering in RX mode.
     rfSqlOpen = false;
     sqlOpen   = false;
     enterRx   = true;
+    toneReset();
 }
 
 void OpMode_FM::disable()
@@ -162,6 +696,19 @@ void OpMode_FM::disable()
     // Clean shutdown.
     platform_ledOff(GREEN);
     platform_ledOff(RED);
+    if(aprsTxOn)
+    {
+        // mode left during a beacon: off the air at once
+        rtxStatus_t dummy;
+        endAprsTx(&dummy, APRSTX_FAIL);
+    }
+    aprsTxReq  = false;
+    aprsCalReq = false;
+    if(pttTone)
+    {
+        rtxStatus_t dummy;
+        endPttTone(&dummy, false);
+    }
     stopAprs();
     stopCapture();
     audioPath_release(rxAudioPath);
@@ -181,6 +728,14 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
     _setVolume();
     #endif
 
+    // APRS beacon on the air: nothing else until it is over
+    if(aprsTxOn)
+    {
+        status->txMcu = sideTone ? 2 : 1;      // a new configuration clears it
+        stepAprsTx(status);
+        return;
+    }
+
     // RX logic
     if(status->opStatus == RX)
     {
@@ -190,7 +745,11 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
         // Local flags for current RF and tone squelch status
         bool toneOn  = (status->rxToneEn == 1) || (status->rxDcs != 0);
         bool rfSql   = ((toneOn == false) && (rfSqlOpen == true));
-        bool toneSql = (toneOn && radio_checkRxDigitalSquelch());
+        // carrier present: the RF squelch, or the noise against level 1 when
+        // the squelch is set to 0 (always open)
+        bool carrier = (status->sqlLevel != 0) ? rfSqlOpen : rtx_squelchCheck(1, true);
+        bool toneSql = toneOn && toneFilter(radio_checkRxDigitalSquelch(), carrier);
+        if(!toneOn) toneReset();
 
         // Audio control
         if((sqlOpen == false) && (rfSql || toneSql))
@@ -215,7 +774,20 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
     }
 
     // TX logic
-    if(platform_getPttStatus() && (status->opStatus != TX) &&
+    bool ptt = platform_getPttStatus();
+#ifdef PLATFORM_RD55
+    // Time-out timer: the carrier is cut after 3 minutes, until the PTT is
+    // released
+    {
+        static long long txT0 = 0;
+        static bool      tot  = false;
+        if(!ptt) tot = false;
+        if(ptt && (status->opStatus != TX)) txT0 = getTick();
+        if(ptt && (status->opStatus == TX) && ((getTick() - txT0) > 180000)) tot = true;
+        if(tot) ptt = false;
+    }
+#endif
+    if(ptt && (status->opStatus != TX) &&
                                   (status->txDisable == 0))
     {
         audioPath_release(rxAudioPath);
@@ -227,21 +799,160 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
         status->opStatus = TX;
     }
 
-    if(!platform_getPttStatus() && (status->opStatus == TX))
+    // 1750 Hz key during a PTT transmission: tone in place of the microphone
+    if(!status->tonePtt) toneLatch = false;
+    if(ptt && (status->opStatus == TX))
     {
+        if(!pttTone && status->tonePtt && !toneLatch)
+        {
+            if(!startPttTone(status)) toneLatch = true;
+        }
+        if(pttTone)
+        {
+            status->txMcu = 2;              // a new configuration clears it
+            stream_sample_t *idle = outputStream_getIdleBuffer(aprsTxId);
+            bool over = !status->tonePtt || (idle == NULL) ||
+                        ((getTick() - aprsTxT0) > TONE_KEY_MAX_MS);
+            if(over)
+            {
+                if(status->tonePtt) toneLatch = true;
+                endPttTone(status, true);   // back to the microphone, same carrier
+            }
+            else
+            {
+                afsk_tone(&aprsCalPh, toneHz(status), TONE_KEY_RATE, TONE_KEY_AMP, idle, APRS_TX_HALF);
+                platform_ledOff(GREEN);
+                platform_ledOn(RED);
+                if(outputStream_sync(aprsTxId, true) == false) sleepFor(0u, 30u);
+                return;                     // the stream paces the loop
+            }
+        }
+    }
+
+    if(!ptt && (status->opStatus == TX))
+    {
+        if(pttTone) endPttTone(status, false);
         audioPath_release(txAudioPath);
         radio_disableRtx();
 
         status->opStatus = OFF;
         enterRx = true;
         sqlOpen = false;  // Force squelch to be redetected.
+        toneReset();
+    }
+
+    // 1750 Hz key (key function 1750) alone: the tone from the MCU, at a set
+    // deviation, as long as the key is held
+    if(status->tonePtt && !toneLatch && (status->opStatus == RX) && !ptt &&
+       (status->txDisable == 0))
+    {
+        if(startAprsCal(status, true)) return;
+        toneLatch = true;
+    }
+
+    // APRS calibration tone (menu Service -> AprCal)
+    if(aprsCalReq && (status->opStatus == RX) && !ptt)
+    {
+        if(status->aprsTxOk == 0)
+            aprsCalReq = false;
+        else if(startAprsCal(status, false))
+            return;
+    }
+
+    // APRS beacon: on request, or on the timer while on an APRS frequency
+    {
+        long long now = getTick();
+        if(status->aprsBeacon != beaconMin)
+        {
+            beaconMin  = status->aprsBeacon;
+            beaconNext = beaconMin ? now + APRS_FIRST_MS : 0;
+        }
+        bool due = (beaconNext != 0) && (now >= beaconNext);
+
+        // digipeater and KISS TNC, where the background decoder runs
+        aprsDigiMode = status->aprsDigi;
+        aprsKissOn   = (status->aprsKiss != 0);
+        if(aprsKissOn && (status->opStatus == RX))
+        {
+            // frames from the client: a few bytes per cycle, one frame queued
+            uint8_t in[64];
+            ssize_t got = (aprsQLen == 0) ? vcom_readBlock(in, sizeof(in)) : 0;
+            for(ssize_t i = 0; i < got; i++)
+            {
+                int n = kiss_rx_byte(&aprsKissRx, in[i]);
+                if((n > 0) && (aprsQLen == 0) && (status->aprsTxOk != 0))
+                {
+                    memcpy(aprsQFrame, aprsKissRx.buf, (size_t) n);
+                    aprsQLen = (uint16_t) n;
+                }
+            }
+        }
+        bool queued = (aprsQLen != 0) && !aprsQOnAir;
+
+        if((aprsTxReq || due || queued) && (status->opStatus == RX) && !ptt)
+        {
+            bool manual = aprsTxReq && !queued;
+            bool busy   = rfSqlOpen && (status->sqlLevel != 0);
+#ifdef PLATFORM_RD55
+            // The frame goes out on the APRS channel: when the radio listens
+            // somewhere else, that channel is looked at instead (twice a
+            // second at most, each look mutes the reception for 100 ms)
+            if(!cps_rd55_isAprsFreq(status->rxFrequency))
+            {
+                static long long peekAt   = 0;
+                static bool      peekBusy = false;
+                if((peekAt == 0) || ((now - peekAt) > 500))
+                {
+                    peekAt   = now;
+                    peekBusy = radio_rd55ChannelBusy(cps_rd55_aprsRxFreq());
+                }
+                busy = peekBusy;
+            }
+#endif
+            long long period = (long long) beaconMin * 60000;
+
+            if(status->aprsTxOk == 0)
+            {
+                if(manual) aprsTxState = APRSTX_NOTX;
+                aprsTxReq = false;
+                aprsQLen  = 0;
+                if(beaconMin) beaconNext = now + period;
+            }
+            else if(busy)
+            {
+                if(aprsWaitT0 == 0) aprsWaitT0 = now;
+                if((now - aprsWaitT0) > APRS_WAIT_MS)
+                {
+                    if(manual) aprsTxState = APRSTX_BUSY;
+                    aprsWaitT0 = 0;
+                    if(queued)
+                        aprsQLen = 0;               // given up, the beacon keeps its turn
+                    else
+                    {
+                        aprsTxReq = false;
+                        if(beaconMin) beaconNext = now + APRS_RETRY_MS;
+                    }
+                }
+            }
+            else
+            {
+                aprsWaitT0 = 0;
+                if(!queued)
+                {
+                    aprsTxReq = false;
+                    if(beaconMin) beaconNext = now + period;
+                }
+                if(startAprsTx(status)) return;
+                aprsQLen = 0;                       // could not start: not kept
+            }
+        }
     }
 
     // Led control logic
     switch(status->opStatus)
     {
         case RX:
-            if(radio_checkRxDigitalSquelch())
+            if(toneOk)
             {
                 platform_ledOn(GREEN);  // Red + green LEDs ("orange"): tone squelch open
                 platform_ledOn(RED);
@@ -298,12 +1009,29 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
                 afspec_feed(block.data, block.len, decoder_get(DEC_APRS)->rate);
             if(aprsRun)
             {
-                dec_aprs_setFlat(status->aprsFlat != 0);
+                dec_aprs_setFlat(status->fmDiscri != 0);
                 decoder_get(DEC_APRS)->feed(block.data, block.len);
             }
 
             long long dt = getTick() - t0;
             if(dt > capStats.procMax) capStats.procMax = (uint8_t) ((dt > 255) ? 255 : dt);
+            #ifdef RD55_TRACE
+            {
+                // four times a second: longest block processing (ms), audio DC,
+                // RMS, peak and clipping, decoded frame count, squelch state
+                static uint16_t trMax = 0, trN = 0;
+                if(dt > trMax) trMax = (uint16_t) dt;
+                if(++trN >= 8)
+                {
+                    uint16_t v[7] = { trMax, capStats.dc, capStats.rms, capStats.peak,
+                                      capStats.clip, (uint16_t) declog_seq(),
+                                      (uint16_t) ((sqlOpen ? 1 : 0) | (rfSqlOpen ? 2 : 0)) };
+                    rd55_trace('C', v, 7);
+                    trN = 0;
+                    trMax = 0;
+                }
+            }
+            #endif
             return;
         }
     }

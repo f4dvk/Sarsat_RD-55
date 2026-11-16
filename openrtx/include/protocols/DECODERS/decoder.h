@@ -41,6 +41,10 @@ void dec_aprs_stats(bool *run, bool *busy, uint32_t *pkt, uint32_t *bad);
  * second demodulator then de-emphasises (as in the APRS mode). */
 void dec_aprs_setFlat(bool flat);
 
+/* APRS: every intact AX.25 frame (no FCS) is also handed to this function,
+ * from the thread that feeds the decoder; NULL = none */
+void dec_aprs_setTap(void (*tap)(const uint8_t *ax25, int len));
+
 /* Slow DC tracker + gain, the slicer-domain sample used by the RP2040 and
  * UVLink decoders: (raw - dc) << 3. */
 typedef struct { int32_t q8; bool init; } dec_dc_t;

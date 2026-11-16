@@ -153,6 +153,27 @@ extern "C" uint8_t audio_c6000Read(uint8_t reg)
     return C6000.readCfgRegister(reg);
 }
 
+/*
+ * Register 0x06 through its shadow (HR_Cx000.cpp): the bits in mask take
+ * the value of val, the others keep what was last written. Never read back.
+ */
+extern "C" volatile uint8_t c6000_reg06;
+static pthread_mutex_t reg06Mutex = PTHREAD_MUTEX_INITIALIZER;
+
+extern "C" void c6000_write06(uint8_t val, uint8_t mask)
+{
+    pthread_mutex_lock(&reg06Mutex);
+    uint8_t r = (uint8_t) ((c6000_reg06 & ~mask) | (val & mask));
+    c6000_reg06 = r;
+    C6000.writeCfgRegister(0x06, r);
+    pthread_mutex_unlock(&reg06Mutex);
+}
+
+extern "C" uint8_t c6000_read06(void)
+{
+    return c6000_reg06;
+}
+
 /* page 1 (auxiliary) register */
 extern "C" void audio_c6000WriteAux(uint8_t reg, uint8_t val)
 {

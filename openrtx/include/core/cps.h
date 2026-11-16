@@ -119,8 +119,13 @@ typedef struct
 
     uint8_t  dmr_timeslot;         //< DMR timeslot, either 1 or 2
     uint16_t contact_index;        //< Index to retrieve contact from list
+
+    uint8_t  dcdm   : 1,           //< codeplug: Dual Capacity Direct Mode allowed
+             mode   : 3,           //< 0 from the channel (repeater if TX != RX, else DCDM / DMO), else enum dmrMode + 1
+             rxSlot : 2,           //< TS split receive timeslot (1, 2), 0 = dmr_timeslot
+             _dmrPad : 2;
 }
-__attribute__((packed)) dmrInfo_t; // 4B
+__attribute__((packed)) dmrInfo_t; // 5B, fits the 5B channel union
 
 /**
  * Enumeration type defining the types of a DMR contact.
@@ -231,7 +236,8 @@ typedef struct
 
     uint8_t bandwidth      : 2,    //< Bandwidth
             rx_only        : 1,    //< 1 means RX-only channel
-            _unused        : 5;    //< Padding to 8 bits
+            discri         : 1,    //< FM: discriminator audio, flat RX (W/N "DISC")
+            _unused        : 4;    //< Padding to 8 bits
 
     uint32_t power;                //< Tx power, in mW
 
@@ -253,6 +259,23 @@ typedef struct
     };
 }
 __attribute__((packed)) channel_t; // 59B
+
+/**
+ * VFO A / B: the VFO not shown (the shown one is state.channel, with its
+ * TX offset, shift and step in the settings), saved with the settings.
+ */
+typedef struct
+{
+    channel_t ch;                  //< its channel (frequency, mode, tones...)
+    uint32_t  offset;              //< its TX offset, Hz (settings.vfo_offset)
+    uint8_t   shift;               //< its TX offset direction (settings.vfo_shift)
+    uint8_t   step;                //< its step, index in freq_steps[] (settings.vfo_step)
+    uint8_t   mr;                  //< 1: this VFO was on a memory channel (MR), 0: VFO
+    uint16_t  chan;                //< its memory channel index (state.channel_index)
+    uint8_t   cur_mr;              //< the VFO SHOWN: 1 when it is on a memory channel (restored at power-on)
+    uint16_t  cur_chan;            //< the VFO shown: its memory channel index
+}
+__attribute__((packed)) vfoMem_t;  // 71B
 
 /**
  * Data structure describing a codeplug contact.

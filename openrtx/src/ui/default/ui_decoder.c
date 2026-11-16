@@ -30,10 +30,11 @@ static const modeDef_t modeDefs[DEC_COUNT] =
 {
     [DEC_SARSAT] = {"SARSAT",  "406 MHz beacons",   MHZ(400), MHZ(480), MHZ(406.025)},
     [DEC_APRS]   = {"APRS",    "AFSK 1200 AX.25",   MHZ(144), MHZ(146), MHZ(144.800)},
-    [DEC_POCSAG] = {"POCSAG",  "pagers 512-2400",   0,        0,        0},
-    [DEC_SONDE]  = {"SONDE",   "RS41  M10  M20",    MHZ(400), MHZ(406.1), MHZ(403.000)},
+    [DEC_POCSAG] = {"POCSAG",  "pagers, also FLEX", 0,        0,        0},
+    [DEC_SONDE]  = {"SONDE",   "RS41 M10 M20",      MHZ(400), MHZ(406.1), MHZ(403.000)},
     [DEC_SSTV]   = {"SSTV",    "images 17 modes",   0,        0,        0},
     [DEC_ISM]    = {"ISM 433", "remotes, sensors",  MHZ(433.05), MHZ(434.79), MHZ(433.920)},
+    [DEC_MARINE] = {"MARINE",  "AIS  DSC  ATIS",    MHZ(156.0), MHZ(162.1), MHZ(161.975)},
 };
 
 const modeDef_t *_ui_modeDef(uint8_t kind)
@@ -55,10 +56,15 @@ static color_t lineColor(uint8_t c)
     switch(c)
     {
         case DL_TITLE: return th_color();
-        case DL_POS:   return th_ok;
+        case DL_POS:   return th_rgb( 40, 255,  40);     /* green  */
         case DL_INFO:  return th_text;
-        case DL_WARN:  return th_amber;
+        case DL_WARN:  return th_rgb(255,  70,  50);     /* red    */
         case DL_DIM:   return th_dim;
+        /* saturated: on the radio's LCD the pale shades all read as white */
+        case DL_ALT:   return th_rgb( 70, 160, 255);     /* blue: cyan read like the green */
+        case DL_MOVE:  return th_rgb(255, 176,   0);     /* amber  */
+        case DL_METEO: return th_rgb(255,  70, 170);     /* pink   */
+        case DL_TIME:  return th_rgb(205, 215, 230);     /* light grey: violet read as white */
         default:       return th_text;
     }
 }
@@ -78,14 +84,21 @@ static void fmtAge(uint32_t ms, char *buf, size_t len)
 void _ui_drawLauncher(ui_state_t *ui)
 {
     static const uint32_t *const ia[DEC_COUNT] = { icon_sarsat_a, icon_aprs_a, icon_pocsag_a,
-                                                   icon_sonde_a, icon_sstv_a, icon_ism_a };
+                                                   icon_sonde_a, icon_sstv_a, icon_ism_a,
+                                                   icon_radio_a };
     static const uint32_t *const ib[DEC_COUNT] = { icon_sarsat_b, icon_aprs_b, icon_pocsag_b,
-                                                   icon_sonde_b, icon_sstv_b, icon_ism_b };
+                                                   icon_sonde_b, icon_sstv_b, icon_ism_b,
+                                                   icon_radio_b };
     gfx_clearScreen();
     th_setColor(th_modeColor(ui->dec_cursor));
     th_statusBar("MODES", false);
-    for(uint8_t k = 0; k < DEC_COUNT; k++)
-        th_iconCellC(k, k == ui->dec_cursor, ia[k], ib[k], modeDefs[k].name, th_modeColor(k));
+    /* six cells per page */
+    uint8_t page  = (uint8_t) (ui->dec_cursor / 6);
+    uint8_t pages = (uint8_t) ((DEC_COUNT + 5) / 6);
+    for(uint8_t k = (uint8_t) (page * 6); (k < DEC_COUNT) && (k < page * 6 + 6); k++)
+        th_iconCellC((uint8_t) (k - page * 6), k == ui->dec_cursor, ia[k], ib[k], modeDefs[k].name,
+                     th_modeColor(k));
+    th_pageDots(page, pages);
 
     const modeDef_t *m = &modeDefs[ui->dec_cursor];
     char f[16];
@@ -101,59 +114,179 @@ void _ui_drawLauncher(ui_state_t *ui)
 #define HDR_BASE   26
 #define STAT_BASE  36
 #define BODY_Y     40
-#define BODY_BOT   (CONFIG_SCREEN_HEIGHT - 13)
+#define BODY_BOT   (SCREEN_H - 13)
 
 static uint32_t hdrFreq = 0;      /* frequency shown instead of the channel (ISM scan) */
+static const char *hdrEntry = NULL;   /* frequency being typed (#), shown instead */
 
 static void drawHeader(const modeDef_t *m)
 {
     th_statusBar(m->name, false);
 
     char f[16];
-    fmtFreq(hdrFreq ? hdrFreq : last_state.channel.rx_frequency, f, sizeof(f));
+    if(hdrEntry != NULL) snprintf(f, sizeof(f), "%s", hdrEntry);
+    else fmtFreq(hdrFreq ? hdrFreq : last_state.channel.rx_frequency, f, sizeof(f));
     th_textL(4, HDR_BASE, FONT_SIZE_8PT, th_amber, f);
-    th_textL(4 + gfx_getTextWidth(FONT_SIZE_8PT, f) + 3, HDR_BASE, FONT_SIZE_6PT, th_dim, "MHz");
+    int16_t xe = (int16_t) (4 + gfx_getTextWidth(FONT_SIZE_8PT, f) + 3);
 
-    /* carrier dot + RSSI with a 6 segment bar */
-    bool carrier = rtx_rxSquelchOpen();
-    point_t dot = {CONFIG_SCREEN_WIDTH - 64, HDR_BASE - 4};
-    gfx_drawCircle(dot, 2, carrier ? th_ok : th_edge);
-    if(carrier)
-    {
-        point_t d2 = {(int16_t) (dot.x - 1), (int16_t) (dot.y - 1)};
-        gfx_drawRect(d2, 3, 3, th_ok, true);
-    }
+    /* carrier dot + RSSI with a 6 segment bar; with Marg H, "MHz" then the
+     * dot give way to the RSSI */
     char r[12];
     snprintf(r, sizeof(r), "%d", (int) last_state.rssi);
-    th_textR(CONFIG_SCREEN_WIDTH - 38, HDR_BASE, FONT_SIZE_6PT, th_text, r);
+    int16_t rl = (int16_t) (SCREEN_W - 38 - gfx_getTextWidth(FONT_SIZE_6PT, r));
+    int16_t mw = (int16_t) gfx_getTextWidth(FONT_SIZE_6PT, "MHz");
+    bool showDot = (xe + mw + 3 <= SCREEN_W - 67);
+    if(xe + mw + 2 <= (showDot ? SCREEN_W - 67 : rl))
+        th_textL(xe, HDR_BASE, FONT_SIZE_6PT, th_dim, "MHz");
+
+    bool carrier = rtx_rxSquelchOpen();
+    point_t dot = {SCREEN_W - 64, HDR_BASE - 4};
+    if(showDot)
+    {
+        gfx_drawCircle(dot, 2, carrier ? th_ok : th_edge);
+        if(carrier)
+        {
+            point_t d2 = {(int16_t) (dot.x - 1), (int16_t) (dot.y - 1)};
+            gfx_drawRect(d2, 3, 3, th_ok, true);
+        }
+    }
+    th_textR(SCREEN_W - 38, HDR_BASE, FONT_SIZE_6PT, (carrier && !showDot) ? th_ok : th_text, r);
     int rssi = (int) last_state.rssi;
     int lit = (rssi + 127) / 10;
     if(lit < 0) lit = 0;
     if(lit > 6) lit = 6;
-    th_segBar(CONFIG_SCREEN_WIDTH - 35, HDR_BASE - 7, 32, 6, 6, (uint8_t) lit, true, th_color());
+    th_segBar(SCREEN_W - 35, HDR_BASE - 7, 32, 6, 6, (uint8_t) lit, true, th_color());
 
     /* live decoder status */
     th_textL(4, STAT_BASE, FONT_SIZE_6PT, th_dim, snap.status);
     point_t l = {4, BODY_Y - 2};
-    gfx_drawRect(l, CONFIG_SCREEN_WIDTH - 8, 1, th_edge, true);
+    gfx_drawRect(l, SCREEN_W - 8, 1, th_edge, true);
 }
 
 static void drawListening(void)
 {
     /* sweeping marker, so that the screen shows it is alive */
     uint32_t t = (uint32_t) (getTick() / 60) % 40;
-    int16_t w = CONFIG_SCREEN_WIDTH - 40;
+    int16_t w = SCREEN_W - 40;
     point_t a = {20, 72};
     gfx_drawRect(a, w, 1, th_edge, true);
     point_t b = {(int16_t) (20 + (w - 12) * (int32_t) (t < 20 ? t : 40 - t) / 20), 71};
     gfx_drawRect(b, 12, 3, th_color(), true);
-    th_textC(CONFIG_SCREEN_WIDTH / 2, 64, FONT_SIZE_8PT, th_text, "LISTENING");
+    th_textC(SCREEN_W / 2, 64, FONT_SIZE_8PT, th_text, "LISTENING");
 
     /* input level, the operator sees the tap is alive */
     th_textL(20, 92, FONT_SIZE_6PT, th_dim, "input");
     uint8_t lit = (uint8_t) ((snap.rms * 12) / 400);
     if(lit > 12) lit = 12;
-    th_segBar(54, 85, CONFIG_SCREEN_WIDTH - 74, 7, 12, lit, true, th_color());
+    th_segBar(54, 85, SCREEN_W - 74, 7, 12, lit, true, th_color());
+}
+
+/*
+ * Card title: a band in the mode colour (the alert colour for a warning
+ * title) with the text in white on it, in the large font, the small one
+ * when it does not fit. x0..x1: the band, y: the text baseline.
+ */
+static void drawTitle(int16_t x, int16_t y, int16_t xMax, const declog_entry_t *e)
+{
+    color_t c = (e->color[0] == DL_WARN) ? lineColor(DL_WARN) : th_color();
+    int16_t x0 = (int16_t) (x - 3), x1 = (int16_t) (SCREEN_W - 5);
+    /* dark band, bright underline: white text on a band of the full mode
+     * colour was hard to read on the radio (photo of 2026-11-15) */
+    point_t b = {x0, (int16_t) (y - 11)};
+    gfx_drawRect(b, (uint16_t) (x1 - x0 + 1), 14, th_mix(th_bg, c, 45), true);
+    point_t u = {x0, (int16_t) (y + 3)};
+    gfx_drawRect(u, (uint16_t) (x1 - x0 + 1), 2, c, true);
+
+    fontSize_t f = FONT_SIZE_8PT;
+    if((int16_t) (x + gfx_getTextWidth(FONT_SIZE_8PT, e->line[0])) > xMax) f = FONT_SIZE_6PT;
+    th_textL(x, y, f, th_rgb(255, 255, 255), e->line[0]);
+}
+
+/* a data line: a small marker in the colour of its category, then the text */
+static void drawLine(int16_t x, int16_t y, uint8_t color, const char *text)
+{
+    color_t c = lineColor(color);
+    if((color != DL_TEXT) && (color != DL_INFO) && (color != DL_DIM))
+    {
+        point_t m = {(int16_t) (x - 3), (int16_t) (y - 7)};
+        gfx_drawRect(m, 2, 7, c, true);
+    }
+    if((color != DL_POS) && (color != DL_ALT) && (color != DL_MOVE) && (color != DL_METEO) &&
+       (color != DL_TIME))
+    {
+        th_textL((int16_t) (x + 1), y, FONT_SIZE_6PT, c, text);
+        return;
+    }
+
+    /*
+     * A line of data: the words without a digit are labels ("alt", "vs",
+     * "hdg", "RH", "sats"...), drawn in grey; the values keep the colour of
+     * the category. A label in front of a value gets a colon ("alt: 20996m"),
+     * and a position (two numbers) its "lat:" / "lon:" labels. When the line
+     * would not fit, the colons go first, then the position labels.
+     */
+    typedef struct { const char *s; uint8_t n; bool value; uint8_t gap; } tok_t;
+    tok_t tk[10];
+    int nt = 0;
+    const char *p = text;
+    while((*p != '\0') && (nt < 10))
+    {
+        tok_t *t = &tk[nt];
+        t->s = p; t->n = 0; t->value = false; t->gap = 0;
+        while((*p != '\0') && (*p != ' '))
+        {
+            if((*p >= '0') && (*p <= '9')) t->value = true;
+            p++; t->n++;
+        }
+        while(*p == ' ') { p++; t->gap++; }
+        if(t->n > 0) nt++;
+    }
+
+    bool isPos = (color == DL_POS) && (nt == 2) && tk[0].value && tk[1].value;
+    const int16_t avail = (int16_t) (SCREEN_W - 6 - x);
+    const int16_t wSp = (int16_t) gfx_getTextWidth(FONT_SIZE_6PT, " ");
+    const int16_t wCol = (int16_t) gfx_getTextWidth(FONT_SIZE_6PT, ":");
+
+    /* style 2: colons and lat: / lon:, 1: no colon, 0: the text as it is */
+    for(int style = 2; style >= 0; style--)
+    {
+        int16_t px = (int16_t) (x + 1);
+        for(int pass = 0; pass < 2; pass++)      /* measure, then draw */
+        {
+            px = (int16_t) (x + 1);
+            for(int k = 0; k < nt; k++)
+            {
+                char w[DECLOG_CHARS];
+                if(isPos && (style > 0))
+                {
+                    const char *lab = (k == 0) ? "lat" : "lon";
+                    if(pass) th_textL(px, y, FONT_SIZE_6PT, th_dim, lab);
+                    px = (int16_t) (px + gfx_getTextWidth(FONT_SIZE_6PT, lab));
+                    if(style == 2)
+                    {
+                        if(pass) th_textL(px, y, FONT_SIZE_6PT, th_dim, ":");
+                        px = (int16_t) (px + wCol);
+                    }
+                    px = (int16_t) (px + wSp);
+                }
+                size_t n = tk[k].n;
+                if(n > sizeof(w) - 1) n = sizeof(w) - 1;
+                memcpy(w, tk[k].s, n);
+                w[n] = '\0';
+                if(pass) th_textL(px, y, FONT_SIZE_6PT, tk[k].value ? c : th_dim, w);
+                px = (int16_t) (px + gfx_getTextWidth(FONT_SIZE_6PT, w));
+                /* a label in front of a value */
+                if((style == 2) && !tk[k].value && (k + 1 < nt) && tk[k + 1].value)
+                {
+                    if(pass) th_textL(px, y, FONT_SIZE_6PT, th_dim, ":");
+                    px = (int16_t) (px + wCol);
+                }
+                px = (int16_t) (px + wSp * tk[k].gap);
+            }
+            if(!pass && ((px - x) > avail) && (style > 0)) break;      /* too wide: next style */
+            if(pass) return;
+        }
+    }
 }
 
 static void drawCard(ui_state_t *ui, const declog_entry_t *e, int16_t y, int16_t maxH,
@@ -162,25 +295,26 @@ static void drawCard(ui_state_t *ui, const declog_entry_t *e, int16_t y, int16_t
     int nl = e->nlines;
     /* APRS: station symbol at the top left, title and first line beside it */
     bool icon = (snap.kind == DEC_APRS);
-    int16_t h = 14 + (nl > 1 ? (nl - 1) * 10 : 0) + 2;
+    /* title band (14 rows), 2 rows of air under its underline, the lines */
+    int16_t h = 14 + (nl > 1 ? (nl - 1) * 10 : 0) + 5;
     if(icon && (h < 27)) h = 27;
     if(h > maxH)
     {
-        nl = 1 + (maxH - 16) / 10;
-        h  = 14 + (nl - 1) * 10 + 2;
+        nl = 1 + (maxH - 18) / 10;
+        h  = 14 + (nl - 1) * 10 + 5;
     }
-    th_panel_(2, y, CONFIG_SCREEN_WIDTH - 4, h, th_panel, flash ? th_amber : th_edge, true);
+    th_panel_(2, y, SCREEN_W - 4, h, th_panel, flash ? th_amber : th_edge, true);
     if(icon) ui_aprsIcon(6, (int16_t) (y + 3), e, NULL);
     int16_t tx = icon ? 30 : 7;
     if(nl > 0)
-        th_textL(tx, y + 12, FONT_SIZE_8PT, lineColor(e->color[0]), e->line[0]);
+        drawTitle(tx, (int16_t) (y + 12), (int16_t) (SCREEN_W - ((e->count > 1) ? 26 : 7)), e);
     for(int i = 1; i < nl; i++)
-        th_textL((i == 1) ? tx : 7, y + 12 + 1 + i * 10, FONT_SIZE_6PT, lineColor(e->color[i]), e->line[i]);
+        drawLine((i == 1) ? tx : 7, (int16_t) (y + 12 + 4 + i * 10), e->color[i], e->line[i]);
     if(e->count > 1)
     {
         char c[8];
         snprintf(c, sizeof(c), "x%u", e->count);
-        th_textR(CONFIG_SCREEN_WIDTH - 7, y + 11, FONT_SIZE_6PT, th_mix(th_bg, th_color(), 170), c);
+        th_textR(SCREEN_W - 7, y + 11, FONT_SIZE_6PT, th_rgb(255, 255, 255), c);
     }
     (void) ui;
     *used = h;
@@ -204,10 +338,15 @@ static void drawList(ui_state_t *ui, bool flash)
         y += 10;
     }
 
-    char l[24], age[8];
+    /* position, age and the receiver level when the entry was decoded */
+    char l[32], age[8];
     fmtAge((uint32_t) getTick() - snap.e[sel].tick, age, sizeof(age));
-    snprintf(l, sizeof(l), "%u/%u  %s", sel + 1, n, age);
-    th_hint(l, (snap.kind == DEC_ISM) ? "*:scan MENU 5" : "MENU:full  5:level");
+    if(snap.e[sel].rssi != 0)
+        snprintf(l, sizeof(l), "%ddBm %u/%u %s", (int) snap.e[sel].rssi, sel + 1, n, age);
+    else
+        snprintf(l, sizeof(l), "%u/%u  %s", sel + 1, n, age);
+    th_hint(l, (snap.kind == DEC_ISM) ? "*scan MENU 5" :
+               (snap.kind == DEC_MARINE) ? "*chan MENU 5" : "MENU 5:lvl");
 }
 
 static void drawDetail(ui_state_t *ui)
@@ -215,19 +354,29 @@ static void drawDetail(ui_state_t *ui)
     uint8_t sel = (ui->dec_scroll < snap.n) ? ui->dec_scroll : 0;
     const declog_entry_t *e = &snap.e[sel];
     int16_t y = TH_STATUS_H + 2;
-    th_panel_(2, y, CONFIG_SCREEN_WIDTH - 4, BODY_BOT - y, th_panel, th_edge, true);
+    th_panel_(2, y, SCREEN_W - 4, BODY_BOT - y, th_panel, th_edge, true);
     bool icon = (snap.kind == DEC_APRS);
     if(icon) ui_aprsIcon(6, (int16_t) (y + 3), e, NULL);
     int16_t tx = icon ? 30 : 7;
     if(e->nlines > 0)
-        th_textL(tx, y + 13, FONT_SIZE_8PT, lineColor(e->color[0]), e->line[0]);
-    for(int i = 1; i < e->nlines; i++)
-        th_textL((i == 1) ? tx : 7, y + 14 + i * 11, FONT_SIZE_6PT, lineColor(e->color[i]), e->line[i]);
+        drawTitle(tx, (int16_t) (y + 13), (int16_t) (SCREEN_W - 7), e);
+    /* the lines share the height of the panel under the title: a card of
+     * five lines breathes (15 rows apart), a full one of seven still fits */
+    int nl = e->nlines;
+    int16_t ph = (int16_t) (BODY_BOT - y);
+    int16_t pitch = (nl > 1) ? (int16_t) ((ph - 24) / (nl - 1)) : 11;
+    if(pitch > 15) pitch = 15;
+    if(pitch < 9)  pitch = 9;
+    for(int i = 1; i < nl; i++)
+        drawLine(7, (int16_t) (y + 19 + i * pitch), e->color[i], e->line[i]);
 
-    char l[28], age[8];
+    char l[36], age[8];
     fmtAge((uint32_t) getTick() - e->tick, age, sizeof(age));
-    snprintf(l, sizeof(l), "#%lu  %s  x%u", (unsigned long) e->seq, age, e->count);
-    th_hint(l, "^v  EXIT");
+    if(e->rssi != 0)
+        snprintf(l, sizeof(l), "%ddBm x%u %s", (int) e->rssi, e->count, age);
+    else
+        snprintf(l, sizeof(l), "#%lu  %s  x%u", (unsigned long) e->seq, age, e->count);
+    th_hint(l, "EXIT");
 }
 
 static void drawLevel(void)
@@ -238,29 +387,29 @@ static void drawLevel(void)
     th_textL(4, y + 8, FONT_SIZE_6PT, th_dim, "rms");
     uint8_t lit = (uint8_t) ((snap.rms * 16) / 600);
     if(lit > 16) lit = 16;
-    th_segBar(30, y + 1, CONFIG_SCREEN_WIDTH - 66, 7, 16, lit, true, th_color());
+    th_segBar(30, y + 1, SCREEN_W - 66, 7, 16, lit, true, th_color());
     snprintf(s, sizeof(s), "%u", snap.rms);
-    th_textR(CONFIG_SCREEN_WIDTH - 4, y + 8, FONT_SIZE_6PT, th_text, s);
+    th_textR(SCREEN_W - 4, y + 8, FONT_SIZE_6PT, th_text, s);
     y += 12;
 
     th_textL(4, y + 8, FONT_SIZE_6PT, th_dim, "peak");
     lit = (uint8_t) ((snap.peak * 16) / 2048);
     if(lit > 16) lit = 16;
-    th_segBar(30, y + 1, CONFIG_SCREEN_WIDTH - 66, 7, 16, lit, true, th_color());
+    th_segBar(30, y + 1, SCREEN_W - 66, 7, 16, lit, true, th_color());
     snprintf(s, sizeof(s), "%u", snap.peak);
-    th_textR(CONFIG_SCREEN_WIDTH - 4, y + 8, FONT_SIZE_6PT, th_text, s);
+    th_textR(SCREEN_W - 4, y + 8, FONT_SIZE_6PT, th_text, s);
     y += 14;
 
     snprintf(s, sizeof(s), "dc %u", snap.dc);
     th_textL(4, y + 8, FONT_SIZE_6PT, th_text, s);
     snprintf(s, sizeof(s), "clip %u%%", snap.clip);
-    th_textR(CONFIG_SCREEN_WIDTH - 4, y + 8, FONT_SIZE_6PT, snap.clip ? th_alert : th_text, s);
+    th_textR(SCREEN_W - 4, y + 8, FONT_SIZE_6PT, snap.clip ? th_alert : th_text, s);
     y += 13;
 
     uint8_t g = last_state.settings.sarsat_gain;
     snprintf(s, sizeof(s), "gain %u", g);
     th_textL(4, y + 9, FONT_SIZE_8PT, th_amber, s);
-    th_segBar(58, y + 3, CONFIG_SCREEN_WIDTH - 62, 7, 15, g, false, th_amber);
+    th_segBar(58, y + 3, SCREEN_W - 62, 7, 15, g, false, th_amber);
     y += 15;
 
     const char *v; color_t c;
@@ -269,7 +418,7 @@ static void drawLevel(void)
     else if((off > 700) || (off < -700)) { v = "ADC bias, check tap"; c = th_alert; }
     else if(snap.rms < 40)          { v = "too weak: raise gain";  c = th_amber; }
     else                            { v = "OK level";              c = th_ok;    }
-    th_textC(CONFIG_SCREEN_WIDTH / 2, y + 8, FONT_SIZE_6PT, c, v);
+    th_textC(SCREEN_W / 2, y + 8, FONT_SIZE_6PT, c, v);
     th_hint("volume max, hiss", "^v:gain  5");
 }
 
@@ -279,7 +428,11 @@ static void drawSstv(ui_state_t *ui)
     if((v->pix != NULL) && (v->lines > 0))
     {
         point_t o = {0, 0};
+#ifdef PLATFORM_RD55
+        gfx_drawImage332(o, SSTV_VIEW_W, SSTV_VIEW_H, v->pix);
+#else
         gfx_drawImage565(o, SSTV_VIEW_W, SSTV_VIEW_H, v->pix);
+#endif
         if(ui->dec_view == 0)
         {
             /* status chip over the picture */
@@ -299,7 +452,7 @@ static void drawSstv(ui_state_t *ui)
 
     drawHeader(_ui_modeDef(DEC_SSTV));
     if(v->pix == NULL)
-        th_textC(CONFIG_SCREEN_WIDTH / 2, 70, FONT_SIZE_8PT, th_alert, "Out of memory");
+        th_textC(SCREEN_W / 2, 70, FONT_SIZE_8PT, th_alert, "Out of memory");
     else
         drawListening();
     th_hint("Martin Scottie PD Robot", "EXIT");
@@ -318,7 +471,7 @@ static void drawIsmScan(ui_state_t *ui, const ismscan_t *sc)
     const int16_t base = top + h;
     static const color_t magenta = {255, 43, 214, 255};
 
-    th_panel_(2, BODY_Y, CONFIG_SCREEN_WIDTH - 4, 52, th_panel, th_edge, true);
+    th_panel_(2, BODY_Y, SCREEN_W - 4, 52, th_panel, th_edge, true);
     for(int i = 0; i < ISMSCAN_N; i++)
     {
         int16_t x = (int16_t) (x0 + i * 2);
@@ -353,7 +506,7 @@ static void drawIsmScan(ui_state_t *ui, const ismscan_t *sc)
     gfx_drawRect(t, 1, 2, th_dim, true);
     th_textL(4, base + 10, FONT_SIZE_5PT, th_dim, "433.05");
     th_textC((int16_t) (x92 + 1), base + 10, FONT_SIZE_5PT, th_dim, "433.92");
-    th_textR(CONFIG_SCREEN_WIDTH - 4, base + 10, FONT_SIZE_5PT, th_dim, "434.78");
+    th_textR(SCREEN_W - 4, base + 10, FONT_SIZE_5PT, th_dim, "434.78");
 
     char s[32];
     int16_t y = BODY_Y + 62;
@@ -378,7 +531,7 @@ static void drawIsmScan(ui_state_t *ui, const ismscan_t *sc)
     {
         snprintf(s, sizeof(s), "%lu.%03lu", (unsigned long) (sc->lastValid / 1000000u),
                  (unsigned long) ((sc->lastValid % 1000000u) / 1000u));
-        th_textR(CONFIG_SCREEN_WIDTH - 4, y, FONT_SIZE_6PT, magenta, s);
+        th_textR(SCREEN_W - 4, y, FONT_SIZE_6PT, magenta, s);
     }
     th_hint("*:stop, keep last", "MENU 5");
 }
@@ -429,10 +582,27 @@ void _ui_drawDecoder(ui_state_t *ui)
         }
     }
 
+    /* frequency entry (#): the digits typed, dashes for the rest */
+    char ent[8];
+    if(ui->dec_fin)
+    {
+        char d[6];
+        for(uint8_t i = 0; i < 6; i++)
+            d[i] = (i < ui->v6_ndigits) ? (char) ('0' + ui->v6_digits[i]) : '-';
+        snprintf(ent, sizeof(ent), "%c%c%c.%c%c%c", d[0], d[1], d[2], d[3], d[4], d[5]);
+        hdrEntry = ent;
+    }
     drawHeader(m);
+    hdrEntry = NULL;
+    if(ui->dec_fin)
+    {
+        drawListening();
+        th_hint("0-9 MHz.kHz MENU", "EXIT");
+        return;
+    }
     if(snap.noMemory)
     {
-        th_textC(CONFIG_SCREEN_WIDTH / 2, 74, FONT_SIZE_8PT, th_alert, "Out of memory");
+        th_textC(SCREEN_W / 2, 74, FONT_SIZE_8PT, th_alert, "Out of memory");
         th_hint(NULL, "EXIT");
         return;
     }
@@ -444,7 +614,8 @@ void _ui_drawDecoder(ui_state_t *ui)
     if(snap.n == 0)
     {
         drawListening();
-        th_hint(m->descr, (ui->dec_kind == DEC_ISM) ? "*:scan 5:level" : "5:level");
+        th_hint(m->descr, (ui->dec_kind == DEC_ISM) ? "*:scan #:freq" :
+                          (ui->dec_kind == DEC_MARINE) ? "*:chan #:freq" : "#:freq 5:lvl");
         return;
     }
     drawList(ui, flash);

@@ -4,6 +4,8 @@
 #
 #   ./build.sh            -> both firmwares (DM-1701 and RT3S) in release/
 #   ./build.sh dm1701     -> DM-1701 only
+#   ./build.sh rd55       -> Baofeng RD-55 Pro: release/sarsat_rd55.dat (flash with the
+#                            bootloader tool of the RD-55_Pro repository)
 #   ./build.sh rt3s       -> Retevis RT3S / MD-UV380: release/sarsat_rt3s(_wrapped).bin
 #   ./build.sh linux      -> build_linux/openrtx_linux (SDL emulator)
 #   ./build.sh test       -> host test of the SARSAT engine on a WAV: WAV=file ./build.sh test
@@ -39,6 +41,16 @@ case "${1:-firmware}" in
     cp build_cm4/openrtx_dm1701_bin  release/sarsat_dm1701.bin
     cp build_cm4/openrtx_dm1701_wrap release/sarsat_dm1701_wrapped.bin
     ls -l release/
+    ;;
+  rd55)
+    # Baofeng RD-55 Pro: Cortex-M3 build, packaged as a BF_5RH update file
+    # for the radio's own bootloader (see tools/rd55_dat.py)
+    [ -d build_cm3 ] || $DOCKER meson setup --cross-file cross_cm3.txt build_cm3
+    $DOCKER meson compile -C build_cm3 openrtx_rd55_bin
+    mkdir -p release
+    cp build_cm3/openrtx_rd55_bin release/sarsat_rd55.bin
+    python3 tools/rd55_dat.py release/sarsat_rd55.bin release/sarsat_rd55.dat
+    ls -l release/sarsat_rd55.*
     ;;
   rt3s)
     # Retevis RT3S / TYT MD-UV380: same firmware, MD-UV3x0 target

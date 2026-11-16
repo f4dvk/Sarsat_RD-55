@@ -13,13 +13,18 @@
  *   state    : RX / TX state, TX frequency when split, power, shift, tone
  *   frequency: big digits with a halo inside corner brackets, MHz, the
  *              channel name in MR
- *   data     : STEP / SQL / offset or bandwidth readouts
+ *   data     : STEP / SQL / offset or bandwidth readouts; in DMR the PTT
+ *              destination (talkgroup, private ID or contact), CC and TS,
+ *              the caller in the state row and the own ID at the bottom
  *   signal   : S value and dBm, 22 slanted segments cyan -> magenta with a
  *              peak hold, S scale
  *   bottom   : background APRS tag and frames heard, clock
  *   popup    : last APRS frame heard in the background (ui.c _ui_aprsTick)
  */
 
+#ifdef PLATFORM_RD55
+#include "drivers/NVM/nvmem_RD55.h"
+#endif
 #include "interfaces/platform.h"
 #include "interfaces/cps_io.h"
 #include "interfaces/delays.h"
@@ -39,21 +44,26 @@
 #include "protocols/DECODERS/declog.h"
 #include "protocols/DECODERS/decoder.h"
 #include "core/afspec.h"
+#include "protocols/DMR/dmr_rx.h"
+#include "protocols/DMR/ambe.h"
 
 /* Layout (baselines unless noted) */
+/* rows taken by the blank margin (Service -> Marg V): the lower parts of
+ * the screen move up more, the spectrum loses a little height */
+#define VD          (CONFIG_SCREEN_HEIGHT - SCREEN_H)
 #define TOP_H        12     /* top bar height, line at y = TOP_H  */
-#define STATE_Y      23
-#define FBOX_T       26     /* frequency brackets, top / bottom  */
-#define FBOX_B       62
-#define FLABEL_Y     33
-#define FREQ_Y       59
-#define DATA_Y       76
-#define SIG_Y        92
-#define BAR_T        96     /* bar top                           */
+#define STATE_Y     (23 - VD / 4)
+#define FBOX_T      (26 - VD / 4)       /* frequency brackets, top / bottom  */
+#define FBOX_B      (62 - VD / 4)
+#define FLABEL_Y    (33 - VD / 4)
+#define FREQ_Y      (59 - VD / 4)
+#define DATA_Y      (76 - VD / 2)
+#define SIG_Y       (92 - (3 * VD) / 4)
+#define BAR_T       (96 - (3 * VD) / 4) /* bar top                           */
 #define BAR_H         9
-#define SCALE_Y     114
-#define BOTLINE_Y   116
-#define BOT_Y       126
+#define SCALE_Y     (114 - VD)
+#define BOTLINE_Y   (116 - VD)
+#define BOT_Y       (126 - VD)
 
 #define SEGS         22     /* S1..S9 in half S units, +10..+40  */
 
@@ -163,7 +173,7 @@ const char* _ui_getToneEnabledString(bool tone_tx_enable, bool tone_rx_enable,
 
 static bool isTransmitting(void)
 {
-    return platform_getPttStatus() && (last_state.txDisable == false) &&
+    return (platform_getPttStatus() || last_state.tone_key) && (last_state.txDisable == false) &&
            (last_state.channel.rx_only == false);
 }
 
@@ -171,9 +181,14 @@ static bool isTransmitting(void)
 static bool aprsListening(void)
 {
     freq_t f = last_state.channel.rx_frequency;
+#ifdef PLATFORM_RD55
+    return (last_state.settings.aprs_fm_off == 0) &&
+           (last_state.channel.mode == OPMODE_FM) && cps_rd55_isAprsFreq(f);
+#else
     return (last_state.settings.aprs_fm_off == 0) &&
            (last_state.channel.mode == OPMODE_FM) &&
            (f >= 144000000) && (f <= 148000000);
+#endif
 }
 
 /* Colour of the band in use: VHF green, UHF violet, elsewhere orange */
@@ -200,8 +215,8 @@ static void drawTop(const char *tab, bool locked)
 {
     /* band tinted with the band colour, fading to the right, bright line */
     color_t bc0 = bandColor();
-    th_hgrad(0, 0, CONFIG_SCREEN_WIDTH, TOP_H, mix(c_bg, bc0, 75), c_bg);
-    th_hgrad(0, TOP_H, CONFIG_SCREEN_WIDTH, 1, bc0, c_cyanDD);
+    th_hgrad(0, 0, SCREEN_W, TOP_H, mix(c_bg, bc0, 75), c_bg);
+    th_hgrad(0, TOP_H, SCREEN_W, 1, bc0, c_cyanDD);
     hline(70, TOP_H, 4, c_mag);
 
     /* tab: magenta slash then the name in the band colour */
@@ -209,9 +224,14 @@ static void drawTop(const char *tab, bool locked)
     int16_t x = (int16_t) (aa_glow(AA_TXT, 7, 10, bc0, mix(c_bg, bc0, 90), tab, 0) + 6);
 
     /* mode and bandwidth */
-    const char *mode = "FM";
+    const char *mode = last_state.channel.discri ? "DISC" : "FM";   /* W/N DISC: flat audio */
     if(last_state.channel.mode == OPMODE_DECODER) mode = "DEC";
-    else if(last_state.channel.mode == OPMODE_DMR) mode = "DMR";
+    else if(last_state.channel.mode == OPMODE_DMR)
+    {
+        /* DMR access mode: DMO plain "DMR" */
+        static const char *const dm[4] = {"DMR", "DCDM", "SPLIT", "RPT"};
+        mode = dm[last_state.dmr_mode & 0x03];
+    }
     x = (int16_t) (aa_text(AA_TXT, x, 10, c_white, mode) + 3);
     if(last_state.channel.mode == OPMODE_FM)
         x = (int16_t) (aa_text(AA_TINY, x, 10,
@@ -232,7 +252,7 @@ static void drawTop(const char *tab, bool locked)
     }
 
     /* battery: thin outline, 4 segments, voltage or charge before it */
-    const int16_t bw = 18, bx = CONFIG_SCREEN_WIDTH - bw - 4, by = 3;
+    const int16_t bw = 18, bx = SCREEN_W - bw - 4, by = 3;
     point_t bp = {bx, by};
     gfx_drawRect(bp, bw, 6, c_label, false);
     vline((int16_t) (bx + bw), by + 2, 2, c_label);
@@ -255,13 +275,22 @@ static void drawTop(const char *tab, bool locked)
         char v[10];
         snprintf(v, sizeof(v), "%u.%uV", last_state.v_bat / 1000, (last_state.v_bat % 1000) / 100);
         xr = (int16_t) (xr - aa_width(AA_TINY, pc) - 3);
-        aa_textR(AA_TINY, xr, 10, c_label, v);
+        /* the voltage only where it clears the tab, mode and flags */
+        int16_t xl = (int16_t) (locked ? x + 8 : x);
+        if((xr - (int16_t) aa_width(AA_TINY, v)) > xl)
+            aa_textR(AA_TINY, xr, 10, c_label, v);
     }
+}
+
+/* VFO tab: "VFO A" / "VFO B" (v6 A/B, ui_v6.c v6_vfoSwap) */
+static const char *vfoTab(void)
+{
+    return last_state.settings.vfo_sel ? "VFO B" : "VFO A";
 }
 
 void _ui_drawMainTop(ui_state_t * ui_state)
 {
-    drawTop("VFO", ui_state->input_locked);
+    drawTop(vfoTab(), ui_state->input_locked);
 }
 
 /* ------------------------------------------------------------------------
@@ -271,31 +300,38 @@ void _ui_drawMainTop(ui_state_t * ui_state)
 static void drawState(const char *override, color_t ovColor)
 {
     const int16_t x = 3;
+    int16_t xs;                             /* end of the state text */
     if(override != NULL)
     {
         slant(x, STATE_Y - 7, 4, 7, 2, ovColor, true);
-        aa_text(AA_TXT, x + 8, STATE_Y, ovColor, override);
+        xs = (int16_t) aa_text(AA_TXT, x + 8, STATE_Y, ovColor, override);
     }
     else if(isTransmitting())
     {
         slant(x, STATE_Y - 7, 4, 7, 2, c_mag, true);
-        aa_glow(AA_TXT, x + 8, STATE_Y, c_mag, c_magD, "TX", 0);
+        xs = (int16_t) aa_glow(AA_TXT, x + 8, STATE_Y, c_mag, c_magD, "TX", 0);
     }
     else if(rtx_rxSquelchOpen())
     {
         slant(x, STATE_Y - 7, 4, 7, 2, c_green, true);
-        aa_glow(AA_TXT, x + 8, STATE_Y, c_green, c_greenH, "RX", 0);
+        xs = (int16_t) aa_glow(AA_TXT, x + 8, STATE_Y, c_green, c_greenH, "RX", 0);
     }
     else
     {
         slant(x, STATE_Y - 7, 4, 7, 2, c_cyan, false);
-        aa_text(AA_TXT, x + 8, STATE_Y, c_cyan,
-                (last_state.channel.rx_only || last_state.txDisable) ? "RX ONLY" : "STBY");
+        xs = (int16_t) aa_text(AA_TXT, x + 8, STATE_Y, c_cyan,
+                               (last_state.channel.rx_only || last_state.txDisable) ? "RX ONLY" : "STBY");
     }
+
+    /* DMR: the caller (last one heard, dim) takes the split frequency place */
+    bool dmr = (override == NULL) && (last_state.channel.mode == OPMODE_DMR);
+    dmrBrief_t db = {0};
+    if(dmr) dmrrx_brief(&db);
+    bool caller = dmr && !isTransmitting() && (db.srcId != 0);
 
     /* split: the other frequency, dim */
     freq_t rx = last_state.channel.rx_frequency, tx = last_state.channel.tx_frequency;
-    if((override == NULL) && (tx != rx))
+    if((override == NULL) && (tx != rx) && !caller)
     {
         char f[16], s[20];
         fmtMHz(isTransmitting() ? rx : tx, f, sizeof(f));
@@ -304,7 +340,7 @@ static void drawState(const char *override, color_t ovColor)
     }
 
     /* right: power, shift, tone, built right to left */
-    int16_t xr = CONFIG_SCREEN_WIDTH - 3;
+    int16_t xr = SCREEN_W - 3;
     uint32_t mw = last_state.channel.power;
     const char *pw = (mw >= 4000) ? "H" : (mw >= 2000) ? "M" : "L";
     color_t pc = (mw >= 4000) ? c_red : (mw >= 2000) ? c_amber : c_green;
@@ -340,6 +376,18 @@ static void drawState(const char *override, color_t ovColor)
             /* keep clear of the split frequency */
             if(xr > ((tx != rx) ? 96 : 40)) aa_text(AA_TXT, xr, STATE_Y, c_amber, t);
         }
+    }
+
+    if(caller)
+    {
+        char s[24];
+        int16_t xm = (xs + 6 > 44) ? (int16_t) (xs + 6) : 44;
+        snprintf(s, sizeof(s), "%lu", (unsigned long) db.srcId);
+        int16_t xe = (int16_t) aa_text(AA_TXT, xm, STATE_Y, db.inCall ? c_green : c_label, s);
+        /* then its destination, when there is room */
+        snprintf(s, sizeof(s), (db.flco == 3) ? ">%lu" : ">TG%lu", (unsigned long) db.dstId);
+        if(xe + 3 + (int16_t) aa_width(AA_TINY, s) < xr - 3)
+            aa_text(AA_TINY, (int16_t) (xe + 3), STATE_Y, db.inCall ? c_white : c_label, s);
     }
 }
 
@@ -381,11 +429,11 @@ static void drawFreqBox(const char *label, color_t labelColor)
     /* faint scan lines inside the box, then the corner brackets */
     color_t bc = bandColor();
     for(int16_t y = FBOX_T + 3; y < FBOX_B - 1; y += 3)
-        hline(8, y, CONFIG_SCREEN_WIDTH - 16, mix(c_bg, bc, 22));
-    brackets(2, FBOX_T, CONFIG_SCREEN_WIDTH - 3, FBOX_B, 7, mix(c_bg, bc, 210));
+        hline(8, y, SCREEN_W - 16, mix(c_bg, bc, 22));
+    brackets(2, FBOX_T, SCREEN_W - 3, FBOX_B, 7, mix(c_bg, bc, 210));
     if(label != NULL)
         aa_text(AA_TINY, 7, FLABEL_Y, labelColor, label);
-    aa_textR(AA_TINY, CONFIG_SCREEN_WIDTH - 7, FLABEL_Y, bc, "MHz");
+    aa_textR(AA_TINY, SCREEN_W - 7, FLABEL_Y, bc, "MHz");
 }
 
 static void drawDigits(const char *main7, const char *small2, color_t c, color_t halo,
@@ -393,7 +441,7 @@ static void drawDigits(const char *main7, const char *small2, color_t c, color_t
 {
     uint8_t  cb = digitCell(AA_FREQ), csw = digitCell(AA_FREQS);
     uint16_t w  = (uint16_t) (fixedWidth(AA_FREQ, main7) + 2 + fixedWidth(AA_FREQS, small2));
-    int16_t  x  = (int16_t) ((CONFIG_SCREEN_WIDTH - w) / 2);
+    int16_t  x  = (int16_t) ((SCREEN_W - w) / 2);
     x = aa_glow(AA_FREQ, x, FREQ_Y, c, halo, main7, cb);
     x += 2;
     aa_glow(AA_FREQS, x, FREQ_Y, cs, mix(c_bg, cs, 90), small2, csw);
@@ -432,6 +480,46 @@ static int16_t readout(int16_t x, const char *label, const char *value, color_t 
     return x;
 }
 
+/* DMR: what the PTT sends to (contact, talkgroup or private ID) on the
+ * left, colour code and timeslot on the right */
+static void drawDmrData(void)
+{
+    char s[24];
+    int16_t xr = SCREEN_W - 3;
+
+    /* TS split: receive > transmit */
+    if(last_state.dmr_mode == DMR_MODE_SPLIT)
+        snprintf(s, sizeof(s), "%u>%u", last_state.dmr_rxts, last_state.dmr_ts);
+    else
+        snprintf(s, sizeof(s), "%u", last_state.dmr_ts);
+    xr = (int16_t) (xr - aa_width(AA_TXT, s));
+    aa_text(AA_TXT, xr, DATA_Y, c_cyan, s);
+    xr = (int16_t) (xr - aa_width(AA_TINY, "TS") - 3);
+    aa_text(AA_TINY, xr, DATA_Y, c_label, "TS");
+    xr -= 5;
+    vline(xr, DATA_Y - 8, 9, c_cyanD);
+    xr -= 5;
+
+    snprintf(s, sizeof(s), "%u", last_state.dmr_cc);
+    xr = (int16_t) (xr - aa_width(AA_TXT, s));
+    aa_text(AA_TXT, xr, DATA_Y, c_amber, s);
+    xr = (int16_t) (xr - aa_width(AA_TINY, "CC") - 3);
+    aa_text(AA_TINY, xr, DATA_Y, c_label, "CC");
+    xr -= 5;
+    vline(xr, DATA_Y - 8, 9, c_cyanD);
+    xr -= 4;
+
+    bool priv = last_state.dmr_priv;
+    int16_t x = (int16_t) (aa_text(AA_TINY, 3, DATA_Y, c_label, priv ? "PC" : "TG") + 3);
+    if(last_state.dmr_ct[0] != '\0')
+        snprintf(s, sizeof(s), "%s", last_state.dmr_ct);
+    else
+        snprintf(s, sizeof(s), "%lu", (unsigned long) last_state.dmr_dst);
+    size_t n = strlen(s);
+    while((n > 1) && (x + (int16_t) aa_width(AA_TXT, s) > xr)) s[--n] = '\0';
+    aa_text(AA_TXT, x, DATA_Y, priv ? c_violet : c_green, s);
+}
+
 static void drawData(void)
 {
     char s[20];
@@ -439,6 +527,11 @@ static void drawData(void)
     if(last_state.channel.mode == OPMODE_DECODER)
     {
         aa_text(AA_TXT, 4, DATA_Y, c_amber, "DECODER   F2: MODES");
+        return;
+    }
+    if(last_state.channel.mode == OPMODE_DMR)
+    {
+        drawDmrData();
         return;
     }
 
@@ -489,7 +582,8 @@ static color_t segColor(uint8_t i)
 
 static int16_t segX(uint8_t i)
 {
-    return (int16_t) (5 + (i * 13) / 2);     /* 6.5 px pitch */
+    /* 6.5 px pitch on the whole screen width, less with a side margin */
+    return (int16_t) (5 + (i * (SCREEN_W - 17)) / SEGS);
 }
 
 /* lit segments: S1..S9 in 3 dB steps (-141..-90), then +10..+40 */
@@ -523,8 +617,8 @@ static void drawBar(uint8_t lit, uint8_t peak, bool tx)
  * 51 bars of ~77 Hz from 0 to 4 kHz, heat colours from the bottom to the
  * top, peak marks, 1..4 kHz ticks. Fed with the squelch open or closed.
  */
-#define SPEC_T    99      /* under the thin signal bar (y 95..97) */
-#define SPEC_H    16
+#define SPEC_T    (99 - (3 * VD) / 4)   /* under the thin signal bar (y 95..97) */
+#define SPEC_H    (16 - VD / 4)
 #define SPEC_X     3
 #define SPEC_P     3      /* bar pitch, 2 px bar + 1 px gap */
 
@@ -552,15 +646,23 @@ static void drawSpectrum(void)
     uint16_t hz;
     afspec_get(bars, peaks, &hz);
 
+    /* a side margin leaves room for fewer bars: the lowest ones go (below
+     * ~300 Hz at most, CTCSS range, filtered out of the audio anyway) */
+    int16_t nb = (int16_t) ((SCREEN_W - 2 * SPEC_X) / SPEC_P);
+    if(nb > AFSPEC_BARS) nb = AFSPEC_BARS;
+    const int16_t skip = (int16_t) (AFSPEC_BARS - nb);
+    const int16_t x0   = (int16_t) (SPEC_X - skip * SPEC_P);    /* x of bar 0 */
+
     const int16_t base = SPEC_T + SPEC_H - 1;
-    hline(SPEC_X - 1, (int16_t) (base + 1), AFSPEC_BARS * SPEC_P + 1, c_cyanDD);
+    hline(SPEC_X - 1, (int16_t) (base + 1), (int16_t) (nb * SPEC_P + 1), c_cyanDD);
 
     /* kHz ticks and labels, behind the bars (bar b is centred on bin 3b + 2,
      * i.e. b + 2/3 bar widths); the last one sits at the right edge */
-    const int16_t xEnd = (int16_t) (SPEC_X + AFSPEC_BARS * SPEC_P - 1);
+    const int16_t xEnd = (int16_t) (x0 + AFSPEC_BARS * SPEC_P - 1);
     for(int k = 1; k <= 4; k++)
     {
-        int16_t x = (int16_t) (SPEC_X + (SPEC_P * (k * 1000 - 2 * hz / 3)) / hz + 1);
+        int16_t x = (int16_t) (x0 + (SPEC_P * (k * 1000 - 2 * hz / 3)) / hz + 1);
+        if(x < SPEC_X) continue;
         char l[4] = {(char) ('0' + k), 'k', 0, 0};
         if(x >= xEnd)
         {
@@ -572,9 +674,9 @@ static void drawSpectrum(void)
         aa_text(AA_TINY, (int16_t) (x + 2), (int16_t) (SPEC_T + 6), mix(c_bg, c_label, 190), l);
     }
 
-    for(uint8_t b = 0; b < AFSPEC_BARS; b++)
+    for(uint8_t b = (uint8_t) skip; b < AFSPEC_BARS; b++)
     {
-        int16_t x = (int16_t) (SPEC_X + b * SPEC_P);
+        int16_t x = (int16_t) (x0 + b * SPEC_P);
         int16_t h = (int16_t) ((bars[b] * SPEC_H + 127) / 255);
         for(int16_t r = 0; r < h; r++)
         {
@@ -595,9 +697,14 @@ static void drawSignal(void)
     {
         aa_text(AA_TINY, 3, SIG_Y, c_label, "PWR");
         uint32_t mw = last_state.channel.power;
+#ifdef PLATFORM_RD55
+        /* nominal powers of this radio for the three levels */
+        snprintf(s, sizeof(s), "%s", (mw >= 4000) ? "10W" : (mw >= 2000) ? "5W" : "2W");
+#else
         snprintf(s, sizeof(s), "%lu.%luW", (unsigned long) (mw / 1000), (unsigned long) ((mw % 1000) / 100));
+#endif
         aa_glow(AA_VAL, 24, SIG_Y, c_mag, c_magD, s, 0);
-        aa_textR(AA_TXT, CONFIG_SCREEN_WIDTH - 4, SIG_Y, c_mag, "TRANSMIT");
+        aa_textR(AA_TXT, SCREEN_W - 4, SIG_Y, c_mag, "TRANSMIT");
         uint8_t lit = (mw >= 4000) ? SEGS : (mw >= 2000) ? 14 : 7;
         drawBar(lit, 0, true);
         return;
@@ -607,7 +714,7 @@ static void drawSignal(void)
     static uint8_t   peak  = 0;
     static long long peakT = 0;
     bool open = rtx_rxSquelchOpen();
-    int16_t xr = (int16_t) (CONFIG_SCREEN_WIDTH - 4 - aa_width(AA_TINY, "dBm"));
+    int16_t xr = (int16_t) (SCREEN_W - 4 - aa_width(AA_TINY, "dBm"));
     aa_text(AA_TINY, 3, SIG_Y, c_label, "SIG");
     aa_text(AA_TINY, xr, SIG_Y, c_label, "dBm");
     uint8_t lit = 0;
@@ -641,7 +748,7 @@ static void drawSignal(void)
     if(lit >= peak)            { peak = lit; peakT = now; }
     else if(now - peakT > 300) { peak--;     peakT = now; }
 
-    if(last_state.settings.afspec_off == 0)
+    if((last_state.settings.afspec_off == 0) && (last_state.channel.mode == OPMODE_FM))
     {
         drawThinBar(lit, peak);
         drawSpectrum();
@@ -656,7 +763,7 @@ static void drawSignal(void)
     {
         int16_t cx = (int16_t) (segX(pos[i]) + 3);
         color_t c = (pos[i] > 16) ? th_rgb(255, 80, 90) : c_label;
-        if(i == 6) aa_textR(AA_TINY, CONFIG_SCREEN_WIDTH - 2, SCALE_Y, c, marks[i]);
+        if(i == 6) aa_textR(AA_TINY, SCREEN_W - 2, SCALE_Y, c, marks[i]);
         else       aa_textC(AA_TINY, cx, SCALE_Y, c, marks[i]);
     }
 }
@@ -672,16 +779,55 @@ void _ui_drawMainBottom()
 
 static void drawBottom(const char *hintL, const char *hintR)
 {
-    th_hgrad(0, BOTLINE_Y, CONFIG_SCREEN_WIDTH, 1, c_cyanDD, bandColor());
+    th_hgrad(0, BOTLINE_Y, SCREEN_W, 1, c_cyanDD, bandColor());
 
     if(hintL != NULL)
     {
         aa_text(AA_TINY, 3, BOT_Y, c_amber, hintL);
-        if(hintR != NULL) aa_textR(AA_TINY, CONFIG_SCREEN_WIDTH - 3, BOT_Y, c_label, hintR);
+        if(hintR != NULL) aa_textR(AA_TINY, SCREEN_W - 3, BOT_Y, c_label, hintR);
         return;
     }
 
-    if(aprsListening())
+    if(last_state.channel.mode == OPMODE_DMR)
+    {
+        /* own DMR ID, or why the PTT does not transmit */
+        static const char *const txE[8] = {"", "NO DMR ID", "RX BUSY", "TX: CHIP SILENT",
+                                           "TX TIME-OUT", "NO AMBE CODEC", "NO I2S CLOCK",
+                                           "NO REPEATER"};
+        dmrBrief_t db;
+        dmrrx_brief(&db);
+        char s[24];
+        uint32_t id = dmr_cfgId(&last_state.settings);
+        color_t  c  = c_amber;
+        if(ambe_status() != AMBE_OK)
+            snprintf(s, sizeof(s), "NO AMBE CODEC");
+        else if(id == 0)
+            snprintf(s, sizeof(s), "NO DMR ID (CHANNELS)");
+        else if(db.rpt == 3)
+        {
+            snprintf(s, sizeof(s), "WAKING REPEATER");
+            c = c_mag;
+        }
+        else if(db.txState != 0)
+        {
+            /* microphone level reaching the AMBE encoder */
+            snprintf(s, sizeof(s), "TX MIC %u", db.txRms);
+            c = c_mag;
+        }
+        else if(db.txErr != 0)
+            snprintf(s, sizeof(s), "%s", txE[(db.txErr < 8) ? db.txErr : 0]);
+        else
+        {
+            snprintf(s, sizeof(s), "ID %lu", (unsigned long) id);
+            c = c_label;
+        }
+        int16_t xe = (int16_t) aa_text(AA_TINY, 3, BOT_Y, c, s);
+        /* repeater mode: its timecode locked (an active repeater) or not */
+        if(db.rpt == 1 || db.rpt == 2)
+            aa_text(AA_TINY, (int16_t) (xe + 6), BOT_Y, (db.rpt == 2) ? c_green : c_cyanD,
+                    (db.rpt == 2) ? "RPT SYNC" : "RPT --");
+    }
+    else if(aprsListening())
     {
         declog_entry_t e;
         uint32_t total = 0;
@@ -712,7 +858,7 @@ static void drawBottom(const char *hintL, const char *hintR)
     char clk[12];
     datetime_t t = utcToLocalTime(last_state.time, last_state.settings.utc_timezone);
     snprintf(clk, sizeof(clk), "%02d:%02d", t.hour, t.minute);
-    aa_textR(AA_TINY, CONFIG_SCREEN_WIDTH - 3, BOT_Y, c_cyan, clk);
+    aa_textR(AA_TINY, SCREEN_W - 3, BOT_Y, c_cyan, clk);
 #endif
 }
 
@@ -729,8 +875,38 @@ static color_t popColor(uint8_t c)
         case DL_INFO:  return th_rgb(255, 205, 90);
         case DL_WARN:  return c_red;
         case DL_DIM:   return c_label;
+        case DL_ALT:   return th_rgb(70, 160, 255);
+        case DL_MOVE:  return th_rgb(255, 176, 0);
+        case DL_METEO: return th_rgb(255, 70, 170);
+        case DL_TIME:  return th_rgb(205, 215, 230);
         default:       return c_white;
     }
+}
+
+/* Window shown while the 1750 Hz key transmits its tone (nothing is heard
+ * in the speaker) */
+static void drawTonePopup(void)
+{
+    if(!last_state.tone_key || !isTransmitting()) return;
+
+    const int16_t w = 116, h = 44;
+    const int16_t x = (int16_t) ((SCREEN_W - w) / 2), y = 42;
+    point_t p = {x, y};
+    color_t fill = {4, 8, 22, 255};
+    gfx_drawRect(p, (uint16_t) w, (uint16_t) h, fill, true);
+    th_hgrad(x, y, w, h, th_rgb(60, 30, 0), th_rgb(20, 8, 0));
+    brackets(x, y, (int16_t) (x + w - 1), (int16_t) (y + h - 1), 8, c_amber);
+    hline((int16_t) (x + 8), y, (int16_t) (w - 16), c_amber);
+    hline((int16_t) (x + 8), (int16_t) (y + h - 1), (int16_t) (w - 16), c_amber);
+
+    char t[12];
+    snprintf(t, sizeof(t), "%d Hz", 1750 + (int) last_state.settings.tone_trim);
+    int16_t tw = (int16_t) aa_width(AA_VAL, t);
+    aa_glow(AA_VAL, (int16_t) (x + (w - tw) / 2), (int16_t) (y + 24), c_white,
+            mix(c_bg, c_amber, 140), t, 0);
+    const char *s2 = "TONE ON AIR";
+    int16_t sw = (int16_t) aa_width(AA_TINY, s2);
+    aa_text(AA_TINY, (int16_t) (x + (w - sw) / 2), (int16_t) (y + 37), c_amber, s2);
 }
 
 static void drawAprsPopup(ui_state_t *ui)
@@ -743,7 +919,7 @@ static void drawAprsPopup(ui_state_t *ui)
     uint32_t total = 0;
     if((declog_kind() != DEC_APRS) || !declog_getTop(&e, &total)) return;
 
-    const int16_t x = 2, y = 25, w = CONFIG_SCREEN_WIDTH - 4, h = 89;
+    const int16_t x = 2, y = 25, w = SCREEN_W - 4, h = 89;
 
     /* panel: near opaque navy over the screen, magenta brackets */
     point_t p = {x, y};
@@ -777,6 +953,13 @@ static void drawAprsPopup(ui_state_t *ui)
         char c[8];
         snprintf(c, sizeof(c), "x%u", e.count);
         aa_textR(AA_TXT, (int16_t) (x + w - 6), (int16_t) (y + 14), c_amber, c);
+    }
+    if(e.rssi != 0)
+    {
+        /* receiver level of the frame, under the repeat count */
+        char r[12];
+        snprintf(r, sizeof(r), "%d dBm", (int) e.rssi);
+        aa_textR(AA_TINY, (int16_t) (x + w - 6), (int16_t) (y + 24), c_label, r);
     }
     th_hgrad((int16_t) (x + 4), (int16_t) (y + 27), (int16_t) (w - 8), 1, ic, c_bg);
 
@@ -833,7 +1016,7 @@ void _ui_drawVFOMiddleInput(ui_state_t* ui_state)
     {
         fmtMHz(last_state.channel.tx_frequency, f, sizeof(f));
         snprintf(s, sizeof(s), "TX %s", f);
-        aa_textR(AA_TXT, CONFIG_SCREEN_WIDTH - 4, DATA_Y, c_label, s);
+        aa_textR(AA_TXT, SCREEN_W - 4, DATA_Y, c_label, s);
     }
 }
 
@@ -844,22 +1027,42 @@ static void drawMain(ui_state_t *ui, bool memMode)
     char tab[16], label[20];
     if(memMode)
     {
-        snprintf(tab, sizeof(tab), "MR %u", last_state.channel_index + 1);
+        /* the VFO this memory channel belongs to, then the channel */
+        snprintf(tab, sizeof(tab), "%c M%u", last_state.settings.vfo_sel ? 'B' : 'A',
+                 last_state.channel_index + 1);
         snprintf(label, sizeof(label), "%.16s", last_state.channel.name);
     }
     else
     {
-        snprintf(tab, sizeof(tab), "VFO");
+        snprintf(tab, sizeof(tab), "%s", vfoTab());
         snprintf(label, sizeof(label), "%s", isTransmitting() ? "TX FREQ" : "RX FREQ");
     }
     drawTop(tab, ui->input_locked);
     drawState(NULL, c_white);
     drawFreqBox(label, memMode ? c_amber : bandColor());
+    if(!memMode)
+    {
+        /* the other VFO, left of "MHz": its letter, then its frequency (and
+         * DMR), or its memory channel when it was left in MR */
+        const channel_t *o = &last_state.vfo_other.ch;
+        char s[20];
+        if(last_state.vfo_other.mr == 1)
+            snprintf(s, sizeof(s), "%c M%u", last_state.settings.vfo_sel ? 'A' : 'B',
+                     last_state.vfo_other.chan + 1);
+        else
+            snprintf(s, sizeof(s), "%c %lu.%04lu%s", last_state.settings.vfo_sel ? 'A' : 'B',
+                     (unsigned long) (o->rx_frequency / 1000000lu),
+                     (unsigned long) ((o->rx_frequency % 1000000lu) / 100),
+                     (o->mode == OPMODE_DMR) ? " D" : "");
+        int16_t xr = (int16_t) (SCREEN_W - 7 - aa_width(AA_TINY, "MHz") - 8);
+        aa_textR(AA_TINY, xr, FLABEL_Y, c_cyanD, s);
+    }
     _ui_drawFrequency();
     drawData();
     drawSignal();
     drawBottom(NULL, NULL);
     drawAprsPopup(ui);
+    drawTonePopup();
 }
 
 void _ui_drawMainVFO(ui_state_t* ui_state)
@@ -870,7 +1073,7 @@ void _ui_drawMainVFO(ui_state_t* ui_state)
 void _ui_drawMainVFOInput(ui_state_t* ui_state)
 {
     gfx_fillScreen(c_bg);
-    drawTop("VFO", ui_state->input_locked);
+    drawTop(vfoTab(), ui_state->input_locked);
     drawState("ENTRY", c_amber);
     _ui_drawVFOMiddleInput(ui_state);
     drawSignal();

@@ -26,9 +26,7 @@ static int popcount32(uint32_t v)
 
 /* ---------------------------------------------------------------- BCH(31,21) */
 
-static int16_t syndromes[1024];           /* syndrome -> masque d'erreur (1 ou 2 bits, sur 31 bits : stocke en index), -1 inconnu */
-static uint32_t syn_mask[1024];
-static bool bch_ready;
+#include "pocsag_bch_tab.h"                /* syn_mask[1024], in flash */
 
 static uint32_t bch_rem(uint32_t v)
 {
@@ -40,29 +38,13 @@ static uint32_t bch_rem(uint32_t v)
     return r;
 }
 
-static void bch_init(void)
-{
-    int i, j;
-    if (bch_ready) return;
-    for (i = 0; i < 1024; i++) { syndromes[i] = -1; syn_mask[i] = 0; }
-    for (i = 0; i < 31; i++) {
-        uint32_t s1 = bch_rem(1u << i);
-        syndromes[s1] = 1; syn_mask[s1] = 1u << i;
-        for (j = i + 1; j < 31; j++) {
-            uint32_t m = (1u << i) | (1u << j), s = bch_rem(m);
-            if (syndromes[s] == -1) { syndromes[s] = 2; syn_mask[s] = m; }
-        }
-    }
-    bch_ready = true;
-}
-
 /* Mot corrige dans *out, nombre de bits corriges, ou -1 si plus de 2 erreurs */
 static int bch_correct(uint32_t cw, uint32_t* out)
 {
     uint32_t c31 = cw >> 1, s = bch_rem(c31), fixed, parity, mask;
     int errors;
     if (s == 0) mask = 0;
-    else if (syndromes[s] == -1) return -1;
+    else if (syn_mask[s] == 0) return -1;
     else mask = syn_mask[s];
     fixed = c31 ^ mask;
     parity = (uint32_t)(popcount32(fixed) & 1);
@@ -314,7 +296,6 @@ void pocsag_init(pocsag_t* p, float rate_hz, uint8_t baud_mask, pocsag_cb_t cb, 
 {
     static const int bauds[3] = { 512, 1200, 2400 };
     int i;
-    bch_init();
     memset(p, 0, sizeof *p);
     if (rate_hz < 8000.0f) rate_hz = 8000.0f;
     if (!(baud_mask & 7)) baud_mask = 7;

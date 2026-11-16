@@ -9,6 +9,8 @@
 #include "hwconfig.h"
 #include "drivers/baseband/HR_C6000.h"
 
+extern "C" volatile uint8_t c6000_reg06;
+
 static const uint8_t initSeq1[] = { 0x01, 0x04, 0xD5, 0xD7, 0xF7, 0x7F, 0xD7, 0x57 };
 static const uint8_t initSeq2[] =
 {
@@ -80,6 +82,7 @@ void HR_Cx000< M >::init()
     writeReg(M::CONFIG, 0x00, 0x2A);    // Reset codec, reset vocoder, reset I2S
 
     writeReg(M::CONFIG, 0x06, 0x20);    // Vocoder output connected to universal interface (?)
+    c6000_reg06 = 0x20;
     writeReg(M::CONFIG, 0x14, 0x59);    // local address - low 8 bit
     writeReg(M::CONFIG, 0x15, 0xF5);    // local address - mid 8 bit
     writeReg(M::CONFIG, 0x16, 0x21);    // local address - high 8 bit

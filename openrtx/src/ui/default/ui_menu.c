@@ -12,6 +12,9 @@
 #include "ui/ui_default.h"
 #include "interfaces/nvmem.h"
 #include "interfaces/cps_io.h"
+#ifdef PLATFORM_RD55
+#include "drivers/NVM/nvmem_RD55.h"
+#endif
 #include "interfaces/platform.h"
 #include "interfaces/delays.h"
 #include "core/memory_profiling.h"
@@ -157,6 +160,7 @@ static void announceMenuItemIfNeeded(char* name, char* value, bool editMode)
  */
 #define MENU_SEP_X    76
 #define MENU_ROW_Y(r) ((uint16_t) (16 + (r) * 16))
+#define MENU_VD       (CONFIG_SCREEN_HEIGHT - SCREEN_H)    /* rows taken by Marg V */
 
 static uint8_t menuEntryCount(int (*getCurrentEntry)(char *buf, uint8_t max_len, uint8_t index))
 {
@@ -184,11 +188,11 @@ static void menuFrame(uint8_t selected, uint8_t count,
 
     /* separator and dotted line, UV-K5 rows 5 */
     point_t s1 = {MENU_SEP_X, MENU_ROW_Y(0)};
-    point_t s2 = {MENU_SEP_X, (uint16_t) (CONFIG_SCREEN_HEIGHT - 1)};
+    point_t s2 = {MENU_SEP_X, (uint16_t) (SCREEN_H - 1)};
     gfx_drawLine(s1, s2, color_grey);
     for(uint16_t x = 0; x < MENU_SEP_X; x += 2)
     {
-        point_t d = {x, MENU_ROW_Y(5) + 12};
+        point_t d = {x, (int16_t) (MENU_ROW_Y(5) + 12 - MENU_VD)};
         gfx_drawRect(d, 1, 1, color_grey, true);
     }
 
@@ -212,7 +216,7 @@ static void menuFrame(uint8_t selected, uint8_t count,
     }
 
     sniprintf(buf, sizeof(buf), "%02u/%02u", selected + 1, count);
-    point_t cp = {6, MENU_ROW_Y(6) + 11};
+    point_t cp = {6, (int16_t) (MENU_ROW_Y(6) + 11 - MENU_VD)};
     gfx_print(cp, FONT_SIZE_6PT, TEXT_ALIGN_LEFT, color_white, "%s", buf);
 }
 
@@ -220,7 +224,7 @@ static void menuFrame(uint8_t selected, uint8_t count,
 static void menuRightValue(const char *value, color_t c)
 {
     if(value[0] == '\0') return;
-    const uint16_t area_w = CONFIG_SCREEN_WIDTH - MENU_SEP_X - 3;
+    const uint16_t area_w = SCREEN_W - MENU_SEP_X - 3;
     fontSize_t font = FONT_SIZE_12PT;
     if(gfx_getTextWidth(font, value) > area_w) font = FONT_SIZE_8PT;
     if(gfx_getTextWidth(font, value) > area_w) font = FONT_SIZE_6PT;
@@ -724,7 +728,12 @@ int _ui_getBankName(char *buf, uint8_t max_len, uint8_t index)
 int _ui_getChannelName(char *buf, uint8_t max_len, uint8_t index)
 {
     channel_t channel;
+#ifdef PLATFORM_RD55
+    /* the APRS channel (200) closes the list, after those of the user */
+    int result = cps_readChannel(&channel, cps_rd55_listPos(index));
+#else
     int result = cps_readChannel(&channel, index);
+#endif
     if(result != -1)
         sniprintf(buf, max_len, "%s", channel.name);
     return result;
@@ -782,7 +791,7 @@ void _ui_drawMenuGPS()
     gfx_clearScreen();
     // Print "GPS" on top bar
     _ui_drawStatusBar(currentLanguage->gps, false);
-    point_t fix_pos = {layout.line2_pos.x, CONFIG_SCREEN_HEIGHT * 2 / 5};
+    point_t fix_pos = {layout.line2_pos.x, SCREEN_H * 2 / 5};
     // Print GPS status, if no fix, hide details
     if(!last_state.gpsDetected)
         gfx_print(fix_pos, layout.line3_large_font, TEXT_ALIGN_CENTER,
@@ -865,17 +874,17 @@ void _ui_drawMenuGPS()
                   last_state.gps_data.altitude);
     }
     // Draw compass
-    point_t compass_pos = {layout.horizontal_pad * 2, CONFIG_SCREEN_HEIGHT / 2};
+    point_t compass_pos = {layout.horizontal_pad * 2, SCREEN_H / 2};
     gfx_drawGPScompass(compass_pos,
-                       CONFIG_SCREEN_WIDTH / 9 + 2,
+                       SCREEN_W / 9 + 2,
                        last_state.gps_data.tmg_true,
                        last_state.gps_data.fix_quality != 0 &&
                        last_state.gps_data.fix_quality != 6);
     // Draw satellites bar graph
-    point_t bar_pos = {layout.line3_large_pos.x + CONFIG_SCREEN_WIDTH * 1 / 3, CONFIG_SCREEN_HEIGHT / 2};
+    point_t bar_pos = {layout.line3_large_pos.x + SCREEN_W * 1 / 3, SCREEN_H / 2};
     gfx_drawGPSgraph(bar_pos,
-                     (CONFIG_SCREEN_WIDTH * 2 / 3) - layout.horizontal_pad,
-                     CONFIG_SCREEN_HEIGHT / 3,
+                     (SCREEN_W * 2 / 3) - layout.horizontal_pad,
+                     SCREEN_H / 3,
                      last_state.gps_data.satellites,
                      last_state.gps_data.active_sats);
 }
@@ -961,37 +970,8 @@ void _ui_drawMenuInfo(ui_state_t* ui_state)
 
 void _ui_drawMenuAbout(ui_state_t* ui_state)
 {
-    gfx_clearScreen();
-
-    point_t logo_pos;
-    if(CONFIG_SCREEN_HEIGHT >= 100)
-    {
-        logo_pos.x = 0;
-        logo_pos.y = CONFIG_SCREEN_HEIGHT / 5;
-        gfx_print(logo_pos, FONT_SIZE_12PT, TEXT_ALIGN_CENTER, yellow_fab413,
-                  "O P N\nR T X");
-    }
-    else
-    {
-        logo_pos.x = layout.horizontal_pad;
-        logo_pos.y = layout.line3_large_h;
-        gfx_print(logo_pos, layout.line3_large_font, TEXT_ALIGN_CENTER,
-                  yellow_fab413, currentLanguage->openRTX);
-    }
-
-    point_t pos = {CONFIG_SCREEN_WIDTH / 7, CONFIG_SCREEN_HEIGHT - (layout.menu_h * 3) - 5};
-    uint8_t entries_in_screen = (CONFIG_SCREEN_HEIGHT - 1 - pos.y) / layout.menu_h + 1;
-    uint8_t max_scroll = author_num - entries_in_screen;
-
-    if(ui_state->menu_selected >= max_scroll)
-        ui_state->menu_selected = max_scroll;
-
-    for(uint8_t item = 0; item < entries_in_screen; item++)
-    {
-        uint8_t elem = ui_state->menu_selected + item;
-        gfx_print(pos, layout.menu_font, TEXT_ALIGN_LEFT, color_white, authors[elem]);
-        pos.y += layout.menu_h;
-    }
+    (void) ui_state;
+    ui_drawAbout();     /* MULTIRX, logo, version (ui.c) */
 }
 
 void _ui_drawSettingsDisplay(ui_state_t* ui_state)
@@ -1082,17 +1062,17 @@ void _ui_drawSettingsM17(ui_state_t* ui_state)
     _ui_drawStatusBar(currentLanguage->m17settings, false);
     if((ui_state->edit_mode) && (ui_state->menu_selected == M17_CALLSIGN))
     {
-        uint16_t rect_width = CONFIG_SCREEN_WIDTH - (layout.horizontal_pad * 2);
-        uint16_t rect_height = (CONFIG_SCREEN_HEIGHT - (layout.top_h + layout.bottom_h))/2;
-        point_t rect_origin = {(CONFIG_SCREEN_WIDTH - rect_width) / 2,
-                               (CONFIG_SCREEN_HEIGHT - rect_height) / 2};
+        uint16_t rect_width = SCREEN_W - (layout.horizontal_pad * 2);
+        uint16_t rect_height = (SCREEN_H - (layout.top_h + layout.bottom_h))/2;
+        point_t rect_origin = {(SCREEN_W - rect_width) / 2,
+                               (SCREEN_H - rect_height) / 2};
 
-        gfx_printLine(1, 4, layout.top_h, CONFIG_SCREEN_HEIGHT - layout.bottom_h,
+        gfx_printLine(1, 4, layout.top_h, SCREEN_H - layout.bottom_h,
                     layout.horizontal_pad, layout.menu_font,
                     TEXT_ALIGN_LEFT, color_white, currentLanguage->callsign);
         gfx_drawRect(rect_origin, rect_width, rect_height, color_white, false);
         // Print M17 callsign being typed
-        gfx_printLine(1, 1, layout.top_h, CONFIG_SCREEN_HEIGHT - layout.bottom_h,
+        gfx_printLine(1, 1, layout.top_h, SCREEN_H - layout.bottom_h,
                       layout.horizontal_pad, layout.input_font,
                       TEXT_ALIGN_CENTER, color_white, ui_state->new_callsign);
     }
@@ -1100,12 +1080,12 @@ void _ui_drawSettingsM17(ui_state_t* ui_state)
     if((ui_state->edit_meta_text) && (ui_state->menu_selected == M17_METATEXT))
     {
         const uint8_t BOX_PAD = 2;
-        uint16_t rect_width = CONFIG_SCREEN_WIDTH - (layout.horizontal_pad * 2);
-        uint16_t rect_height = (CONFIG_SCREEN_HEIGHT - (layout.top_h + layout.bottom_h))/2;
-        point_t rect_origin = {(CONFIG_SCREEN_WIDTH - rect_width) / 2,
-            (CONFIG_SCREEN_HEIGHT - rect_height) / 2};
+        uint16_t rect_width = SCREEN_W - (layout.horizontal_pad * 2);
+        uint16_t rect_height = (SCREEN_H - (layout.top_h + layout.bottom_h))/2;
+        point_t rect_origin = {(SCREEN_W - rect_width) / 2,
+            (SCREEN_H - rect_height) / 2};
 
-        gfx_printLine(1, 4, layout.top_h, CONFIG_SCREEN_HEIGHT - layout.bottom_h,
+        gfx_printLine(1, 4, layout.top_h, SCREEN_H - layout.bottom_h,
                     layout.horizontal_pad, layout.menu_font,
                     TEXT_ALIGN_LEFT, color_white, currentLanguage->metaText);
         gfx_drawRect(rect_origin, rect_width, rect_height, color_white, false);
@@ -1191,10 +1171,10 @@ void _ui_drawSettingsReset2Defaults(ui_state_t* ui_state)
 
     // Make text flash yellow once every 1s
     color_t textcolor = drawcnt % 2 == 0 ? color_white : yellow_fab413;
-    gfx_printLine(1, 4, layout.top_h, CONFIG_SCREEN_HEIGHT - layout.bottom_h,
+    gfx_printLine(1, 4, layout.top_h, SCREEN_H - layout.bottom_h,
                   layout.horizontal_pad, layout.top_font,
                   TEXT_ALIGN_CENTER, textcolor, currentLanguage->toReset);
-    gfx_printLine(2, 4, layout.top_h, CONFIG_SCREEN_HEIGHT - layout.bottom_h,
+    gfx_printLine(2, 4, layout.top_h, SCREEN_H - layout.bottom_h,
                   layout.horizontal_pad, layout.top_font,
                   TEXT_ALIGN_CENTER, textcolor, currentLanguage->pressEnterTwice);
 
@@ -1218,10 +1198,10 @@ void _ui_drawSettingsRadio(ui_state_t* ui_state)
     if ((ui_state->menu_selected == R_OFFSET) && (ui_state->edit_mode))
     {
         char buf[17] = { 0 };
-        uint16_t rect_width = CONFIG_SCREEN_WIDTH - (layout.horizontal_pad * 2);
-        uint16_t rect_height = (CONFIG_SCREEN_HEIGHT - (layout.top_h + layout.bottom_h))/2;
-        point_t rect_origin = {(CONFIG_SCREEN_WIDTH - rect_width) / 2,
-                               (CONFIG_SCREEN_HEIGHT - rect_height) / 2};
+        uint16_t rect_width = SCREEN_W - (layout.horizontal_pad * 2);
+        uint16_t rect_height = (SCREEN_H - (layout.top_h + layout.bottom_h))/2;
+        point_t rect_origin = {(SCREEN_W - rect_width) / 2,
+                               (SCREEN_H - rect_height) / 2};
 
         gfx_drawRect(rect_origin, rect_width, rect_height, color_white, false);
 
@@ -1245,7 +1225,7 @@ void _ui_drawSettingsRadio(ui_state_t* ui_state)
                                             (unsigned int)(ui_state->new_offset % div));
         stripTrailingZeroes(buf);
 
-        gfx_printLine(1, 1, layout.top_h, CONFIG_SCREEN_HEIGHT - layout.bottom_h,
+        gfx_printLine(1, 1, layout.top_h, SCREEN_H - layout.bottom_h,
                       layout.horizontal_pad, layout.input_font,
                       TEXT_ALIGN_CENTER, color_white, "%s%cHz", buf, prefix);
     }

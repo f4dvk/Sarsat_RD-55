@@ -13,6 +13,11 @@
 static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
 static declog_t        log_;
 
+__attribute__((weak)) int16_t declog_rssiNow(void)
+{
+    return 0;
+}
+
 void declog_begin(uint8_t kind)
 {
     pthread_mutex_lock(&mtx);
@@ -57,6 +62,7 @@ void declog_noMemory(void)
 
 void declog_push(const declog_entry_t *e)
 {
+    int16_t lvl = declog_rssiNow();         /* before the lock: reads the rtx state */
     pthread_mutex_lock(&mtx);
     int slot = -1;
     if(e->key != 0)
@@ -80,6 +86,7 @@ void declog_push(const declog_entry_t *e)
     log_.e[0].seq   = ++log_.seq;
     log_.e[0].tick  = (uint32_t) getTick();
     log_.e[0].count = count;
+    log_.e[0].rssi  = lvl;
     log_.total++;
     pthread_mutex_unlock(&mtx);
 }

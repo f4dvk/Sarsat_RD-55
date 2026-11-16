@@ -17,9 +17,17 @@ extern "C" {
 #define SSTV_VIEW_W 160
 #define SSTV_VIEW_H 128
 
+/* Pixel of the picture kept for the screen: RGB565, or RGB332 on the RD-55
+ * (1 byte per pixel framebuffer, 20 KB instead of 40 KB for the picture) */
+#ifdef PLATFORM_RD55
+typedef uint8_t  sstv_pix_t;
+#else
+typedef uint16_t sstv_pix_t;
+#endif
+
 typedef struct
 {
-    uint16_t *pix;            /* SSTV_VIEW_W x SSTV_VIEW_H, NULL if no image   */
+    sstv_pix_t *pix;          /* SSTV_VIEW_W x SSTV_VIEW_H, NULL if no image   */
     char      mode[16];       /* "Martin M1", "" before the first sync         */
     uint16_t  srcLine;        /* last source line written                      */
     uint16_t  srcHeight;      /* source image height                           */

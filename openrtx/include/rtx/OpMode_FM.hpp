@@ -80,6 +80,12 @@ private:
 
     bool   rfSqlOpen;   ///< Flag for RF squelch status (analog squelch).
     bool   sqlOpen;     ///< Flag for squelch status.
+    bool      toneOk   = false;  ///< Filtered tone squelch (CTCSS / DCS) status.
+    uint8_t   toneCnt  = 0;      ///< Consecutive polls with the tone flag set.
+    long long toneLast = 0;      ///< Tick of the last poll with the tone flag set.
+
+    bool toneFilter(bool raw, bool carrier); ///< Debounce / hold of the tone compare flag.
+    void toneReset();
     bool   enterRx;     ///< Flag for RX management.
     pathId rxAudioPath; ///< Audio path ID for RX
     pathId txAudioPath; ///< Audio path ID for TX
@@ -98,6 +104,36 @@ private:
     stream_sample_t *aprsBuf;   ///< Circular double buffer
     size_t           aprsHalf;  ///< Samples in half of the buffer
     bool             aprsRun;   ///< Decoder started
+
+    /*
+     * APRS beacon transmission (rtx/aprstx.h): AFSK from the MCU to the
+     * transmitter, on request or on the beacon timer.
+     */
+    bool startAprsTx(rtxStatus_t *const status);
+    void stepAprsTx(rtxStatus_t *const status);
+    void endAprsTx(rtxStatus_t *const status, uint8_t result);
+    bool openAprsTx(rtxStatus_t *const status);
+    bool startAprsCal(rtxStatus_t *const status, bool key);
+    bool startPttTone(rtxStatus_t *const status);
+    void endPttTone(rtxStatus_t *const status, bool backToMic);
+
+    bool             aprsTxOn;   ///< A beacon is on the air
+    uint8_t          aprsTxTail; ///< Blocks left to play after the frame
+    pathId           aprsTxPath; ///< MCU -> RTX path
+    streamId         aprsTxId;   ///< Output stream
+    stream_sample_t *aprsTxBuf;  ///< Circular double buffer
+    long long        aprsTxT0;   ///< Start of the transmission
+    long long        aprsWaitT0; ///< Start of the wait for a clear channel
+    long long        beaconNext; ///< Next automatic beacon, 0 = none planned
+    uint8_t          beaconMin;  ///< Period the timer was armed with
+    bool             sideTone;   ///< The transmission is the 1750 Hz of the key function
+    bool             toneLatch;  ///< 1750 Hz stopped with the key still held: wait for its release
+    bool             pttTone;    ///< 1750 Hz key during a PTT transmission: tone in place of the microphone
+    bool             aprsCal;    ///< The transmission is the calibration tone
+    uint8_t          aprsCalLvl; ///< Level the tone was keyed with
+    uint32_t         aprsCalPh;  ///< Tone phase
+    uint32_t         aprsCalMw;  ///< Carrier only at this power, 0 = 2200 Hz tone
+    int8_t           aprsCalTrim[6]; ///< Power trims the carrier was keyed with
 };
 
 #endif /* OPMODE_FM_H */

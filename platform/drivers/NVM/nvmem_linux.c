@@ -187,6 +187,36 @@ int nvm_writeSettings(const settings_t *settings)
     return nvm_write(0, 2, 0, settings, sizeof(settings_t));
 }
 
+/* VFO A / B: the VFO not shown, in the radio state partition after the VFO */
+#define VFO_OTHER_OFFSET 256
+
+int nvm_readVfoOther(vfoMem_t *vfo)
+{
+    int ret = nvm_read(0, 1, VFO_OTHER_OFFSET, vfo, sizeof(vfoMem_t));
+    if(ret < 0)
+        return ret;
+
+    // empty: never saved
+    const uint8_t *p = (const uint8_t *) vfo;
+    for(size_t i = 0; i < sizeof(vfoMem_t); i++)
+    {
+        if(p[i] != 0x00)
+            return 0;
+    }
+
+    return -1;
+}
+
+int nvm_writeSettingsAndVfos(const settings_t *settings, const channel_t *vfo,
+                             const vfoMem_t *other)
+{
+    int ret = nvm_writeSettingsAndVfo(settings, vfo);
+    if(ret < 0)
+        return ret;
+
+    return nvm_write(0, 1, VFO_OTHER_OFFSET, other, sizeof(vfoMem_t));
+}
+
 int nvm_writeSettingsAndVfo(const settings_t *settings, const channel_t *vfo)
 {
     int ret = nvm_write(0, 2, 0, settings, sizeof(settings_t));

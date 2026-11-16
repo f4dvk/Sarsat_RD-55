@@ -22,6 +22,14 @@
 /* set while the DMR test samples the microphone (protocols/DMR/ambe.c) */
 extern volatile bool ambe_micActive;
 
+/*
+ * Set by the radio driver while the transmitter is on (radio_UV3x0.cpp). The
+ * PTT alone missed the transmissions the firmware keys itself: an APRS
+ * beacon, the 1750 Hz key and the calibration tones carried a 1 kHz comb at
+ * -25 dBc from the backlight switching (SDR capture, 2026-11-15).
+ */
+volatile bool backlight_txHold = false;
+
 /* Name of interrupt handler is mangled for C++ compatibility */
 void _Z29TIM1_TRG_COM_TIM11_IRQHandlerv()
 {
@@ -33,7 +41,7 @@ void _Z29TIM1_TRG_COM_TIM11_IRQHandlerv()
      */
     if(TIM11->SR & TIM_SR_CC1IF)
     {
-        if(!platform_getPttStatus() && !ambe_micActive)
+        if(!platform_getPttStatus() && !ambe_micActive && !backlight_txHold)
             gpio_clearPin(LCD_BKLIGHT);
     }
 
@@ -101,7 +109,7 @@ void backlight_init()
     TIM11->SR   = 0;                 /* Clear interrupt flags       */
     TIM11->DIER = TIM_DIER_CC1IE     /* Interrupt on compare match  */
                 | TIM_DIER_UIE;      /* Interrupt on counter reload */
-    TIM11->CR1 |= TIM_CR1_CEN;       /* Start timer                 */
+    /* the timer is left stopped: no dimming, see display_setBacklightLevel() */
 
     NVIC_ClearPendingIRQ(TIM1_TRG_COM_TIM11_IRQn);
     NVIC_SetPriority(TIM1_TRG_COM_TIM11_IRQn,15);
@@ -123,6 +131,41 @@ void backlight_terminate()
 }
 
 /*
+ * The software PWM runs in an interrupt whose code is in the flash: while the
+ * flash is programmed or erased every interrupt waits, and the backlight
+ * stayed in the phase it was in, often dark (an off / on blink 3 s after a
+ * setting changed, when the settings are saved). Hold it fully on meanwhile.
+ */
+#if (defined(PLATFORM_MDUV3x0) || defined(PLATFORM_DM1701)) && defined(CONFIG_SCREEN_BRIGHTNESS)
+static bool heldPwm = false;
+#endif
+
+void backlight_holdSteady(bool hold)
+{
+    #if (defined(PLATFORM_MDUV3x0) || defined(PLATFORM_DM1701)) && defined(CONFIG_SCREEN_BRIGHTNESS)
+    if(hold)
+    {
+        heldPwm = ((TIM11->CR1 & TIM_CR1_CEN) != 0);
+        if(heldPwm)
+        {
+            TIM11->CR1 &= ~TIM_CR1_CEN;
+            TIM11->SR   = 0;
+            gpio_setPin(LCD_BKLIGHT);
+        }
+    }
+    else if(heldPwm)
+    {
+        heldPwm = false;
+        TIM11->CNT  = 0;
+        TIM11->SR   = 0;
+        TIM11->CR1 |= TIM_CR1_CEN;
+    }
+    #else
+    (void) hold;
+    #endif
+}
+
+/*
  * This function is defined in display.h
  */
 void display_setBacklightLevel(uint8_t level)
@@ -131,6 +174,10 @@ void display_setBacklightLevel(uint8_t level)
         level = 100;
 
     uint8_t pwmLevel = (2 * level) + (level * 55)/100;    // Convert value to 0 - 255
+
+    #if (defined(PLATFORM_MDUV3x0) || defined(PLATFORM_DM1701)) && defined(CONFIG_SCREEN_BRIGHTNESS)
+    heldPwm = false;            // a new level replaces a hold in progress
+    #endif
 
     #if !defined(PLATFORM_MDUV3x0) && !defined(PLATFORM_DM1701)
     TIM8->CCR1 = pwmLevel;
@@ -142,18 +189,15 @@ void display_setBacklightLevel(uint8_t level)
     if(pwmLevel > 1)
     {
         #ifdef CONFIG_SCREEN_BRIGHTNESS
-        if(pwmLevel >= 250)
-        {
-            /* full brightness: no PWM at all, nothing switching near the
-             * audio (TX buzz, impulses on the decoders' ADC input) */
-            TIM11->CR1 &= ~TIM_CR1_CEN;
-            gpio_setPin(LCD_BKLIGHT);
-        }
-        else
-        {
-            TIM11->CCR1 = pwmLevel;
-            TIM11->CR1 |= TIM_CR1_CEN;
-        }
+        /*
+         * No dimming any more (2026-11-15): the LED current switched at
+         * 1 kHz by the software PWM was in the transmitted audio (1 kHz comb
+         * at -25 dBc on an SDR capture) and heard in reception too. The
+         * backlight is fully on or off, nothing switches near the audio.
+         */
+        TIM11->CR1 &= ~TIM_CR1_CEN;
+        TIM11->SR   = 0;
+        gpio_setPin(LCD_BKLIGHT);
         #else
         gpio_setPin(LCD_BKLIGHT);
         #endif

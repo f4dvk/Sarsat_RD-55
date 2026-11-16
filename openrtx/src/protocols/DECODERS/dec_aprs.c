@@ -13,6 +13,7 @@
  * flat; in the APRS mode the chip runs flat, the second path de-emphasises
  * for the transmitters that pre-emphasise their AFSK.
  */
+#include "protocols/DECODERS/dec_mem.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,16 +57,121 @@ static const char *kindName(uint8_t k)
     }
 }
 
+/*
+ * Digi path lines. The card draws its first detail line beside the station
+ * symbol (x 30) and the next ones from x 7, in the 6 pt font (Ubuntu 6pt):
+ * the callsigns are packed by their width in that font, a line cut after a
+ * comma, the next ones indented, "+N" when the path does not fit.
+ */
+#define VIA_LINES  4               /* most lines of the path           */
+#define VIA_W1     123             /* px left on the first line        */
+#define VIA_WN     146             /* px left on the next ones         */
+#define VIA_W_FIX  30              /* "  (fix)"                        */
+#define VIA_W_MORE 14              /* "+N"                             */
+
+static int viaWidth(const char *s, int n)
+{
+    int w = 0;
+    for(int i = 0; i < n; i++)
+    {
+        char c = s[i];
+        if((c == 'M') || (c == 'W'))      w += 11;
+        else if(strchr("DNOQ", c))        w += 9;
+        else if(strchr("BCGHKRU", c))     w += 8;
+        else if(strchr("FJLSa", c))       w += 6;
+        else if(strchr("-v", c))          w += 5;
+        else if(strchr("Ii, ", c))        w += 3;
+        else                              w += 7;
+    }
+    return w;
+}
+
+static void addVia(declog_entry_t *e, const char *via, bool fixed)
+{
+    const char *fix = fixed ? "  (fix)" : "";
+    if(via[0] == '\0')
+    {
+        declog_add(e, DL_DIM, "direct%s", fix);
+        return;
+    }
+
+    char line[DECLOG_CHARS];
+    int  len  = snprintf(line, sizeof(line), "via ");
+    int  px   = viaWidth(line, len), max = VIA_W1, calls = 0, nl = 1;
+    int  left = 1;
+    for(const char *c = via; *c != '\0'; c++) left += (*c == ',');
+
+    for(const char *p = via; *p != '\0'; )
+    {
+        const char *q = strchr(p, ',');
+        int  n    = (q != NULL) ? (int) (q - p) : (int) strlen(p);
+        int  take = n + ((q != NULL) ? 1 : 0);          /* with its comma */
+        int  w    = viaWidth(p, take);
+        bool lastLine = (nl == VIA_LINES);
+        int  room = max - ((lastLine && (left > 1)) ? VIA_W_MORE : 0);
+        if((calls > 0) && ((px + w > room) || (len + take >= DECLOG_CHARS)))
+        {
+            if(lastLine)
+            {
+                if(line[len - 1] == ',') line[len - 1] = ' ';
+                len += snprintf(line + len, sizeof(line) - (size_t) len, "+%d", left);
+                px  += VIA_W_MORE;
+                break;
+            }
+            declog_add(e, DL_DIM, "%s", line);
+            nl++;
+            len   = snprintf(line, sizeof(line), "  ");
+            px    = viaWidth(line, len);
+            max   = VIA_WN;
+            calls = 0;
+            continue;
+        }
+        memcpy(line + len, p, (size_t) take);
+        len += take;
+        line[len] = '\0';
+        px += w;
+        calls++;
+        left--;
+        p += take;
+    }
+
+    /* FEC-corrected frame: "(fix)" after the path, on a line of its own if
+     * the last one is full */
+    bool fixFits = (px + VIA_W_FIX <= max) && (len + 7 < DECLOG_CHARS);
+    if(fixed && !fixFits && (nl < VIA_LINES))
+    {
+        declog_add(e, DL_DIM, "%s", line);
+        line[0] = '\0';
+        fixFits = true;
+    }
+    declog_add(e, DL_DIM, "%s%s", line, fixFits ? fix : "");
+}
+
+/* every intact frame also goes to the tap: digipeater, KISS TNC (OpMode_FM) */
+static void (*frameTap)(const uint8_t *ax25, int len) = NULL;
+
+void dec_aprs_setTap(void (*tap)(const uint8_t *ax25, int len))
+{
+    frameTap = tap;
+}
+
 static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
 {
     (void) user;
-    /* the same frame from the other demodulator: already shown */
+    /* the same frame from the other demodulator: already shown. Both work on
+     * the same samples and deliver within a few ms; the window stays shorter
+     * than any real frame so that a station sending the same packet again is
+     * never dropped (only the digipeater filters repeats) */
     uint32_t h = dec_hash(ax25, (size_t) len, 0x5A5A);
     uint32_t now = (uint32_t) getTick();
-    if((h == lastHash) && ((now - lastTick) < 2000)) return;
+    if((h == lastHash) && ((now - lastTick) < 250)) return;
     lastHash = h;
     lastTick = now;
     nPkt++;
+
+    /* a frame that only passed after a bit repair may be wrong: shown, but
+     * neither repeated nor given to a KISS client */
+    if(!fixed && (frameTap != NULL)) frameTap(ax25, len);
 
     aprs_info_t in;
     memset(&in, 0, sizeof(in));
@@ -88,11 +194,9 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
     e.symCode  = in.sym_code;
     e.sub      = (uint8_t) in.kind;
 
-    char via[12] = "";
-    if(ax25_via_str(ax25, len, via, sizeof(via)) > 0)
-        declog_add(&e, DL_DIM, "via %s%s", via, fixed ? "  (fix)" : "");
-    else
-        declog_add(&e, DL_DIM, "direct%s", fixed ? "  (fix)" : "");
+    char via[96];                   /* up to 8 digis of 9 chars + commas */
+    ax25_via_str(ax25, len, via, sizeof(via));
+    addVia(&e, via, fixed);
 
     if(in.is_adrasec)
         declog_add(&e, DL_WARN, "ADRASEC position request");
@@ -113,7 +217,7 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
         char a[24] = "", c[24] = "";
         if(in.has_course) snprintf(c, sizeof(c), "%03d %dkm/h ", in.course_deg, in.speed_kmh);
         if(in.has_alt)    snprintf(a, sizeof(a), "alt %ldm", (long) in.alt_m);
-        declog_add(&e, DL_INFO, "%s%s", c, a);
+        declog_add(&e, DL_MOVE, "%s%s", c, a);
     }
     if(in.text[0] != '\0')
         declog_addWrapped(&e, DL_TEXT, in.text);
@@ -139,11 +243,11 @@ void dec_aprs_stats(bool *run, bool *busy, uint32_t *pkt, uint32_t *bad)
 
 static bool start(uint32_t rate)
 {
-    rx  = (aprs_rx_t *) malloc(sizeof(aprs_rx_t));
-    rx2 = (aprs_rx_t *) malloc(sizeof(aprs_rx_t));
+    rx  = (aprs_rx_t *) dec_alloc(sizeof(aprs_rx_t));
+    rx2 = (aprs_rx_t *) dec_alloc(sizeof(aprs_rx_t));
     if(rx == NULL)
     {
-        free(rx2);
+        dec_free(rx2);
         rx2 = NULL;
         return false;
     }
@@ -243,8 +347,8 @@ static void feed(const int16_t *adc, size_t n)
 
 static void stop(void)
 {
-    free(rx);
-    free(rx2);
+    dec_free(rx);
+    dec_free(rx2);
     rx  = NULL;
     rx2 = NULL;
 }

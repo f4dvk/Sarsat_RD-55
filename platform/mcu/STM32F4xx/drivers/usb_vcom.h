@@ -9,6 +9,7 @@
 
 #include <stdint.h>
 #include <unistd.h>
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,6 +35,15 @@ int vcom_init();
 * \return number of bytes written or a negative number on failure.
 */
 ssize_t vcom_writeBlock(const void *buf, size_t len);
+
+/** Start of frame packets received so far (one per ms with a host on the bus). */
+uint32_t vcom_sofCount(void);
+
+/** The host has configured the device (set configuration). */
+bool vcom_configured(void);
+
+/** A program has the port open (DTR) and no write timed out since. */
+bool vcom_reading(void);
 
 /**
 * Read a block of data, nonblocking function.

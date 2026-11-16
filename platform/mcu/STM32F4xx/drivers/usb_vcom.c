@@ -45,6 +45,17 @@ rxRingBuf;
 
 bool txDone;    /* Flag for end of data transmission. */
 
+/*
+ * A program has the port open on the host (DTR set by the CDC "set control
+ * line state" request, as a terminal or pyserial does), and no write timed
+ * out since. A write nobody reads waits 500 ms then flushes the endpoint;
+ * with the DMR trace writing that way the radio froze twice (2026-11-13: no
+ * host at all, then the cable on a PC with the port closed). After a time-out
+ * nothing is written until the port is opened again.
+ */
+static volatile bool dtr     = false;
+static volatile bool txStuck = false;
+
 /* USB CDC device Configuration Descriptor */
 uint8_t usbd_cdc_CfgDesc[USB_CDC_CONFIG_DESC_SIZ] =
 {
@@ -205,8 +216,14 @@ int vcom_init()
     return 0;
 }
 
+bool vcom_reading(void)
+{
+    return dtr && !txStuck && (USB_OTG_dev.dev.device_status == USB_OTG_CONFIGURED);
+}
+
 ssize_t vcom_writeBlock(const void* buf, size_t len)
 {
+    if(txStuck) return -1;
     txDone = false;
     DCD_EP_Tx (&USB_OTG_dev, CDC_IN_EP, (uint8_t*) buf, len);
 
@@ -219,6 +236,7 @@ ssize_t vcom_writeBlock(const void* buf, size_t len)
         if(timeout > 500)
         {
             DCD_EP_Flush(&USB_OTG_dev, CDC_IN_EP);
+            txStuck = true;
             return -1;
         }
     }
@@ -250,6 +268,8 @@ ssize_t vcom_readBlock(void* buf, size_t len)
 static uint8_t  usbd_cdc_Init (void  *pdev, uint8_t cfgidx)
 {
     (void) cfgidx;
+    dtr     = false;                /* configured again: wait for an open */
+    txStuck = false;
     uint8_t *pbuf;
 
     /* Open EP IN */
@@ -323,6 +343,14 @@ static uint8_t  usbd_cdc_Setup (void  *pdev, USB_SETUP_REQ *req)
             }
             else /* No Data request */
             {
+                /* DTR: a program opened (1) or closed (0) the port */
+                if(req->bRequest == SET_CONTROL_LINE_STATE)
+                {
+                    bool on = (req->wValue & 0x01) != 0;
+                    if(on && !dtr) txStuck = false;
+                    dtr = on;
+                }
+
                 /* Transfer the command to the interface layer */
                 VCP_Ctrl(req->bRequest, NULL, 0);
             }
@@ -414,9 +442,23 @@ static uint8_t  usbd_cdc_DataOut (void *pdev, uint8_t epnum)
   return USBD_OK;
 }
 
+/* Start of frame count: a host driving the bus sends one every 1 ms */
+static volatile uint32_t sofCount = 0;
+
+uint32_t vcom_sofCount(void)
+{
+    return sofCount;
+}
+
+bool vcom_configured(void)
+{
+    return USB_OTG_dev.dev.device_status == USB_OTG_CONFIGURED;
+}
+
 static uint8_t  usbd_cdc_SOF (void *pdev)
 {
     (void) pdev;
+    sofCount++;
     return USBD_OK;
 }
 

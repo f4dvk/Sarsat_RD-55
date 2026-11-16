@@ -94,7 +94,7 @@ typedef struct
     uint8_t  ccMode;        ///< 0 none, 1 official receiver restart, 2 full restart (key 4)
     uint32_t noFlag;        ///< voice bursts read without the "received data" flag
     uint8_t  txState;       ///< 0 RX, 1 TX starting, 2 transmitting, 3 ending, 4 done
-    uint8_t  txErr;         ///< last TX refusal / abort: 1 no ID, 2 not running, 3 no timeslot, 4 time-out, 5 codec, 6 no I2S
+    uint8_t  txErr;         ///< last TX refusal / abort: 1 no ID, 2 not running, 3 no timeslot, 4 time-out, 5 codec, 6 no I2S, 7 no repeater
     uint32_t txBursts;      ///< vocoder bursts (3 frames) written to the HR_C6000
     uint32_t txEnc;         ///< frames encoded from the microphone
     uint32_t txUnder;       ///< bursts with no frame ready (silence sent)
@@ -104,6 +104,11 @@ typedef struct
     uint32_t txEdges;       ///< HR_C6000 RF TX interrupts (PC2) during the transmission
     uint8_t  bootA14, bootE13;  ///< as found: MODER << 4 | PUPDR << 2 | level
     bool     hw;            ///< false where there is no HR_C6000 (emulator)
+    uint32_t otherTs;       ///< bursts of the other timeslot dropped (DCDM, repeater)
+    uint8_t  mode;          ///< channel access mode in use (core/settings.h enum dmrMode)
+    uint8_t  tcLock;        ///< repeater: timecode lock count (4..5 locked)
+    int8_t   tc;            ///< repeater: timeslot of the slot starting (0 TS1, 1 TS2, -1 none)
+    bool     waking;        ///< repeater wake-up in progress (PTT)
 }
 dmrRxInfo_t;
 
@@ -180,6 +185,11 @@ void dmrrx_txRxBack(void);
 /** Key 3 (DMO profile): HR_C6000 pages 4 / 1 and AT1846S registers to the USB trace. */
 void dmrrx_dumpRegs(void);
 
+/** Repeater, PTT: transmitter enabled in passive timing while still
+ *  receiving the repeater (TX slot timing), cancelled if the PTT is let go. */
+void dmrrx_rptTxPrep(void);
+void dmrrx_rptTxPrepCancel(void);
+
 /** Key 2 (DMO profile): next AT1846S reception profile, applied at once. */
 void dmrrx_nextAtProfile(void);
 
@@ -228,6 +238,49 @@ void dmrrx_poll(uint32_t ms);
 
 /** Snapshot of the reception state, for the screen. */
 dmrRxInfo_t dmrrx_info(void);
+
+/** What the main screens show, small enough for the UI and rtx stacks. */
+typedef struct
+{
+    uint32_t srcId;         ///< last caller
+    uint32_t dstId;         ///< last destination
+    uint32_t txDst;         ///< destination of the transmission
+    uint8_t  flco;          ///< 0 group call, 3 private call
+    uint8_t  rxPct;         ///< voice bursts received in the current call (%)
+    uint8_t  txState;       ///< 0 RX, else transmitting (see dmrRxInfo_t)
+    uint8_t  txErr;         ///< last TX refusal / abort (see dmrRxInfo_t)
+    uint16_t txRms;         ///< microphone level
+    bool     inCall;        ///< voice received in the last 300 ms
+    bool     hw;            ///< HR_C6000 present
+    uint8_t  mode;          ///< channel access mode (enum dmrMode)
+    uint8_t  rpt;           ///< repeater: 0 not in repeater mode, 1 no repeater signal, 2 locked, 3 waking it
+}
+dmrBrief_t;
+
+void dmrrx_brief(dmrBrief_t *b);
+
+/** Voice received in the last 300 ms. */
+bool dmrrx_inCall(void);
+
+/**
+ * Channel access mode (core/settings.h enum dmrMode) and timeslots (1, 2).
+ * A mode change restarts the receiver; the timeslots apply at once.
+ */
+void dmrrx_setMode(uint8_t mode, uint8_t rxTs, uint8_t txTs);
+
+/** Repeater mode: the CACH timecode of an active repeater is locked. */
+bool dmrrx_rptLocked(void);
+
+/**
+ * Repeater wake-up (BS_Dwn_Act CSBK, as OpenGD77): arm one burst for the
+ * next timeslot (the caller keys the transmitter), dmrrx_wakeSent() once it
+ * went out, then dmrrx_wakeListen() back on the repeater output.
+ */
+void dmrrx_wakeArm(uint32_t ownId);
+bool dmrrx_wakeSent(void);
+void dmrrx_wakeListen(void);
+void dmrrx_wakeFailed(void);
+void dmrrx_wakeCancel(void);
 
 /** Clear the counters. */
 void dmrrx_resetStats(void);

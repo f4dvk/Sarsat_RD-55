@@ -10,6 +10,7 @@
 #include <math.h>
 #include <string.h>
 #include "core/afspec.h"
+#include "hwconfig.h"
 #include "interfaces/delays.h"
 
 #ifndef M_PI
@@ -21,16 +22,31 @@
 #define TOP_DB  (-6.0f)
 #define SPAN_DB 54.0f
 
+/*
+ * CONFIG_AFSPEC_FIXED: integer FFT for the MCUs without a floating point
+ * unit, where the float one takes tens of milliseconds. Q15 window and
+ * twiddle factors, 32-bit data (12-bit samples x 512 points fit), power and
+ * level in integers. Same scale as the float version within ~0.1 dB.
+ */
+#ifdef CONFIG_AFSPEC_FIXED
+#pragma GCC optimize("O2")
+typedef int32_t fft_t;
+#include "afspec_tab.h"           /* win[N], cosT[N/2], sinT[N/2], in flash */
+#define TW_MUL(x, w) ((fft_t) (((int64_t) (x) * (w)) >> 15))
+#else
+typedef float fft_t;
 static float     win[N];
 static float     cosT[N / 2], sinT[N / 2];
+#define TW_MUL(x, w) ((x) * (w))
+#endif
 static bool      tables = false;
 static uint8_t   bars[AFSPEC_BARS], peaks[AFSPEC_BARS];
 static uint16_t  hzBar = 0;
-static int16_t   hist[N];          /* last N samples, oldest first */
 static volatile long long lastFeed = 0;
 
 static void initTables(void)
 {
+    #ifndef CONFIG_AFSPEC_FIXED
     for(int i = 0; i < N; i++)
         win[i] = 0.5f - 0.5f * cosf(2.0f * (float) M_PI * i / (N - 1));
     for(int i = 0; i < N / 2; i++)
@@ -38,10 +54,21 @@ static void initTables(void)
         cosT[i] = cosf(2.0f * (float) M_PI * i / N);
         sinT[i] = -sinf(2.0f * (float) M_PI * i / N);
     }
+    #endif
     tables = true;
 }
 
-static void fft(float *re, float *im)
+#ifdef CONFIG_AFSPEC_FIXED
+/* log2(x) in 1/256 steps, x > 0 */
+static int32_t log2q8(uint64_t x)
+{
+    int n = 63 - __builtin_clzll(x);
+    uint32_t f = (uint32_t) (((x << (63 - n)) >> 55) & 0xFF);   /* mantissa - 1 */
+    return n * 256 + (int32_t) f + (int32_t) ((f * (256 - f) * 88) >> 16);
+}
+#endif
+
+static void fft(fft_t *re, fft_t *im)
 {
     /* bit reversal */
     for(int i = 1, j = 0; i < N; i++)
@@ -51,7 +78,7 @@ static void fft(float *re, float *im)
         j ^= bit;
         if(i < j)
         {
-            float t = re[i]; re[i] = re[j]; re[j] = t;
+            fft_t t = re[i]; re[i] = re[j]; re[j] = t;
             t = im[i]; im[i] = im[j]; im[j] = t;
         }
     }
@@ -61,10 +88,9 @@ static void fft(float *re, float *im)
         {
             for(int k = 0; k < len / 2; k++)
             {
-                float wr = cosT[k * step], wi = sinT[k * step];
                 int a = i + k, b = a + len / 2;
-                float xr = re[b] * wr - im[b] * wi;
-                float xi = re[b] * wi + im[b] * wr;
+                fft_t xr = TW_MUL(re[b], cosT[k * step]) - TW_MUL(im[b], sinT[k * step]);
+                fft_t xi = TW_MUL(re[b], sinT[k * step]) + TW_MUL(im[b], cosT[k * step]);
                 re[b] = re[a] - xr; im[b] = im[a] - xi;
                 re[a] += xr;        im[a] += xi;
             }
@@ -84,15 +110,16 @@ static volatile uint32_t snapRate = 13200;
 void afspec_feed(const int16_t *s, size_t n, uint32_t rate)
 {
     lastFeed = getTick();
+    /* the last N samples go to the buffer that is not published, built from
+     * the published one: no separate history */
+    uint8_t w = (uint8_t) (pub ^ 1);
     if(n >= N)
-        memcpy(hist, s + (n - N), N * sizeof(int16_t));
+        memcpy(snap[w], s + (n - N), N * sizeof(int16_t));
     else
     {
-        memmove(hist, hist + n, (N - n) * sizeof(int16_t));
-        memcpy(hist + (N - n), s, n * sizeof(int16_t));
+        memcpy(snap[w], snap[pub] + n, (N - n) * sizeof(int16_t));
+        memcpy(snap[w] + (N - n), s, n * sizeof(int16_t));
     }
-    uint8_t w = (uint8_t) (pub ^ 1);
-    memcpy(snap[w], hist, sizeof(hist));
     snapRate = rate;
     pub = w;
     snapSeq++;
@@ -103,9 +130,20 @@ static void compute(void)
 {
     if(!tables) initTables();
 
-    static int16_t p[N];
-    static float re[N], im[N];
-    memcpy(p, snap[pub], sizeof(p));
+    /* read in place: the feeder only writes the other buffer, and needs two
+     * blocks (60 ms) to come back to this one */
+    const int16_t *p = snap[pub];
+    static fft_t re[N], im[N];
+    #ifdef CONFIG_AFSPEC_FIXED
+    int32_t mean = 0;
+    for(int i = 0; i < N; i++) mean += p[i];
+    mean /= N;
+    for(int i = 0; i < N; i++)
+    {
+        re[i] = ((p[i] - mean) * win[i]) >> 15;
+        im[i] = 0;
+    }
+    #else
     float mean = 0.0f;
     for(int i = 0; i < N; i++) mean += p[i];
     mean /= N;
@@ -114,20 +152,32 @@ static void compute(void)
         re[i] = (p[i] - mean) * win[i];
         im[i] = 0.0f;
     }
+    #endif
     fft(re, im);
 
     /* full-scale sine (12-bit ADC, amplitude 2048) through the Hann window:
      * |X| = 2048 * N / 4 */
+    #ifndef CONFIG_AFSPEC_FIXED
     const float ref = 2048.0f * N / 4.0f;
     const float refP = ref * ref;
+    #endif
     for(int b = 0; b < AFSPEC_BARS; b++)
     {
+        #ifdef CONFIG_AFSPEC_FIXED
+        /* reference power 2^36: 3.0103 dB per octave, -60 dB empty, 54 dB span */
+        uint64_t pw = 0;
+        for(int k = 1 + BPB * b; k <= BPB * (b + 1); k++)
+            pw += (uint64_t) ((int64_t) re[k] * re[k]) + (uint64_t) ((int64_t) im[k] * im[k]);
+        int32_t v = (pw == 0) ? 0 : ((((log2q8(pw) - 36 * 256) * 3639) >> 16) + 283);
+        uint8_t lv = (v <= 0) ? 0 : (v >= 255) ? 255 : (uint8_t) v;
+        #else
         float pw = 0.0f;
         for(int k = 1 + BPB * b; k <= BPB * (b + 1); k++)
             pw += re[k] * re[k] + im[k] * im[k];
         float db = 10.0f * log10f(pw / refP + 1e-12f);
         float v = (db - (TOP_DB - SPAN_DB)) * 255.0f / SPAN_DB;
         uint8_t lv = (v <= 0.0f) ? 0 : (v >= 255.0f) ? 255 : (uint8_t) v;
+        #endif
 
         /* ~10 spectra per second: bars fall 6 dB, peak marks 1.5 dB */
         const uint8_t fall = (uint8_t) (6.0f * 255.0f / SPAN_DB);
@@ -142,7 +192,6 @@ void afspec_reset(void)
 {
     memset(bars, 0, sizeof(bars));
     memset(peaks, 0, sizeof(peaks));
-    memset(hist, 0, sizeof(hist));
     memset(snap, 0, sizeof(snap));
     lastFeed = 0;
 }

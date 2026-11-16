@@ -47,7 +47,7 @@ color_t th_catColor(uint8_t cat)
 
 color_t th_modeColor(uint8_t kind)
 {
-    static const color_t modes[6] =
+    static const color_t modes[7] =
     {
         {255,  90,  40, 255},   /* SARSAT: red orange */
         {255,  64, 200, 255},   /* APRS: magenta      */
@@ -55,8 +55,9 @@ color_t th_modeColor(uint8_t kind)
         { 40, 255, 140, 255},   /* Sonde: green       */
         {176, 128, 255, 255},   /* SSTV: violet       */
         {  0, 220, 255, 255},   /* ISM: cyan          */
+        { 70, 140, 255, 255},   /* Marine: blue       */
     };
-    return modes[kind % 6];
+    return modes[kind % 7];
 }
 
 color_t th_heat(uint8_t k)
@@ -87,7 +88,7 @@ static color_t layerB(color_t c)
 
 static void pix(int16_t x, int16_t y, color_t c)
 {
-    if((x < 0) || (y < 0) || (x >= CONFIG_SCREEN_WIDTH) || (y >= CONFIG_SCREEN_HEIGHT))
+    if((x < 0) || (y < 0) || (x >= SCREEN_W) || (y >= SCREEN_H))
         return;
     point_t p = {x, y};
     gfx_setPixel(p, c);
@@ -297,16 +298,16 @@ static void statusBar(const char *title, color_t chip, bool gradient, bool locke
     point_t p0 = {0, 0};
     (void) p0;
     if(gradient)
-        th_hgrad(0, 0, CONFIG_SCREEN_WIDTH, TH_STATUS_H - 1, th_rgb(34, 14, 72), th_rgb(0, 46, 70));
+        th_hgrad(0, 0, SCREEN_W, TH_STATUS_H - 1, th_rgb(34, 14, 72), th_rgb(0, 46, 70));
     else
         /* band tinted with the screen colour, fading to the right */
-        th_hgrad(0, 0, CONFIG_SCREEN_WIDTH, TH_STATUS_H - 1, th_mix(th_bg, chip, 80),
+        th_hgrad(0, 0, SCREEN_W, TH_STATUS_H - 1, th_mix(th_bg, chip, 80),
                  th_mix(th_bg, chip, 22));
     /* line under the bar: the screen colour fading into the edge colour */
     if(gradient)
-        th_hgrad(0, TH_STATUS_H - 1, CONFIG_SCREEN_WIDTH, 1, th_rgb(255, 60, 170), th_accent);
+        th_hgrad(0, TH_STATUS_H - 1, SCREEN_W, 1, th_rgb(255, 60, 170), th_accent);
     else
-        th_hgrad(0, TH_STATUS_H - 1, CONFIG_SCREEN_WIDTH, 1, chip, th_mix(th_bg, chip, 70));
+        th_hgrad(0, TH_STATUS_H - 1, SCREEN_W, 1, chip, th_mix(th_bg, chip, 70));
 
     int16_t x = 2;
     if((title != NULL) && (title[0] != '\0'))
@@ -321,7 +322,7 @@ static void statusBar(const char *title, color_t chip, bool gradient, bool locke
 
 
     /* battery: 4 segment gauge at the far right, voltage or charge before it */
-    const int16_t bw = 17, bh = 8, bx = CONFIG_SCREEN_WIDTH - bw - 3, by = 2;
+    const int16_t bw = 17, bh = 8, bx = SCREEN_W - bw - 3, by = 2;
     point_t bp = {bx, by};
     gfx_drawRect(bp, bw, bh, th_text, false);
     point_t nub = {(int16_t) (bx + bw), (int16_t) (by + 2)};
@@ -339,18 +340,24 @@ static void statusBar(const char *title, color_t chip, bool gradient, bool locke
     char pc[6];
     snprintf(pc, sizeof(pc), "%u%%", charge);
     int16_t xr = (int16_t) (bx - 3);
+    if(xr - (int16_t) gfx_getTextWidth(FONT_SIZE_6PT, pc) < x + 1)
+        return;                             /* long title: the gauge only */
     th_textR(xr, 10, FONT_SIZE_6PT, bc, pc);
+    xr = (int16_t) (xr - gfx_getTextWidth(FONT_SIZE_6PT, pc));
     if(!last_state.settings.showBatteryIcon)
     {
+        /* voltage only when it clears the title (narrower with Marg H) */
         char v[10];
         snprintf(v, sizeof(v), "%u.%uV", last_state.v_bat / 1000,
                  (last_state.v_bat % 1000) / 100);
-        xr = (int16_t) (xr - gfx_getTextWidth(FONT_SIZE_6PT, pc) - 4);
-        th_textR(xr, 10, FONT_SIZE_6PT, th_text, v);
-        xr = (int16_t) (xr - gfx_getTextWidth(FONT_SIZE_6PT, v));
+        int16_t vr = (int16_t) (xr - 4);
+        int16_t vl = (int16_t) (vr - gfx_getTextWidth(FONT_SIZE_6PT, v));
+        if(vl >= x + 1)
+        {
+            th_textR(vr, 10, FONT_SIZE_6PT, th_text, v);
+            xr = vl;
+        }
     }
-    else
-        xr = (int16_t) (xr - gfx_getTextWidth(FONT_SIZE_6PT, pc));
 
 #ifdef CONFIG_RTC
     /* clock after the title, only when it clears the battery text */
@@ -366,13 +373,13 @@ static void statusBar(const char *title, color_t chip, bool gradient, bool locke
 
 void th_hint(const char *left, const char *right)
 {
-    th_hgrad(0, CONFIG_SCREEN_HEIGHT - 12, CONFIG_SCREEN_WIDTH, 1, th_mix(th_bg, cur, 200),
+    th_hgrad(0, SCREEN_H - 12, SCREEN_W, 1, th_mix(th_bg, cur, 200),
              th_mix(th_bg, cur, 60));
     int16_t rw = 0;
     if(right != NULL)
     {
         rw = (int16_t) gfx_getTextWidth(FONT_SIZE_6PT, right) + 8;
-        th_textR(CONFIG_SCREEN_WIDTH - 3, CONFIG_SCREEN_HEIGHT - 2, FONT_SIZE_6PT, th_dim, right);
+        th_textR(SCREEN_W - 3, SCREEN_H - 2, FONT_SIZE_6PT, th_dim, right);
     }
     if(left != NULL)
     {
@@ -380,9 +387,9 @@ void th_hint(const char *left, const char *right)
         char buf[40];
         snprintf(buf, sizeof(buf), "%s", left);
         size_t n = strlen(buf);
-        while((n > 0) && (gfx_getTextWidth(FONT_SIZE_6PT, buf) > (uint16_t) (CONFIG_SCREEN_WIDTH - 6 - rw)))
+        while((n > 0) && (gfx_getTextWidth(FONT_SIZE_6PT, buf) > (uint16_t) (SCREEN_W - 6 - rw)))
             buf[--n] = '\0';
-        th_textL(3, CONFIG_SCREEN_HEIGHT - 2, FONT_SIZE_6PT, th_dim, buf);
+        th_textL(3, SCREEN_H - 2, FONT_SIZE_6PT, th_dim, buf);
     }
 }
 
@@ -404,8 +411,12 @@ void th_icon(int16_t x, int16_t y, const uint32_t *a, const uint32_t *b,
 
 /* 3 x 2 grid between the status bar and the hint line */
 #define GRID_Y0   (TH_STATUS_H + 2)
-#define GRID_W    (CONFIG_SCREEN_WIDTH / 3)
-#define GRID_H    49
+#define GRID_W    (SCREEN_W / 3)
+#define GRID_H    ((SCREEN_H - GRID_Y0 - 14) / 2)   /* 49 on the whole screen */
+#define GRID_D    (49 - GRID_H)                     /* rows taken by Marg V   */
+
+static void fitC(int16_t xc, int16_t y, fontSize_t font, color_t c, const char *text,
+                 int16_t maxw);
 
 void th_iconCellC(uint8_t index, bool sel, const uint32_t *a, const uint32_t *b,
                   const char *label, color_t c)
@@ -421,15 +432,44 @@ void th_iconCellC(uint8_t index, bool sel, const uint32_t *a, const uint32_t *b,
         point_t u = {(int16_t) (cx + GRID_W / 2 - 10), (int16_t) (cy + GRID_H - 5)};
         gfx_drawRect(u, 20, 1, c, true);
     }
-    th_icon(cx + (GRID_W - 24) / 2, cy + 5, a, b,
+    th_icon(cx + (GRID_W - 24) / 2, cy + 5 - GRID_D / 2, a, b,
             sel ? c : th_mix(th_bg, c, 175), sel ? cb : th_mix(th_bg, cb, 175));
-    th_textC(cx + GRID_W / 2, cy + 41, FONT_SIZE_6PT, sel ? th_text : th_mix(th_bg, c, 215), label);
+    fitC(cx + GRID_W / 2, cy + 41 - GRID_D, FONT_SIZE_6PT, sel ? th_text : th_mix(th_bg, c, 215), label,
+         GRID_W - 3);
 }
 
 void th_iconCell(uint8_t index, bool sel, const uint32_t *a, const uint32_t *b,
                  const char *label)
 {
     th_iconCellC(index, sel, a, b, label, cur);
+}
+
+/*
+ * Text centred on xc within maxw pixels: as is when it fits, else with the
+ * letters 1 pixel closer, else cut (never drawn over the next tile or out of
+ * the screen).
+ */
+static void fitC(int16_t xc, int16_t y, fontSize_t font, color_t c, const char *text,
+                 int16_t maxw)
+{
+    char t[24];
+    snprintf(t, sizeof(t), "%s", text);
+    size_t n = strlen(t);
+    if((int16_t) gfx_getTextWidth(font, t) <= maxw)
+    {
+        th_textC(xc, y, font, c, t);
+        return;
+    }
+    /* condensed width: one pixel less between letters */
+    while((n > 1) && ((int16_t) gfx_getTextWidth(font, t) - (int16_t) (n - 1) > maxw))
+        t[--n] = '\0';
+    int16_t x = (int16_t) (xc - ((int16_t) gfx_getTextWidth(font, t) - (int16_t) (n - 1)) / 2);
+    for(size_t i = 0; i < n; i++)
+    {
+        char one[2] = {t[i], '\0'};
+        th_textL(x, y, font, c, one);
+        x = (int16_t) (x + (int16_t) gfx_getTextWidth(font, one) - 1);
+    }
 }
 
 void th_tile(uint8_t index, bool sel, bool edit, const uint32_t *a, const uint32_t *b,
@@ -442,31 +482,23 @@ void th_tile(uint8_t index, bool sel, bool edit, const uint32_t *a, const uint32
     if(sel)
         th_panel_(cx + 1, cy, GRID_W - 2, GRID_H - 2, th_mix(th_bg, edit ? th_amber : cur, 70),
                   edit ? th_amber : cur, true);
-    th_icon(cx + (GRID_W - 24) / 2, cy + 3, a, b,
+    th_icon(cx + (GRID_W - 24) / 2, cy + 3 - (GRID_D + 1) / 2, a, b,
             sel ? cur : th_mix(th_bg, cur, 175), sel ? cb : th_mix(th_bg, cb, 175));
-    th_textC(cx + GRID_W / 2, cy + 35, FONT_SIZE_6PT, sel ? th_text : th_dim, label);
+    fitC(cx + GRID_W / 2, cy + 35 - GRID_D, FONT_SIZE_6PT, sel ? th_text : th_dim, label, GRID_W - 3);
 
     if((value != NULL) && (value[0] != '\0'))
-    {
-        char v[24];
-        snprintf(v, sizeof(v), "%s", value);
-        /* keep it inside the tile */
-        size_t n = strlen(v);
-        while((n > 1) && (gfx_getTextWidth(FONT_SIZE_6PT, v) > (uint16_t) (GRID_W - 3)))
-            v[--n] = '\0';
-        th_textC(cx + GRID_W / 2, cy + 45, FONT_SIZE_6PT,
-                 edit && sel ? th_amber : sel ? cur : th_mix(th_bg, cur, 200), v);
-    }
+        fitC(cx + GRID_W / 2, cy + 45 - GRID_D, FONT_SIZE_6PT,
+             edit && sel ? th_amber : sel ? cur : th_mix(th_bg, cur, 200), value, GRID_W - 3);
 }
 
 void th_pageDots(uint8_t page, uint8_t pages)
 {
     if(pages < 2) return;
     /* just above the hint line, right of the grid's bottom row */
-    int16_t x = (int16_t) (CONFIG_SCREEN_WIDTH / 2 - (pages * 6) / 2);
+    int16_t x = (int16_t) (SCREEN_W / 2 - (pages * 6) / 2);
     for(uint8_t p = 0; p < pages; p++)
     {
-        point_t d = {(int16_t) (x + p * 6), (int16_t) (CONFIG_SCREEN_HEIGHT - 15)};
+        point_t d = {(int16_t) (x + p * 6), (int16_t) (SCREEN_H - 15)};
         gfx_drawRect(d, 3, 3, (p == page) ? cur : th_mix(th_bg, cur, 90), true);
     }
 }

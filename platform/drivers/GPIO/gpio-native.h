@@ -17,6 +17,8 @@
 #include "drivers/GPIO/gpio_mk22.h"
 #elif defined(AT32F423xx)
 #include "gpio_at32f423.h"
+#elif defined(AIR32F103xx)
+#include "gpio_air32f103.h"
 #endif
 
 #endif /* GPIO_NATIVE_H */

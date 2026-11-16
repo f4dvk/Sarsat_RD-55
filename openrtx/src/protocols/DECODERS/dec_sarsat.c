@@ -5,6 +5,8 @@
  * (protocols/SARSAT/sarsat_engine.h) and the report read by the SARSAT
  * screen (rtx/sarsat_rx.h). Moved here unchanged from OpMode_SARSAT.
  */
+#include "protocols/DECODERS/dec_mem.h"
+#include "protocols/DECODERS/declog.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +34,7 @@ uint32_t sarsat_getSeq(void)
 
 static void publish(enum sarsat_event ev)
 {
+    int16_t lvl = declog_rssiNow();
     pthread_mutex_lock(&reportMutex);
     report.level    = engine->lvl;
     report.nDecoded = engine->n_decoded;
@@ -44,6 +47,7 @@ static void publish(enum sarsat_event ev)
         report.seq       = engine->result_seq;
         report.repeat    = (ev == SARSAT_EV_REPEAT);
         report.decodedAt = (uint32_t) getTick();
+        report.rssi      = lvl;
         report.nLines    = (uint8_t) r->n_lines;
         memcpy(report.lines, r->lines, sizeof(report.lines));
         strncpy(report.hexId, r->hex_id, sizeof(report.hexId) - 1);
@@ -59,8 +63,8 @@ static void publish(enum sarsat_event ev)
 
 static void stop(void)
 {
-    free(engine);    engine    = NULL;
-    free(engineBuf); engineBuf = NULL;
+    dec_free(engine);    engine    = NULL;
+    dec_free(engineBuf); engineBuf = NULL;
     pthread_mutex_lock(&reportMutex);
     report.active = false;
     pthread_mutex_unlock(&reportMutex);
@@ -69,8 +73,8 @@ static void stop(void)
 static bool start(uint32_t rate)
 {
     const int blen = SARSAT_ENGINE_BUF_SAMPLES(rate);
-    engine    = (sarsat_engine_t *) malloc(sizeof(sarsat_engine_t));
-    engineBuf = (int16_t *) malloc(blen * sizeof(int16_t));
+    engine    = (sarsat_engine_t *) dec_alloc(sizeof(sarsat_engine_t));
+    engineBuf = (int16_t *) dec_alloc(blen * sizeof(int16_t));
 
     pthread_mutex_lock(&reportMutex);
     memset(&report, 0, sizeof(report));
@@ -99,4 +103,10 @@ static void feed(const int16_t *adc, size_t n)
         publish(sarsat_engine_process(engine));
 }
 
-const decoder_t dec_sarsat = { "SARSAT", 16000, start, feed, stop };
+#ifdef PLATFORM_RD55
+#define SARSAT_RATE 12000       /* lowest rate of the engine: smaller window buffer */
+#else
+#define SARSAT_RATE 16000
+#endif
+
+const decoder_t dec_sarsat = { "SARSAT", SARSAT_RATE, start, feed, stop };

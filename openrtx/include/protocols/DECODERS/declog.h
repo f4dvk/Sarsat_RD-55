@@ -22,7 +22,12 @@ extern "C" {
 #define DECLOG_CHARS   26          /* 25 glyphs + NUL */
 
 /* colour hint of a line, mapped to the theme by the UI */
-enum { DL_TEXT = 0, DL_TITLE, DL_POS, DL_INFO, DL_WARN, DL_DIM };
+enum { DL_TEXT = 0, DL_TITLE, DL_POS, DL_INFO, DL_WARN, DL_DIM,
+       /* categories of data, each in its own colour */
+       DL_ALT,          /* altitude, vertical speed       */
+       DL_MOVE,         /* speed, course, heading         */
+       DL_METEO,        /* temperature, humidity          */
+       DL_TIME };       /* time, satellites, identifiers  */
 
 typedef struct
 {
@@ -32,6 +37,7 @@ typedef struct
     uint16_t count;                /* times this key was received          */
     char     symTable, symCode;    /* APRS symbol ('/' or '\\' + code), 0 = none */
     uint8_t  sub;                  /* decoder sub-type (APRS: APRS_KIND_*) */
+    int16_t  rssi;                 /* receiver level at the decode, dBm (0 = unknown), set by declog_push() */
     uint8_t  nlines;
     uint8_t  color[DECLOG_LINES];
     char     line[DECLOG_LINES][DECLOG_CHARS];
@@ -68,6 +74,10 @@ void     declog_get(declog_t *out);
 uint32_t declog_seq(void);
 /* Newest entry and the number of frames pushed, false when empty */
 bool     declog_getTop(declog_entry_t *out, uint32_t *total);
+
+/* Receiver level stored with a pushed entry, dBm, 0 = unknown. Weak default
+ * (host bench) returns 0, the firmware gives rtx_getRssiPeak() (rtx.cpp). */
+int16_t  declog_rssiNow(void);
 
 /* Entry building helpers */
 void     declog_init(declog_entry_t *e, uint32_t key);

@@ -18,12 +18,63 @@
 #include "interfaces/nvmem.h"
 #include "interfaces/delays.h"
 #include "core/crc.h"
+#include "core/crumbs.h"
 
 state_t state;
 pthread_mutex_t state_mutex;
 static long long int lastUpdate = 0;
 static uint16_t state_hash();
 static uint16_t savedHash = 0;
+
+/* VFO A / B storage, for the platforms whose NVM driver has no room for the
+ * other VFO: it then starts as a copy of the VFO shown at each boot */
+__attribute__((weak)) int nvm_readVfoOther(vfoMem_t *vfo)
+{
+    (void) vfo;
+    return -1;
+}
+
+__attribute__((weak)) int nvm_writeSettingsAndVfos(const settings_t *settings,
+                                                   const channel_t *vfo,
+                                                   const vfoMem_t *other)
+{
+    (void) other;
+    return nvm_writeSettingsAndVfo(settings, vfo);
+}
+
+/* the VFO not shown, as the VFO shown with its TX offset and step */
+static void vfoOtherFromShown(void)
+{
+    memset(&state.vfo_other, 0, sizeof(state.vfo_other));
+    state.vfo_other.ch     = state.channel;
+    state.vfo_other.offset = state.settings.vfo_offset;
+    state.vfo_other.shift  = state.settings.vfo_shift;
+    state.vfo_other.step   = state.settings.vfo_step;
+}
+
+/* A saved other VFO is used only when it looks like a VFO: FM or DMR, a
+ * frequency, tones in range; anything else starts from the VFO shown */
+static void vfoOtherCheck(void)
+{
+    vfoMem_t *o = &state.vfo_other;
+    bool ok = ((o->ch.mode == OPMODE_FM) || (o->ch.mode == OPMODE_DMR)) &&
+              (o->ch.rx_frequency >= 100000000) && (o->ch.rx_frequency <= 1000000000) &&
+              (o->ch.tx_frequency >= 100000000) && (o->ch.tx_frequency <= 1000000000);
+    if(!ok)
+    {
+        vfoOtherFromShown();
+        return;
+    }
+    if(o->ch.mode == OPMODE_FM)
+    {
+        if(o->ch.fm.rxDcs > DCS_SEL_MAX) o->ch.fm.rxDcs = 0;
+        if(o->ch.fm.txDcs > DCS_SEL_MAX) o->ch.fm.txDcs = 0;
+    }
+    if(o->shift > 2)              o->shift = 0;
+    if(o->mr > 1)                 o->mr = 0;
+    if(o->cur_mr > 1)             o->cur_mr = 0;
+    if(o->step >= n_freq_steps)   o->step  = 4;
+}
 
 // Commonly used frequency steps, expressed in Hz
 const uint32_t freq_steps[] = { 1000,  5000,  6250,  10000, 12500,
@@ -50,6 +101,9 @@ void state_init()
         state.channel = cps_getDefaultChannel();
     }
 
+    /* VFO A / B: the one not shown (checked once the shown one is sane) */
+    bool otherRead = (nvm_readVfoOther(&state.vfo_other) == 0);
+
     /* The DAC register test is a diagnostic: never start with the knob
      * ignored because a test value was left in the saved settings. */
     state.settings.dac_test = 0;
@@ -57,6 +111,12 @@ void state_init()
     /* The SARSAT receive mode is entered from its screen only: a VFO saved
      * while that screen was open must come back as plain FM. */
     if (state.channel.mode == OPMODE_DECODER) {
+        state.channel.mode = OPMODE_FM;
+    }
+
+    /* After a freeze (watchdog reset) start in FM: the VFO keeps its FM
+     * tones while in DMR, a codeplug channel is reloaded by its screen. */
+    if (crumbs_wdtReset() && (state.channel.mode == OPMODE_DMR)) {
         state.channel.mode = OPMODE_FM;
     }
 
@@ -79,12 +139,16 @@ void state_init()
     // VFO step persisted in the settings (v6 Step), 12.5 kHz by default
     state.step_index = (state.settings.vfo_step < n_freq_steps) ? state.settings.vfo_step : 4;
     if(state.settings.vfo_shift > 2) state.settings.vfo_shift = 0;
+    if(state.settings.vfo_sel > 1) state.settings.vfo_sel = 0;
     if(state.settings.sqlLevel > 9) state.settings.sqlLevel = 9;   // v6 range 0..9
     if(state.channel.mode == OPMODE_FM)
     {
         if(state.channel.fm.rxDcs > DCS_SEL_MAX) state.channel.fm.rxDcs = 0;
         if(state.channel.fm.txDcs > DCS_SEL_MAX) state.channel.fm.txDcs = 0;
     }
+    if(otherRead) vfoOtherCheck();
+    else          vfoOtherFromShown();
+    state.vfo_channel = state.channel;
 
     // Force brightness field to be in range 0 - 100
     if (state.settings.brightness > 100) {
@@ -109,6 +173,8 @@ static uint16_t state_hash()
 {
     uint16_t h  = crc_ccitt(&state.settings, sizeof(settings_t));
     h ^= crc_ccitt(&state.channel, sizeof(channel_t));
+    h ^= (uint16_t) (crc_ccitt(&state.vfo_other, sizeof(vfoMem_t)) * 3u);
+    h ^= (uint16_t) (crc_ccitt(&state.vfo_channel, sizeof(channel_t)) * 5u);
     return h;
 }
 
@@ -117,7 +183,8 @@ static uint16_t state_hash()
  * leave the VFO on 144.800 or 403.000. */
 static void savedChannel(channel_t *ch)
 {
-    *ch = state.channel;
+    // from a codeplug channel the VFO is the one put aside (MR <-> VFO)
+    *ch = state.chan_mem ? state.vfo_channel : state.channel;
     if(ch->mode == OPMODE_DECODER)
     {
         ch->mode = OPMODE_FM;
@@ -133,9 +200,22 @@ static void state_autoSave()
 {
     settings_t settings;
     channel_t  channel;
+    vfoMem_t   other;
     long long  now = getTick();
 
     pthread_mutex_lock(&state_mutex);
+
+    // No MCU flash write while DMR runs: programming stalls the CPU and a
+    // sector erase takes 1-2 s, losing the TDMA timing and the PA keying
+    // (2026-11-13: an erase 3 s after the VFO went to DMR froze the radio).
+    // Saved 3 s after DMR is left, or at power-off (state_terminate).
+    if(state.dmr_test || (state.channel.mode == OPMODE_DMR))
+    {
+        dirtySince = -1;
+        pthread_mutex_unlock(&state_mutex);
+        return;
+    }
+
     uint16_t hash = state_hash();
     if(hash == savedHash)
     {
@@ -152,6 +232,7 @@ static void state_autoSave()
     {
         settings = state.settings;
         savedChannel(&channel);
+        other    = state.vfo_other;
     }
     pthread_mutex_unlock(&state_mutex);
 
@@ -162,7 +243,7 @@ static void state_autoSave()
     if(settings.brightness == 0)
         settings.brightness = 5;
 
-    if(nvm_writeSettingsAndVfo(&settings, &channel) == 0)
+    if(nvm_writeSettingsAndVfos(&settings, &channel, &other) == 0)
     {
         savedHash  = hash;
         dirtySince = -1;
@@ -183,7 +264,7 @@ void state_terminate()
 
     channel_t ch;
     savedChannel(&ch);
-    nvm_writeSettingsAndVfo(&state.settings, &ch);
+    nvm_writeSettingsAndVfos(&state.settings, &ch, &state.vfo_other);
     pthread_mutex_destroy(&state_mutex);
 }
 
@@ -241,4 +322,6 @@ void state_resetSettingsAndVfo()
 {
     state.settings = default_settings;
     state.channel = cps_getDefaultChannel();
+    state.vfo_channel = state.channel;
+    vfoOtherFromShown();
 }

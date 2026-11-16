@@ -25,6 +25,7 @@
 #include "drivers/audio/c6000_i2s.h"
 #include "core/dsp.h"
 #include "core/state.h"
+#include "core/crumbs.h"
 #include "interfaces/radio.h"
 
 void audio_c6000InputGain(int8_t dB);
@@ -34,6 +35,8 @@ extern volatile uint32_t c6000_txEdges;
 
 void    audio_c6000Write(uint8_t reg, uint8_t val);
 uint8_t audio_c6000Read(uint8_t reg);
+void    c6000_write06(uint8_t val, uint8_t mask);
+uint8_t c6000_read06(void);
 void    audio_c6000ReadBuf(uint8_t page, uint8_t reg, uint8_t *buf, uint32_t len);
 void    audio_c6000DmrMode(void);
 void    audio_c6000WriteAux(uint8_t reg, uint8_t val);
@@ -194,6 +197,9 @@ static volatile bool callEndReq = false;
  * apart at least) */
 static uint16_t    denyRun    = 0;
 static uint8_t     ccMis      = 0;          /* slots with a foreign colour code */
+static uint8_t     rptWin     = 0;          /* repeater: interrupts in the window */
+static bool        rptPrep    = false;      /* repeater: TX timing acquisition (PTT) */
+static uint8_t     rptGood    = 0;          /* ... carrying our colour code */
 /* foreign colour code for 8 slots: 0 nothing, 1 official receiver restart
  * (0x080545AC; 2026-11-12: the chip locks again at once on nothing, "send
  * rejected" at every slot even at -51 dBm), 2 full HR_C6000 restart (what
@@ -319,6 +325,9 @@ static void callTrack(bool on)
 #include <stdio.h>
 #include <sys/types.h>
 extern ssize_t vcom_writeBlock(const void *buf, size_t len);
+extern uint32_t vcom_sofCount(void);
+extern bool     vcom_configured(void);
+extern bool     vcom_reading(void);
 uint16_t radio_at1846sRead(uint8_t reg);
 
 extern uint8_t  c6000_bootRegs[512];
@@ -335,6 +344,11 @@ static uint32_t          trDrop = 0;
 static bool              trRun  = false;
 static pthread_t         trThr;
 static volatile bool     dumpReq = false;
+/* a host reads the trace (trThread): the register dumps and the TX register
+ * reads are done only then. A dump takes the rtx thread ~30 ms (HR_C6000
+ * pages, AT1846S over I2C): 2026-11-13, the dump 1 s into the TX cut the
+ * audio even without the USB cable. */
+static volatile bool     trHost  = false;
 static uint8_t           lastCmd41 = 0xFF;
 
 static inline uint16_t trFree(void)
@@ -393,6 +407,18 @@ static int trFormat(char *o, size_t room, const trRec_t *r)
                             (unsigned) (b[5] | (b[6] << 8)), (unsigned) (b[7] | (b[8] << 8)));
         case 'E':   /* event */
             return snprintf(o, room, "E %lu %u %u %u %u\n", t, b[0], b[1], b[2], b[3]);
+        case 'Z':   /* read self-test: single reads (0) or bursts (1) of known registers */
+            return snprintf(o, room, "Z %lu %s 01=%02X 10=%02X 1F=%02X E0=%02X 81=%02X 25=%02X 26=%02X 52=%02X\n",
+                            t, b[0] ? "burst " : "single", b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8]);
+        case 'X':   /* TX 1 s summary */
+            return snprintf(o, room, "X %lu enc=%u under=%u mic=%u bursts=%u 06=%02X E0=%02X E2=%02X\n", t,
+                            (unsigned) (b[0] | (b[1] << 8)), (unsigned) (b[2] | (b[3] << 8)),
+                            (unsigned) (b[4] | (b[5] << 8)), (unsigned) (b[6] | (b[7] << 8)),
+                            b[8], b[9], b[10]);
+        case 'Y':   /* TX codec registers */
+            return snprintf(o, room, "Y %lu E4=%02X E3=%02X E5=%02X C2=%02X 21=%02X 22=%02X 25=%02X 26=%02X 01=%02X i2s=%u\n",
+                            t, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8],
+                            (unsigned) (b[9] | (b[10] << 8)));
         case 'I':   /* 1 s summary */
             return snprintf(o, room, "I %lu v=%u d=%u r=%u crc=%u fec=%u rssi=%d drop=%u\n", t,
                             (unsigned) (b[0] | (b[1] << 8)), (unsigned) (b[2] | (b[3] << 8)),
@@ -407,8 +433,24 @@ static void *trThread(void *arg)
 {
     (void) arg;
     static char out[384];
+    uint32_t sofSeen = vcom_sofCount();
     for(;;)
     {
+        /* only for a program reading the port: a host on the bus (start of
+         * frame every 1 ms), the port open (DTR), no write timed out. A write
+         * nobody reads waits 500 ms and flushes the endpoint: the radio froze
+         * without a host, then on a PC with the port closed (2026-11-13). */
+        uint32_t sof = vcom_sofCount();
+        bool host = (sof != sofSeen) && vcom_reading();
+        sofSeen = sof;
+        trHost  = host;
+        if(!host)
+        {
+            trTail = trHead;                /* drop what nobody reads */
+            sleepFor(0, 20);
+            continue;
+        }
+
         size_t len = 0;
         while((trTail != trHead) && (len < (sizeof(out) - 128)))
         {
@@ -445,10 +487,29 @@ static void trStart(void)
     trRun = (pthread_create(&trThr, &attr, trThread, NULL) == 0);
 }
 
+/* repeater: timecode (0x52 bit 2) and offset after the timeslot edge
+ * (ms) of the last burst received, for the TX start event 12 */
+static uint8_t lastSysTc = 0xFF, lastSysOms = 0xFF;
+
 static void trEvent(uint8_t code, uint8_t a, uint8_t b, uint8_t c)
 {
     uint8_t e[4] = {code, a, b, c};
     trPush('E', e, sizeof(e));
+}
+
+/* Configuration register read: the first byte of an HR_C6000 read comes back
+ * wrong at times (2026-11-13 trace: 0xF0 as 0x70, 0x21 as 0x00), the next
+ * bytes of a burst are right. Read reg - 1 and reg, keep reg. */
+static uint8_t cfgRead(uint8_t reg)
+{
+    uint8_t b[2];
+    if(reg == 0)
+    {
+        audio_c6000ReadBuf(4, 0, b, 2);
+        return b[0];
+    }
+    audio_c6000ReadBuf(4, (uint8_t) (reg - 1), b, 2);
+    return b[1];
 }
 
 /* full register picture: HR_C6000 pages 4 and 1, AT1846S 0x00..0x7F
@@ -606,20 +667,58 @@ static bool qPop(uint8_t *f)
  *     only clears 0x80 / 0x40 / 0x20) --- */
 static volatile bool aStop  = false;
 static void chipStart(bool fresh);
+static void rptRxRestart(void);
 #define TXQ_N 30
 static uint8_t           txQ[TXQ_N][AMBE_FRAME_BYTES];
 static volatile uint8_t  txHead = 0, txTail = 0;
 static volatile uint8_t  txState = 0;       /* 0 RX, 1 start, 2 on, 3 ending, 4 done */
 static volatile bool     txOn    = false;   /* encoder running */
+/* A received call is played until 1 s after its last frame. In TX the
+ * HR_C6000 stops taking the OpenMusic samples: a playback still open there
+ * leaves the audio thread blocked in the DAC sync with OpenMusic on and the
+ * microphone silent (2026-11-13: the first TX after a call had no audio).
+ * The PTT therefore ends the playback first, the chip still receiving. */
+static volatile bool     aPlay   = false;   /* playback stream open */
+static volatile bool     aHalt   = false;   /* TX coming: no playback */
 static long long         txT0 = 0, txLastW = 0, txLastTs = 0;
 static uint32_t          txTs0 = 0;
 static uint8_t           txStopN = 0;
 static uint32_t          txEdge0 = 0;
 static uint8_t           txPar   = 0;       /* our TX slot parity */
+
+/*
+ * Channel access mode (core/settings.h enum dmrMode) and timeslots.
+ * - DMO: the timing of the call heard (slot parity of its bursts).
+ * - DCDM / TS split: direct mode on two timeslots, each identified by its
+ *   TDMA direct sync (0x5F bits 1:0: 2 TS1, 3 TS2, OpenGD77 RXSyncType; the
+ *   official 0x0805222A keeps the same rule): bursts of the other timeslot
+ *   dropped, our TX slot from the parity of the ones heard.
+ * - Repeater: the CACH timecode (0x52 bit 2, TS of the slot starting at the
+ *   timeslot interrupt), locked after 5 agreeing slots as OpenGD77
+ *   HRC6000TimeslotInterruptHandler (the official 0x08052078 waits for 8
+ *   alternating ones): RX keeps the bursts of rxTs, TX writes 0x41 = 80 at
+ *   the interrupts of txTs, passive timing (0x40 = C3).
+ */
+static uint8_t           dmrMode  = 0;
+static uint8_t           rxTsSel  = 1, txTsSel = 1;
+static int8_t            tcode    = -1;
+static uint8_t           tcLock   = 0, tcDis = 0;
+static int8_t            tcAt[8];           /* timecode at each timeslot count & 7 */
+static uint32_t          tcTs     = 0;      /* timeslot count of the last update */
+static uint32_t          dcRef    = 0;      /* DCDM: a timeslot count of our RX slot */
+static bool              dcOk     = false;
+static long long         dcLastA  = 0;      /* DCDM: last voice A of our receive timeslot */
+static long long         ccOkT[2] = {-100000, -100000};  /* last burst of our CC, per slot parity */
+static uint8_t           ccRun[2] = {0, 0};  /* bursts of our CC in a row, per slot parity */
+static long long         rptBurstT = -100000; /* repeater: last burst heard */
+/* repeater wake-up: 1 armed, 2 sent (41 = 80 written), 3 done */
+static volatile uint8_t  wakeState = 0;
+static uint32_t          wakeId    = 0;
 static uint16_t          txSlotN = 0;       /* our TX slots so far */
 static bool              txTerm  = false;   /* terminator requested */
 static uint8_t           txLc[9];           /* full LC: FLCO FID SO dst src */
 static void offSeq(uint8_t page, uint8_t reg, const uint8_t *data, uint32_t n);
+static void dcdmTxSetup(void);
 
 static void txPush(const uint8_t *f)
 {
@@ -731,8 +830,10 @@ static void *audioThread(void *arg)
     (void) arg;
     while(!aStop)
     {
+        crumb(CR_AUD, 1);
         if(txOn)
         {
+            crumb(CR_AUD, 2);
             txEncode();
             continue;
         }
@@ -768,7 +869,7 @@ static void *audioThread(void *arg)
         }
 
         /* 3 frames (one burst, 60 ms) ahead against the burst jitter */
-        if(qCount() < 3)
+        if(aHalt || (qCount() < 3))
         {
             sleepFor(0, 10);
             continue;
@@ -782,6 +883,7 @@ static void *audioThread(void *arg)
             continue;
         }
 
+        crumb(CR_AUD, 3);
         pathId op = audioPath_request(SOURCE_MCU, SINK_SPK, PRIO_RX);
         stream_sample_t *obuf = (stream_sample_t *) malloc(2 * AMBE_FRAME_PCM * sizeof(stream_sample_t));
         streamId os = -1;
@@ -793,6 +895,7 @@ static void *audioThread(void *arg)
         }
         if(os >= 0) info.aStreams++;
         else        info.aFail++;
+        aPlay = (os >= 0);
 
         if(os >= 0)
         {
@@ -801,9 +904,11 @@ static void *audioThread(void *arg)
             /* one stream for the whole call: a missing frame is concealed by
              * the decoder (3 at most in a row, then silence); the stream ends
              * 1 s after the last frame */
-            while(!aStop && !txOn && (idle < 50))
+            while(!aStop && !txOn && !aHalt && (idle < 50))
             {
+                crumb(CR_AUD, 4);
                 stream_sample_t *b = outputStream_getIdleBuffer(os);
+                crumb(CR_AUD, 5);
                 if(b == NULL) break;
                 uint8_t f[AMBE_FRAME_BYTES];
                 if(qPop(f))
@@ -820,7 +925,9 @@ static void *audioThread(void *arg)
                 }
                 outputStream_sync(os, true);
             }
-            audioStream_stop(os);
+            /* at once (stop waits for one more sync point): OpenMusic off */
+            audioStream_terminate(os);
+            aPlay = false;
         }
         else
         {
@@ -1003,7 +1110,7 @@ static void receivedData(void)
     uint8_t sync   = r51 & 0x03;
     bool    crcOk  = ((r51 >> 2) & 1) == 0;
     bool    rpi    = ((r51 >> 3) & 1) != 0;
-    uint8_t r5f    = audio_c6000Read(0x5F);
+    uint8_t r5f    = cfgRead(0x5F);       /* a single read is wrong (trace Z) */
 
     info.rxData++;
     info.r51      = r51;
@@ -1082,19 +1189,130 @@ static void receivedData(void)
     }
 }
 
+static inline bool dcdmMode(void)
+{
+    return (dmrMode == DMR_MODE_DCDM) || (dmrMode == DMR_MODE_SPLIT);
+}
+
+/* repeater timecode after (tsSeen - tcTs) timeslot interrupts; while
+ * transmitting the downlink is not heard: prediction only */
+static void tcUpdate(void)
+{
+    uint32_t n = tsSeen - tcTs;
+    tcTs = tsSeen;
+    if(n == 0) return;
+    if(txState != 0)
+    {
+        if((tcode >= 0) && (n & 1u)) tcode = (int8_t) !tcode;
+    }
+    else
+    {
+        int8_t rtc = (int8_t) ((cfgRead(0x52) >> 2) & 0x01);
+        if((tcode < 0) || (n > 4))
+        {
+            tcode  = rtc;
+            tcLock = 0;
+            tcDis  = 0;
+        }
+        else
+        {
+            if(n & 1u) tcode = (int8_t) !tcode;
+            if(tcode == rtc)
+            {
+                if(tcLock < 5) tcLock++;
+                if(tcDis > 0)  tcDis--;
+            }
+            else
+            {
+                tcDis++;
+                if(tcLock > 0) tcLock--;
+                if(tcDis > 3)
+                {
+                    tcode  = rtc;
+                    tcDis  = 0;
+                    tcLock = 0;
+                }
+            }
+        }
+    }
+    tcAt[tsSeen & 7u] = tcode;
+    info.tc     = tcode;
+    info.tcLock = ((getTick() - rptBurstT) < 500) ? tcLock : 0;     /* screen: RPT SYNC */
+}
+
+/* a burst of the selected receive timeslot (DCDM, repeater); false: the
+ * other one, dropped */
+static bool burstOurs(uint8_t r82, uint8_t r51, uint8_t r5f, uint8_t r52)
+{
+    /*
+     * Repeater: the timeslot of a burst is the timecode of the CACH just
+     * before it, 0x52 bit 2 read at its own system interrupt (traces sim2 /
+     * sim3, 2026-11-14: always right). The timecode kept per timeslot
+     * interrupt (tcAt[sysTs]) is not: the interrupt of a burst comes 4.5,
+     * 12 or 21 ms after a timeslot edge depending on the lock, so sysTs is
+     * the burst's slot or already the next one (calls dropped after a
+     * relock, or right one time in two).
+     */
+    if(dmrMode == DMR_MODE_RPT)
+        return (tcLock >= 4) && ((int8_t) ((r52 >> 2) & 0x01) == (int8_t) (rxTsSel - 1));
+    if(!dcdmMode()) return true;
+    /*
+     * DCDM. 0x5F bits 1:0 = type of the last sync detected (2 TDMA TS1, 3
+     * TDMA TS2); it stays over the bursts without a sync of their own and
+     * over the empty slot (trace dcdm1, 2026-11-13: F3 at every system
+     * interrupt of a TS2 call). Hence:
+     * - a real voice A (sequence 1, voice sync class, CRC ok, no RPI) gives
+     *   the timeslot and, when ours, the slot parity (the empty slot raises
+     *   sequence 1 bursts of class 0 that moved the reference onto it);
+     * - a data burst (LC header, terminator: its own sync) must be of our
+     *   timeslot, and of our slot during a call: else the headers of a call
+     *   on the other timeslot started the call and showed its ID;
+     * - any other burst (voice B..F, late entry, no TDMA sync type) only in
+     *   the slot of a voice A of ours heard within 1440 ms.
+     */
+    uint8_t   seq    = (r51 >> 4) & 0x07;
+    uint8_t   cls    = r51 & 0x03;
+    bool      crcOk  = ((r51 >> 2) & 0x01) == 0;
+    bool      rpi    = ((r51 >> 3) & 0x01) != 0;
+    uint8_t   st     = r5f & 0x03;
+    bool      tdma   = (st >= 2);
+    bool      mine   = tdma && ((uint8_t) (st - 1) == rxTsSel);
+    long long now    = getTick();
+    bool      recent = dcOk && ((now - dcLastA) <= 1440);
+    bool      par    = (((sysTs - dcRef) & 1u) == 0);
+    if((seq == 1) && (cls == SYNC_VOICE) && crcOk && !rpi && tdma)
+    {
+        if(mine)
+        {
+            dcRef   = sysTs;
+            dcOk    = true;
+            dcLastA = now;
+        }
+        return mine;
+    }
+    if(tdma && ((r82 & SYS_RECEIVED_DATA) || (cls == SYNC_DATA)))
+        return mine && (!recent || par);
+    return recent && par;
+}
+
 static void handleSys(void)
 {
     uint8_t r82 = audio_c6000Read(0x82);
     uint8_t r51now = audio_c6000Read(0x51);
-    uint8_t r52 = audio_c6000Read(0x52);
+    /* bursts: a single read of these gives a wrong value (trace Z, 5F
+     * read 80 instead of F0 + the sync type); 0x82 / 0x51 read right */
+    uint8_t r52 = cfgRead(0x52);
+    uint8_t r5f = cfgRead(0x5F);
     {
         uint8_t  rec[10];
         uint32_t off = sysFromEdge ? (c6000_sysCyc - c6000_tsCycAtSys) : 0;
         uint16_t o10 = (uint16_t) (cycToUs(off) / 10u);
+        lastSysTc  = (uint8_t) ((r52 >> 2) & 0x01);
+        lastSysOms = (uint8_t) ((o10 / 100u > 254u) ? 254u : o10 / 100u);
         rec[0] = r82;
         rec[1] = r51now;
         rec[2] = r52;
-        rec[3] = audio_c6000Read(0x5F);
+        rec[3] = r5f;
         rec[4] = (uint8_t) o10;
         rec[5] = (uint8_t) (o10 >> 8);
         rec[6] = (uint8_t) (((sysTs - tsRef) & 1u) | (refOk ? 2u : 0u) | (sysFromEdge ? 4u : 0u)
@@ -1112,6 +1330,101 @@ static void handleSys(void)
             if(r82 & (1u << b)) info.flag[b]++;
         audio_c6000Write(0x83, r82);
         return;
+    }
+    /* a burst (data, late entry, or voice: 0x82 = 0) of the other timeslot
+     * in DCDM / repeater mode: dropped */
+    bool burst = (r82 == 0) || (r82 & (SYS_RECEIVED_DATA | SYS_POST_ACCESS));
+    /* DCDM / repeater: the "send rejected" ones too (after our TX,
+     * 2026-11-13: a fake voice A with 0x82 = 80 started a call) */
+    if((dcdmMode() || (dmrMode == DMR_MODE_RPT)) && (r82 & 0x80)) burst = true;
+    if(burst) rptBurstT = getTick();
+    /* repeater: the receiver locked on nothing (an interrupt every slot,
+     * stale or random registers, our colour code only by chance). Over 32
+     * interrupts (~1 s) a sane reception carries it ~28 times (the idle and
+     * voice B..F bursts), a stuck one 2..5 (trace 2026-11-14 18:25: a
+     * "40 in a row" rule waited 10 s) -> receiver restarted */
+    if((dmrMode == DMR_MODE_RPT) && (wakeState == 0) && !rptPrep)
+    {
+        if((r52 >> 4) == colourCode) rptGood++;
+        if(++rptWin >= 32)
+        {
+            bool stuck = (rptGood < 8);
+            rptWin  = 0;
+            rptGood = 0;
+            if(stuck)
+            {
+                info.heals++;
+                trEvent(14, (uint8_t) info.heals, r51now, r52);
+                slot = ST_IDLE;
+                callTrack(false);
+                rptRxRestart();
+                audio_c6000Write(0x83, r82);
+                return;
+            }
+        }
+    }
+    if(burst && !burstOurs(r82, r51now, r5f, r52))
+    {
+        info.otherTs++;
+        audio_c6000Write(0x83, r82);
+        return;
+    }
+    /*
+     * Colour code (OpenGD77 checkColourCodeFilter): 0x52 bits 7:4 = CC of the
+     * burst when it carries one: data (slot type) and voice B..F (EMB), read
+     * as a burst (trace dcdm1 2026-11-13: CC 1 on 100 % of the voice B..F of
+     * a CC 1 call; random on a voice A, which has none, and on the empty
+     * slot). 2026-11-13: an AT-D878 call on CC 2 heard on CC 1 showed RX, its
+     * ID and noise; then still at times: a false burst of the empty slot
+     * with our CC by chance (1 in 16) validated the voice A of the other
+     * call, and the LC page (the last LC decoded on air, whatever its CC)
+     * gave its ID. Hence, for every system event:
+     * - a burst carrying a CC (CRC ok) must have ours;
+     * - any other one (voice A, CRC error, no type) is taken only after a
+     *   burst of our CC in the same slot (parity) within 400 ms;
+     * - the LC (caller ID) is read only on a burst of our CC (readLc);
+     * - out of a call, two bursts of our CC in a row in that slot (no other
+     *   CC between) before anything is taken: a single false burst of the
+     *   empty slot matches our CC 1 time in 16.
+     */
+    bool ccVer = false;
+    {
+        uint8_t seq   = (r51now >> 4) & 0x07;
+        uint8_t cls   = r51now & 0x03;
+        bool    crcOk = ((r51now >> 2) & 0x01) == 0;
+        bool    hasCc = (cls == SYNC_DATA) || (r82 & SYS_RECEIVED_DATA)
+                     || ((cls != SYNC_VOICE) && (seq >= 2) && (seq <= 6));
+        long long now = getTick();
+        uint8_t   pr  = (uint8_t) (sysTs & 1u);
+        bool      drop;
+        if(crcOk && hasCc)
+        {
+            if(((r52 >> 4) & 0x0F) != (colourCode & 0x0F))
+            {
+                ccRun[pr] = 0;
+                drop = true;
+            }
+            else
+            {
+                if((now - ccOkT[pr]) > 400) ccRun[pr] = 0;
+                if(ccRun[pr] < 255) ccRun[pr]++;
+                ccOkT[pr] = now;
+                ccVer = true;
+                drop  = false;
+            }
+        }
+        else
+        {
+            drop = ((now - ccOkT[pr]) > 400);
+        }
+        if(!drop && (slot == ST_IDLE) && (ccRun[pr] < 2)) drop = true;
+        if(drop)
+        {
+            ccVer = false;
+            info.otherTs++;
+            audio_c6000Write(0x83, r82);
+            return;
+        }
     }
     info.lastR82 = r82;
     info.r52     = r52;
@@ -1149,7 +1462,17 @@ static void handleSys(void)
         if(r82 & 0x80)              offStat(off, &info.denMin, &info.denMax);
     }
 
-    readLc();
+    /* the LC of a burst of our CC only: a voice LC header / terminator
+     * (data class, type 1 / 2), or a voice burst in the slot of a call of
+     * ours (voice A within 1440 ms). The LC page holds the last LC decoded
+     * on air, whatever its CC; replay of trace dcdm1: the 0x08 flag of a
+     * false burst (0x51 of a voice) and a stale slot reference gave reads */
+    {
+        uint8_t typ = (r51now >> 4) & 0x0F;
+        bool    hdr = ((r51now & 0x03) == SYNC_DATA) && ((typ == 1) || (typ == 2));
+        bool    our = refOk && (((sysTs - tsRef) & 1u) == 0) && ((getTick() - lastA) <= 1440);
+        if(ccVer && (hdr || our)) readLc();
+    }
 
     if(r82 & SYS_POST_ACCESS)
     {
@@ -1186,6 +1509,18 @@ static void handleSys(void)
     audio_c6000Write(0x83, r82);            /* clear the flags handled */
 }
 
+/* the timeslot starting now is our TX one. Repeater: tcode is the timecode
+ * read at the timeslot edge, i.e. of the previous slot, which is the one
+ * 0x41 = 80 ("next slot") transmits in. Checked against a simulated
+ * repeater with a steady timing (2026-11-14 17:54): with "!=" the DM-1701
+ * on TS1 was heard in TS2 at every transmission, an AT-D878 on TS1 in
+ * TS1. (An earlier contrary result came from a simulator slipping.) */
+static inline bool txSlotNow(void)
+{
+    if(dmrMode == DMR_MODE_RPT) return tcode == (int8_t) (txTsSel - 1);
+    return (tsSeen & 1u) == txPar;
+}
+
 static void handleTsTx(void)
 {
     long long now = getTick();
@@ -1199,8 +1534,15 @@ static void handleTsTx(void)
          * 0x8E forced in emulation) -> one burst then nothing (one RF TX
          * interrupt); the plain official TX state alternates 80 / 00:
          * one burst every 60 ms, the simplex TDMA */
-        if(txState == 1) txPar = (uint8_t) (tsSeen & 1u);
-        bool ourTx = ((tsSeen & 1u) == txPar);
+        if(txState == 1)
+        {
+            /* DCDM: the TX timeslot from the parity of the RX one heard */
+            if(dcdmMode() && dcOk)
+                txPar = (uint8_t) ((dcRef + ((txTsSel != rxTsSel) ? 1u : 0u)) & 1u);
+            else
+                txPar = (uint8_t) (tsSeen & 1u);
+        }
+        bool ourTx = txSlotNow();
         cmd = ourTx ? 0x80 : 0x00;
         audio_c6000Write(0x41, cmd);
         /*
@@ -1248,7 +1590,7 @@ static void handleTsTx(void)
     {
         /* terminator with LC (0x50 = 0x20, official 0x08053BF8) on our next
          * slot, then no more transmission */
-        if(!txTerm && ((tsSeen & 1u) == txPar))
+        if(!txTerm && txSlotNow())
         {
             cmd = 0x80;
             audio_c6000Write(0x41, cmd);
@@ -1271,8 +1613,38 @@ static void handleTsTx(void)
     trPush('T', rec, sizeof(rec));
 }
 
+/* repeater wake-up burst (OpenGD77 DMR_STATE_REPEATER_WAKE_1 / 2): the
+ * BS_Dwn_Act CSBK (last block, CSBKO 0x38) with our ID, data type CSBK.
+ * Target address FFFFFF (all base stations) as the AT-D878 sends it
+ * (SDR capture 2026-11-14, b8 000000 ffffff <id>); OpenGD77 sends 000000. */
+static void handleWake(void)
+{
+    if(wakeState == 1)
+    {
+        uint8_t lc[12] = {0xB8, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF,
+                          (uint8_t) (wakeId >> 16), (uint8_t) (wakeId >> 8),
+                          (uint8_t) wakeId, 0x00, 0x00};
+        offSeq(0x02, 0x00, lc, sizeof(lc));
+        audio_c6000Write(0x50, 0x30);
+        audio_c6000Write(0x41, 0x80);
+        wakeState = 2;
+        trEvent(11, 1, (uint8_t) tsSeen, 0);
+    }
+    else if(wakeState == 2)
+    {
+        audio_c6000Write(0x41, 0x00);
+        wakeState = 3;
+    }
+}
+
 static void handleTs(void)
 {
+    if(dmrMode == DMR_MODE_RPT) tcUpdate();
+    if((wakeState == 1) || (wakeState == 2))
+    {
+        handleWake();
+        return;
+    }
     if(txState != 0)
     {
         handleTsTx();
@@ -1288,6 +1660,12 @@ static void handleTs(void)
         bool dc = dcdm && !exact;
         if(slot != ST_IDLE) cmd = ours ? 0x50 : (dc ? 0x48 : dmoOther);
         else                cmd = (ours && !dc) ? 0x40 : 0x48;
+        /* repeater: receive, layer 2 access success (OpenGD77 RMO). DCDM:
+         * the official writes 0x41 = 48 at every idle slot (emulated); here
+         * the DMO commands, which receive (2026-11-13: no audio with 48 at
+         * every slot), with the parity of our receive timeslot (burstOurs
+         * drops the bursts of the other one before voiceNoFlag) */
+        if(dmrMode == DMR_MODE_RPT) cmd = 0x50;
         /* official (0x0805208A .. 0x08052484): 0x52 read first; colour code
          * of the last burst != ours for 8 slots in a row -> receiver restart
          * 0x080545AC with the sync fail bit, instead of the slot command
@@ -1459,8 +1837,7 @@ void dmrrx_nextCfg(uint8_t which)
     if(running)
     {
         audio_c6000Write(0x10, cfg10);
-        uint8_t r06 = audio_c6000Read(0x06);          /* keep the OpenMusic bit */
-        audio_c6000Write(0x06, (uint8_t) ((cfg06 & ~0x02) | (r06 & 0x02)));
+        c6000_write06(cfg06, (uint8_t) ~0x02);        /* keep the OpenMusic bit */
         rxRestart();
     }
 }
@@ -1572,6 +1949,25 @@ bool dmrrx_txStart(uint32_t ownId, uint32_t dst, bool priv)
         info.txErr = 2;
         return false;
     }
+    /* end the playback of the last call while the chip still receives */
+    aHalt = true;
+    bool playing = aPlay;
+    long long tw = getTick();
+    while(aPlay && ((getTick() - tw) < 120)) sleepFor(0, 2);
+    tw = getTick() - tw;
+    {
+        uint8_t r06 = c6000_read06();
+        /* OpenMusic off, the vocoder interface of the DMR setup (V_SPI) */
+        c6000_write06(cfg06, 0xFF);
+        /* playback open at the PTT, ms waited, 0x06 found, playback still open */
+        trEvent(10, playing ? 1 : 0, (uint8_t) ((tw > 255) ? 255 : tw), r06);
+    }
+    /* repeater: timecode read at the last edge, timecode and edge offset of
+     * the last burst received (TX slot check against a simulated repeater) */
+    rptPrep = false;
+    if(dmrMode == DMR_MODE_RPT)
+        trEvent(12, (uint8_t) tcode, lastSysTc, lastSysOms);
+
     /* receiver idle */
     slot = ST_IDLE;
     callTrack(false);
@@ -1584,7 +1980,12 @@ bool dmrrx_txStart(uint32_t ownId, uint32_t dst, bool priv)
     audio_c6000Write(0x14, (uint8_t) ownId);
     audio_c6000Write(0x15, (uint8_t) (ownId >> 8));
     audio_c6000Write(0x16, (uint8_t) (ownId >> 16));
-    audio_c6000Write(0x40, 0xE3);
+    /* active timing (ours) in DMO and DCDM (the DCDM TX heard by the
+     * AT-D878 was sent so, 2026-11-13; the slot parity of the station heard
+     * is kept by txPar); passive (the repeater's) on a repeater, OpenGD77 RMO */
+    bool passive = (dmrMode == DMR_MODE_RPT);
+    if(dcdmMode()) dcdmTxSetup();
+    audio_c6000Write(0x40, passive ? 0xC3 : 0xE3);
     audio_c6000Write(0x61, (uint8_t) dst);
     audio_c6000Write(0x62, (uint8_t) (dst >> 8));
     audio_c6000Write(0x63, (uint8_t) (dst >> 16));
@@ -1650,6 +2051,9 @@ bool dmrrx_txStart(uint32_t ownId, uint32_t dst, bool priv)
     txState       = 1;
     info.txState  = 1;
     txOn          = true;                   /* the audio thread encodes */
+    aHalt         = false;
+    info.waking   = false;
+
     trEvent(8, 1, (uint8_t) dst, (uint8_t) ownId);
     return true;
 }
@@ -1670,6 +2074,135 @@ bool dmrrx_txDone(void)
     return txState == 4;
 }
 
+void dmrrx_setMode(uint8_t mode, uint8_t rxTs, uint8_t txTs)
+{
+    rxTsSel = (rxTs == 2) ? 2 : 1;
+    txTsSel = (txTs == 2) ? 2 : 1;
+    if(mode > DMR_MODE_RPT) mode = DMR_MODE_DMO;
+    if(mode == dmrMode) return;
+    dmrMode   = mode;
+    info.mode = mode;
+    tcode     = -1;
+    tcLock    = 0;
+    dcOk      = false;
+    if(running) restartReq = true;          /* the setup of the new mode */
+}
+
+bool dmrrx_rptLocked(void)
+{
+    /* a repeater gone quiet leaves the chip timing running and the CACH
+     * timecode frozen: the lock then swings 4 / 5 and stayed "locked", the
+     * PTT skipping the wake-up. Locked only with a burst within 500 ms. */
+    return (dmrMode == DMR_MODE_RPT) && (tcLock >= 4) && ((getTick() - rptBurstT) < 500);
+}
+
+void dmrrx_wakeArm(uint32_t ownId)
+{
+    slot = ST_IDLE;
+    callTrack(false);
+    info.inCall = false;
+    c6000_isrOn = 0;
+    syncIsr();
+    wakeId = ownId;
+    audio_c6000Write(0x14, (uint8_t) ownId);
+    audio_c6000Write(0x15, (uint8_t) (ownId >> 8));
+    audio_c6000Write(0x16, (uint8_t) (ownId >> 16));
+    audio_c6000Write(0x40, 0xE3);           /* TX and RX, active timing */
+    audio_c6000Write(0x01, 0xF0);
+    audio_c6000Write(0x83, 0xFF);
+    info.waking = true;
+    wakeState = 1;
+}
+
+bool dmrrx_wakeSent(void)
+{
+    return wakeState == 3;
+}
+
+/* receive again on the repeater output, timecode from scratch (OpenGD77
+ * DMR_STATE_REPEATER_WAKE_2 / 3): after the wake-up burst, after our
+ * transmission and when the receiver is stuck (see handleSys) */
+static void rptRxRestart(void)
+{
+    audio_c6000Write(0x40, 0x43);           /* receiver, passive timing (see offChannel) */
+    audio_c6000Write(0x41, 0x20);
+    audio_c6000Write(0x41, 0x00);
+    audio_c6000Write(0x41, 0x20);
+    audio_c6000Write(0x41, 0x50);
+    audio_c6000Write(0x83, 0xFF);
+    tcode   = -1;
+    tcLock  = 0;
+    tcDis   = 0;
+    tsSeen  = tsEdges;
+    sysSeen = sysEdges;
+    tcTs    = tsSeen;
+}
+
+void dmrrx_wakeListen(void)
+{
+    wakeState = 0;
+    audio_c6000Write(0x40, 0x43);           /* receiver, passive timing (see offChannel) */
+    audio_c6000Write(0x41, 0x20);
+    audio_c6000Write(0x41, 0x00);
+    audio_c6000Write(0x41, 0x20);
+    audio_c6000Write(0x41, 0x50);
+    audio_c6000Write(0x83, 0xFF);
+    tcode   = -1;
+    tcLock  = 0;
+    tcDis   = 0;
+    tsSeen  = tsEdges;
+    sysSeen = sysEdges;
+    tcTs    = tsSeen;
+}
+
+void dmrrx_wakeCancel(void)
+{
+    wakeState   = 0;
+    info.waking = false;
+}
+
+void dmrrx_rptTxPrep(void)
+{
+    if(dmrMode != DMR_MODE_RPT) return;
+    trEvent(13, (uint8_t) tcode, (uint8_t) tcLock, lastSysOms);
+    rptPrep = true;
+    /*
+     * The receiver started again with the transmitter enabled in passive
+     * timing (0x40 = C3), as after the wake-up: the transmit slot timing is
+     * only right on a freshly acquired repeater timing (simulated repeater,
+     * 2026-11-14 18:29: right after a wake-up our bursts came at +2..+7 ms
+     * of TS1; on a receiver running for a while at +12..+30 ms, often in
+     * TS2). The caller waits for the timecode lock (dmrrx_rptLocked).
+     */
+    audio_c6000Write(0x40, 0xC3);
+    audio_c6000Write(0x41, 0x20);
+    audio_c6000Write(0x41, 0x00);
+    audio_c6000Write(0x41, 0x20);
+    audio_c6000Write(0x41, 0x50);
+    audio_c6000Write(0x83, 0xFF);
+    tcode   = -1;
+    tcLock  = 0;
+    tcDis   = 0;
+    tsSeen  = tsEdges;
+    sysSeen = sysEdges;
+    tcTs    = tsSeen;
+}
+
+void dmrrx_rptTxPrepCancel(void)
+{
+    rptPrep = false;
+    if(dmrMode != DMR_MODE_RPT) return;
+    audio_c6000Write(0x40, 0x43);           /* receiver only, as offChannel */
+}
+
+void dmrrx_wakeFailed(void)
+{
+    wakeState   = 0;
+    info.waking = false;
+    info.txErr  = 7;                        /* no repeater answered */
+    trEvent(11, 0xFF, 0, 0);
+}
+
 void dmrrx_txRxBack(void)
 {
     /* the radio is back in RX: receiver from scratch, microphone off */
@@ -1680,6 +2213,11 @@ void dmrrx_txRxBack(void)
     chipStart(true);
     tsSeen  = tsEdges;
     sysSeen = sysEdges;
+    /* repeater: the receiver started again as after the wake-up burst (the
+     * full restart alone sometimes left it locked on nothing while the
+     * repeater was on: an interrupt every slot with stale or random
+     * registers, no call decoded for 20-35 s, trace 2026-11-14 18:06) */
+    if(dmrMode == DMR_MODE_RPT) rptRxRestart();
     trEvent(9, 0xFE, 0, 0);
 }
 
@@ -1701,7 +2239,7 @@ static void testStart(void)
     audio_c6000Write(0x01, cfg01);
     audio_c6000Write(0xE4, 0x27);           /* official DMR input gain, +9 dB */
     audio_c6000Write(0x10, cfg10);          /* DMR mode, official DM-1701 value */
-    audio_c6000Write(0x06, cfg06);          /* vocoder under MCU control (SPI) */
+    c6000_write06(cfg06, 0xFF);             /* vocoder under MCU control (SPI) */
     audio_c6000Write(0x1F, reg1F());    /* colour code */
     if(gd77)
     {
@@ -1769,16 +2307,16 @@ static void offInit(void)
     audio_c6000Write(0x07, 0x0B);           /* IF */
     audio_c6000Write(0x08, 0xB8);
     audio_c6000Write(0x09, 0x00);
-    audio_c6000Write(0x06, 0x21);
+    c6000_write06(0x21, 0xFF);
     offSeq(0x04, 0x00, p4_00, sizeof(p4_00));  /* 0x00 = FF: every module reset */
     audio_c6000Write(0x01, 0xF8);
     delayMs(100);
     offSeq(0x04, 0x11, p4_11, sizeof(p4_11));
     audio_c6000Write(0x00, 0x2A);
     delayMs(10);
-    audio_c6000Write(0x06, 0x22);
+    c6000_write06(0x22, 0xFF);
     offSeq(0x03, 0x00, p3_00, sizeof(p3_00));
-    audio_c6000Write(0x06, 0x20);
+    c6000_write06(0x20, 0xFF);
     audio_c6000Write(0x14, 0x00);           /* local address (DMR ID) */
     audio_c6000Write(0x15, 0x00);
     audio_c6000Write(0x16, 0x00);
@@ -1810,11 +2348,35 @@ static void offInit(void)
     audio_c6000Write(0x64, 0x00);
 }
 
+/* DCDM registers of the official channel select, for our TX (the RX keeps
+ * the DMO setup, see offChannel); the receiver is set up again after it */
+static void dcdmTxSetup(void)
+{
+    /* TDMA direct data sync of the TX timeslot (official channel select,
+     * TS1; ETSI TS2 pattern as OpenGD77 TDMA2_sync_pattern) */
+    static const uint8_t p1_04t1[6] = {0xF7, 0xFD, 0xD5, 0xDD, 0xFD, 0x55};
+    static const uint8_t p1_04t2[6] = {0xD7, 0x55, 0x7F, 0x5F, 0xF7, 0xF5};
+    audio_c6000Write(0x56, 0x04);
+    audio_c6000Write(0x5C, (uint8_t) (cfgRead(0x5C) | 0x10));
+    offSeq(0x01, 0x04, (txTsSel == 2) ? p1_04t2 : p1_04t1, 6);
+}
+
 /* official digital channel setup (0x0802BF4C), simplex, DCDM off */
 static void offChannel(void)
 {
     static const uint8_t p1_04[6] = {0xD5, 0xD7, 0xF7, 0x7F, 0xD7, 0x57};   /* MS data sync */
-    audio_c6000Write(0x10, 0x6B);
+    /* official channel select per channel type (emulated 2026-11-13): a
+     * repeater channel only differs by 0x10 = 4F (relay bit), DCDM by
+     * 0x40 = C3, 0x41 = 48, 0x56 = 04, 0x5C bit 4, 0x5F = 30 (TDMA direct
+     * syncs) and the page 1 sync pattern.
+     * 2026-11-13 trace (DCDM setup while receiving): calls of the other
+     * station at -50 dBm gave no system interrupt at all (the chip keeps the
+     * slot timing of the previous call; the official restarts its receiver
+     * every 8 idle slots), and after our TX every burst raised "send
+     * rejected". DCDM therefore receives with the DMO setup (any timing,
+     * MS and TDMA direct syncs: 0x5F = F0, the timeslot from the sync type,
+     * burstOurs); the DCDM registers are set at the PTT (dcdmTxSetup). */
+    audio_c6000Write(0x10, (dmrMode == DMR_MODE_RPT) ? 0x4F : 0x6B);
     audio_c6000Write(0x81, 0x19);
     audio_c6000Write(0x01, 0xF0);
     audio_c6000Write(0xE4, 0x27);
@@ -1822,6 +2384,10 @@ static void offChannel(void)
     audio_c6000Write(0x25, 0x0E);
     audio_c6000Write(0x26, 0xFD);
     audio_c6000WriteAux(0x54, 0x78);
+    /* the official DCDM select writes 0x40 = C3 (transmitter enabled);
+     * receiving here keeps 43 of the init, as DMO: 2026-11-12 a C3 left
+     * while receiving gave "send rejected" at every busy slot and no data.
+     * The PTT sets C3 / E3. */
     audio_c6000Write(0x1F, reg1F());
     audio_c6000WriteAux(0x24, 0x00);
     audio_c6000WriteAux(0x25, 0x00);
@@ -1829,13 +2395,26 @@ static void offChannel(void)
     audio_c6000WriteAux(0x27, 0x00);
     audio_c6000Write(0x41, 0x40);
     audio_c6000Write(0x56, 0x00);
-    audio_c6000Write(0x41, audio_c6000Read(0x41) & 0xF0);
-    audio_c6000Write(0x5C, audio_c6000Read(0x5C) & (uint8_t) ~0x10);
-    audio_c6000Write(0x5F, 0xC0);
+    audio_c6000Write(0x41, cfgRead(0x41) & 0xF0);
+    audio_c6000Write(0x5C, cfgRead(0x5C) & (uint8_t) ~0x10);
+    /* repeater / DCDM: the BS and TDMA direct syncs too (OpenGD77 F0: MS,
+     * BS, TDMA1, TDMA2) */
+    audio_c6000Write(0x5F, (dmrMode == DMR_MODE_DMO) ? 0xC0 : 0xF0);
     offSeq(0x01, 0x04, p1_04, sizeof(p1_04));
-    audio_c6000Write(0x11, audio_c6000Read(0x11) & (uint8_t) ~0x01);   /* digital channel */
+    audio_c6000Write(0x11, cfgRead(0x11) & (uint8_t) ~0x01);   /* digital channel */
     audio_c6000Write(0x81, 0x19);
     audio_c6000Write(0x85, 0x00);
+    /* repeater: receiver reset as OpenGD77 init_digital_DMR_RX, which also
+     * enables the transmitter (0x40 = C3); here 43 of the init, passive
+     * timing too: in DCDM / DMO a C3 left while receiving gave "send
+     * rejected" at every burst (and heals). The PTT sets C3. */
+    if(dmrMode == DMR_MODE_RPT)
+    {
+        audio_c6000Write(0x41, 0x20);
+        audio_c6000Write(0x41, 0x00);
+        audio_c6000Write(0x41, 0x20);
+        audio_c6000Write(0x41, 0x50);
+    }
 }
 
 /* official DM-1701 simplex setup (0x0802C1FE, 0x0804F6C8, 0x0802C4F0) */
@@ -1852,8 +2431,8 @@ static void dmoStart(bool fresh)
         info.vspi  = vspiRx;
         info.atProf = atProf;
         info.aux54  = 1;
-        info.dcdm   = 0;
-        info.sync5f = 0xC0;
+        info.dcdm   = dcdmMode() ? 1 : 0;
+        info.sync5f = (dmrMode == DMR_MODE_DMO) ? 0xC0 : 0xF0;
         inTrack = false;
         if(fresh) offInit();
         offChannel();
@@ -1887,8 +2466,7 @@ static void dmoStart(bool fresh)
     audio_c6000Write(0x01, 0xF0);
     /* vocoder under MCU control (SPI), the OpenMusic bit of a running
      * playback kept */
-    uint8_t r06 = audio_c6000Read(0x06);
-    audio_c6000Write(0x06, (uint8_t) ((cfg06 & ~0x02) | (r06 & 0x02)));
+    c6000_write06(cfg06, (uint8_t) ~0x02);
     audio_c6000Write(0x1F, reg1F());
     info.sync5f = dmoSync;
     info.dcdm   = dcdm;
@@ -1896,13 +2474,13 @@ static void dmoStart(bool fresh)
     {
         audio_c6000Write(0x41, 0x48);
         audio_c6000Write(0x56, 0x04);
-        audio_c6000Write(0x5C, (uint8_t) ((audio_c6000Read(0x5C) & 0xCF) | 0x10));
+        audio_c6000Write(0x5C, (uint8_t) ((cfgRead(0x5C) & 0xCF) | 0x10));
     }
     else
     {
         audio_c6000Write(0x41, 0x40);
         audio_c6000Write(0x56, 0x00);
-        audio_c6000Write(0x5C, audio_c6000Read(0x5C) & (uint8_t) ~0x10);
+        audio_c6000Write(0x5C, cfgRead(0x5C) & (uint8_t) ~0x10);
     }
     audio_c6000Write(0x5F, dmoSync);        /* sync patterns detected */
     /* the official init writes 0x40 = C3 (transmitter on) before its
@@ -1919,6 +2497,15 @@ static void dmoStart(bool fresh)
 static void chipStart(bool fresh)
 {
     c6000_isrOn = 0;
+    if(fresh)
+    {
+        /* a new HR_C6000 timing: DCDM slot parity and repeater timecode
+         * from scratch */
+        dcOk   = false;
+        tcode  = -1;
+        tcLock = 0;
+        tcDis  = 0;
+    }
     if((profile == 3) && exact)
     {
         dmoStart(fresh);
@@ -1940,6 +2527,12 @@ void dmrrx_start(uint8_t cc)
 {
     (void) cc;                              /* the receiver keeps its own */
     memset(&info, 0, sizeof(info));
+    info.mode = dmrMode;
+    tcode  = -1;
+    tcLock = 0;
+    tcDis  = 0;
+    dcOk   = false;
+    wakeState = 0;
     info.localCc = colourCode;
     info.cfg10 = cfg10;
     info.cfg40 = cfg40;
@@ -2004,7 +2597,7 @@ void dmrrx_stop(void)
     pinsRestore();                          /* PA14 / PE13 as found */
     irqStop();
     audio_c6000Write(0x40, 0x00);           /* DMR TX and RX off */
-    audio_c6000Write(0x06, 0x20);           /* FM vocoder interface, as OpenRTX */
+    c6000_write06(0x20, 0xFF);              /* FM vocoder interface, as OpenRTX */
     audio_holdInputGain = false;            /* the FM setup restores 0xE4 */
     aStop = true;
     if(aJoin) pthread_join(aThr, NULL);
@@ -2241,6 +2834,7 @@ void dmrrx_poll(uint32_t ms)
         pd9Apply();
     }
     scanStep(getTick());
+    if(dumpReq && !trHost) dumpReq = false;     /* nobody reads it */
     if(dumpReq && running && (trFree() > 100))
     {
         dumpReq = false;
@@ -2265,6 +2859,42 @@ void dmrrx_poll(uint32_t ms)
                                (uint8_t) (int8_t) ((rs < -127) ? -127 : rs),
                                (uint8_t) ((trDrop > 255) ? 255 : trDrop)};
             trPush('I', rec, sizeof(rec));
+
+            /* read self-test every 10 s: single reads against bursts of
+             * registers of known value (2026-11-13: single reads wrong at
+             * 70 ns clock high time) */
+            static uint8_t zCnt = 0;
+            if(trHost && (txState == 0) && ((zCnt++ % 10) == 0))
+            {
+                static const uint8_t zr[8] = {0x01, 0x10, 0x1F, 0xE0, 0x81, 0x25, 0x26, 0x52};
+                uint8_t z[9], zb[9];
+                z[0] = 0; zb[0] = 1;
+                for(int k = 0; k < 8; k++)
+                {
+                    z[1 + k]  = audio_c6000Read(zr[k]);
+                    zb[1 + k] = cfgRead(zr[k]);
+                }
+                trPush('Z', z, sizeof(z));
+                trPush('Z', zb, sizeof(zb));
+            }
+
+            if((txState != 0) && trHost)
+            {
+                /* TX summary: frames encoded, without frame, mic level,
+                 * bursts, then the codec registers the microphone needs */
+                uint16_t en = (uint16_t) info.txEnc, un = (uint16_t) info.txUnder;
+                uint16_t rm = info.txRms, bu = (uint16_t) info.txBursts;
+                uint8_t x[11] = {(uint8_t) en, (uint8_t) (en >> 8), (uint8_t) un, (uint8_t) (un >> 8),
+                                 (uint8_t) rm, (uint8_t) (rm >> 8), (uint8_t) bu, (uint8_t) (bu >> 8),
+                                 cfgRead(0x06), cfgRead(0xE0), cfgRead(0xE2)};
+                trPush('X', x, sizeof(x));
+                uint16_t ir = (uint16_t) c6000i2s_rate();
+                uint8_t y[11] = {cfgRead(0xE4), cfgRead(0xE3), cfgRead(0xE5),
+                                 cfgRead(0xC2), cfgRead(0x21), cfgRead(0x22),
+                                 cfgRead(0x25), cfgRead(0x26), cfgRead(0x01),
+                                 (uint8_t) ir, (uint8_t) (ir >> 8)};
+                trPush('Y', y, sizeof(y));
+            }
         }
     }
 
@@ -2273,6 +2903,7 @@ void dmrrx_poll(uint32_t ms)
     {
         long long now = getTick();
         bool did = false;
+        crumb(CR_DMR, 1);
 
         /* edge seen, or the line still low (a flag left set) every 5 ms */
         bool sysLow = (GPIOC->IDR & (1u << 1)) == 0;
@@ -2284,6 +2915,7 @@ void dmrrx_poll(uint32_t ms)
             sysTs     = sysFromEdge ? c6000_tsAtSys : tsEdges;
             sysSeen   = sysEdges;
             lastLevel = now;
+            crumb(CR_DMR, 2);
             handleSys();
             did = true;
         }
@@ -2291,6 +2923,7 @@ void dmrrx_poll(uint32_t ms)
         {
             tsSeen   = tsEdges;
             lastTsAt = now;
+            crumb(CR_DMR, 3);
             handleTs();
             did = true;
         }
@@ -2372,8 +3005,10 @@ void dmrrx_poll(uint32_t ms)
         {
             /* timeslot interrupts every 30 ms: block on them, unless they
              * stopped (then poll, the wait has no timeout) */
+            crumb(CR_DMR, 4);
             if((now - lastTsAt) < 100) c6000irq_wait(tsSeen, sysSeen);
             else                       sleepFor(0, 1);
+            crumb(CR_DMR, 5);
         }
     }
     while(getTick() < end);
@@ -2451,9 +3086,56 @@ void dmrrx_txRxBack(void)
 {
 }
 
+static uint8_t emuMode = 0;
+
+void dmrrx_setMode(uint8_t mode, uint8_t rxTs, uint8_t txTs)
+{
+    (void) rxTs;
+    (void) txTs;
+    emuMode   = (mode > 3) ? 0 : mode;
+    info.mode = emuMode;
+}
+
+bool dmrrx_rptLocked(void)
+{
+    return false;
+}
+
+void dmrrx_wakeArm(uint32_t ownId)
+{
+    (void) ownId;
+}
+
+bool dmrrx_wakeSent(void)
+{
+    return true;
+}
+
+void dmrrx_wakeListen(void)
+{
+}
+
+void dmrrx_wakeFailed(void)
+{
+    info.txErr = 7;
+}
+
+void dmrrx_wakeCancel(void)
+{
+}
+
 void dmrrx_nextAtProfile(void)
 {
 }
+
+void dmrrx_rptTxPrep(void)
+{
+}
+
+void dmrrx_rptTxPrepCancel(void)
+{
+}
+
 
 void dmrrx_toggleAux54(void)
 {
@@ -2543,6 +3225,27 @@ int32_t dmrrx_offset(void)
 dmrRxInfo_t dmrrx_info(void)
 {
     return info;
+}
+
+void dmrrx_brief(dmrBrief_t *b)
+{
+    b->srcId   = info.srcId;
+    b->dstId   = info.dstId;
+    b->txDst   = info.txDst;
+    b->flco    = info.flco;
+    b->rxPct   = info.rxPct;
+    b->txState = info.txState;
+    b->txErr   = info.txErr;
+    b->txRms   = info.txRms;
+    b->inCall  = info.inCall;
+    b->hw      = info.hw;
+    b->mode    = info.mode;
+    b->rpt     = (info.mode != 3) ? 0 : info.waking ? 3 : (info.tcLock >= 4) ? 2 : 1;
+}
+
+bool dmrrx_inCall(void)
+{
+    return info.inCall;
 }
 
 void dmrrx_resetStats(void)

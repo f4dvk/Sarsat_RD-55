@@ -7,6 +7,8 @@
 #ifndef BACKLIGHT_H
 #define BACKLIGHT_H
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -27,6 +29,15 @@ void backlight_init();
  * Terminate backlight driver.
  */
 void backlight_terminate();
+
+/**
+ * Keep the backlight steadily on (software PWM stopped, pin high) during an
+ * operation that stalls the CPU, such as programming the MCU flash; false
+ * restores the dimming. Nothing changes while the backlight is off.
+ *
+ * @param hold: true to hold, false to release.
+ */
+void backlight_holdSteady(bool hold);
 
 
 #ifdef __cplusplus

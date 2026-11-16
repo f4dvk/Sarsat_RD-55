@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#ifdef PLATFORM_RD55
+#include "drivers/NVM/nvmem_RD55.h"
+#endif
 #include "hwconfig.h"
 #include <pthread.h>
 #include "core/ui.h"
@@ -16,19 +19,80 @@
 #include "interfaces/radio.h"
 #include "core/event.h"
 #include "rtx/rtx.h"
+#include "rtx/aprstx.h"
 #include <string.h>
 #include "core/utils.h"
 #include "core/input.h"
 #include "core/backup.h"
 #include "core/gps.h"
 #include "core/voicePrompts.h"
+#include "interfaces/cps_io.h"
+#include "core/crumbs.h"
 
 #if defined(PLATFORM_TTWRPLUS)
 #include "pmu.h"
 #endif
 
+/* Freeze record screen (ui_v6.c) */
+extern void v6_drawCrumbs(void);
+
 /* Mutex for concurrent access to RTX state variable */
 pthread_mutex_t rtx_mutex;
+
+/**
+ * \internal DMR settings in use: a codeplug DMR channel gives its colour
+ * code, timeslot and contact (destination and call type); the VFO, the DMR
+ * screen and a channel without contact take the DMR menu settings. The
+ * contact is read from the codeplug once per contact change.
+ */
+static void dmrResolve(void)
+{
+    static uint16_t  ctIdx = 0;
+    static bool      ctOk  = false;
+    static contact_t ct;
+
+    uint8_t  cc   = dmr_cfgCc(&state.settings);
+    uint8_t  ts   = dmr_cfgTs(&state.settings);
+    uint8_t  mode = dmr_cfgMode(&state.settings);
+    /* TS split (user, 2026-11-14): one setting, DMR TS = transmission, the
+     * reception on the other slot; every other mode on DMR TS both ways */
+    uint8_t  rxts = (mode == DMR_MODE_SPLIT) ? (uint8_t) ((ts == 2) ? 1 : 2) : ts;
+    uint32_t dst  = dmr_cfgTg(&state.settings);
+    bool     priv = (state.settings.dmr_call != 0);
+    uint16_t ci   = 0;
+
+    if(!state.dmr_test && state.chan_mem && (state.channel.mode == OPMODE_DMR))
+    {
+        cc   = state.channel.dmr.txColorCode;
+        ts   = (state.channel.dmr.dmr_timeslot == 2) ? 2 : 1;
+        mode = dmr_chanMode(&state.channel);
+        rxts = (mode == DMR_MODE_SPLIT) ? (uint8_t) ((ts == 2) ? 1 : 2) : ts;
+        ci   = state.channel.dmr.contact_index;
+    }
+
+    if(ci != ctIdx)
+    {
+        ctIdx = ci;
+        ctOk  = (ci != 0) && (cps_readContact(&ct, ci) == 0) && (ct.info.dmr.id != 0);
+        if(ctOk) ct.name[sizeof(state.dmr_ct) - 1] = '\0';
+    }
+
+    state.dmr_ct[0] = '\0';
+    if((ci != 0) && ctOk)
+    {
+        dst  = ct.info.dmr.id;
+        priv = (ct.info.dmr.contactType == PRIVATE);
+        strncpy(state.dmr_ct, ct.name, sizeof(state.dmr_ct) - 1);
+        state.dmr_ct[sizeof(state.dmr_ct) - 1] = '\0';
+    }
+
+    state.dmr_cc   = cc;
+    state.dmr_ts   = ts;
+    state.dmr_mode = mode;
+    state.dmr_rxts = rxts;
+    state.dmr_dst  = dst;
+    state.dmr_priv = priv;
+}
 
 /**
  * \internal Thread managing user input and UI
@@ -48,27 +112,49 @@ void *ui_threadFunc(void *arg)
 
     // Keep the splash screen 1.5 s before rendering the new UI screen
     sleepFor(1u, 500u);
+
+    // The previous run froze: show its record (photo) for 20 s or a key
+    if(crumbs_wdtReset())
+    {
+        v6_drawCrumbs();
+        gfx_render();
+        long long until = getTick() + 20000;
+        kbd_msg_t k;
+        while((getTick() < until) && !(input_scanKeyboard(&k) && k.keys))
+            sleepFor(0u, 50u);
+        ui_updateGUI();
+    }
     gfx_render();
 
     while(state.devStatus != SHUTDOWN)
     {
         time = getTick();
 
+        crumb(CR_UI, 1);
         if(input_scanKeyboard(&kbd_msg))
         {
             ui_pushEvent(EVENT_KBD, kbd_msg.value);
         }
 
+        crumb(CR_UI, 2);
         pthread_mutex_lock(&state_mutex);   // Lock r/w access to radio state
+        crumb(CR_UI, 3);
         ui_updateFSM(&sync_rtx);            // Update UI FSM
         ui_saveState();                     // Save local state copy
         pthread_mutex_unlock(&state_mutex); // Unlock r/w access to radio state
 
+        crumb(CR_UI, 4);
         vp_tick();                           // continue playing voice prompts in progress if any.
 
         // If synchronization needed take mutex and update RTX configuration
         if(sync_rtx)
         {
+            crumb(CR_UI, 5);
+            pthread_mutex_lock(&state_mutex);
+            dmrResolve();
+            pthread_mutex_unlock(&state_mutex);
+
+            crumb(CR_UI, 6);
             pthread_mutex_lock(&rtx_mutex);
             rtx_cfg.opMode      = state.dmr_test ? OPMODE_DMR : state.channel.mode;
             rtx_cfg.bandwidth   = state.channel.bandwidth;
@@ -81,13 +167,23 @@ void *ui_threadFunc(void *arg)
             rtx_cfg.ismScan     = state.ism_scan && (state.channel.mode == OPMODE_DECODER) &&
                                   (state.decoder == DEC_ISM);
             // Background APRS like the UV-K5 v6: FM reception on 144-148 MHz
+#ifdef PLATFORM_RD55
+            // RD-55: only on the frequency of the APRS channel (memory 200),
+            // in VFO or on a memory channel
+            rtx_cfg.aprsListen  = (state.settings.aprs_fm_off == 0) &&
+                                  (state.channel.mode == OPMODE_FM) &&
+                                  cps_rd55_isAprsFreq(state.channel.rx_frequency);
+#else
             rtx_cfg.aprsListen  = (state.settings.aprs_fm_off == 0) &&
                                   (state.channel.mode == OPMODE_FM) &&
                                   (state.channel.rx_frequency >= 144000000) &&
                                   (state.channel.rx_frequency <= 148000000);
-            // On an APRS frequency the AT1846S de-emphasis takes ~15-20 dB off
-            // the AFSK at the ADC tap (with a lowered Gain RX the packets were
-            // lost in the board noise): flat RX audio there, as the APRS mode
+#endif
+            // On an APRS frequency the AT1846S RX gain is at least the
+            // decoders' gain (with a lowered Gain RX the packets were lost in
+            // the board noise). The RX audio follows the channel W/N setting
+            // (2026-11-14: no forced flat audio any more): FM voice profile on
+            // WIDE / NARROW, discriminator (flat) audio on DISC W / DISC N.
             {
                 static const freq_t aprsFreqs[] = { 144800000, 144390000, 145175000,
                                                     144640000, 144660000, 144575000,
@@ -98,7 +194,31 @@ void *ui_threadFunc(void *arg)
                     freq_t f = state.channel.rx_frequency, a = aprsFreqs[k];
                     if(((f > a) ? f - a : a - f) <= 6000) onAprs = true;
                 }
-                rtx_cfg.aprsFlat = rtx_cfg.aprsListen && onAprs;
+#ifdef PLATFORM_RD55
+                onAprs = true;      // aprsListen already means: on the APRS channel
+#endif
+                rtx_cfg.aprsFreq = rtx_cfg.aprsListen && onAprs;
+            }
+            rtx_cfg.fmDiscri    = (state.channel.mode == OPMODE_FM) && state.channel.discri;
+            // APRS beacon timer: only where the transmitter sits on an APRS
+            // frequency, a beacon asked by hand goes out on any FM frequency
+            {
+                static const freq_t aprsTxFreqs[] = { 144800000, 144390000, 145175000,
+                                                      144640000, 144660000, 144575000,
+                                                      145825000 };
+                bool on = false;
+                for(size_t k = 0; k < sizeof(aprsTxFreqs) / sizeof(aprsTxFreqs[0]); k++)
+                    if(state.channel.tx_frequency == aprsTxFreqs[k]) on = true;
+#ifdef PLATFORM_RD55
+                // RD-55: the frames go out on the APRS channel (memory 200)
+                // whatever the VFO or the memory channel in use
+                on = true;
+#endif
+                uint8_t bi = state.settings.aprs_beacon;
+                rtx_cfg.aprsBeacon = (on && (state.channel.mode == OPMODE_FM) &&
+                                      (bi < APRS_BCN_N)) ? aprsBeaconMin[bi] : 0;
+                rtx_cfg.aprsLevel  = state.settings.aprs_lvl;
+                rtx_cfg.txMcu      = 0;
             }
             // Audio spectrum of the VFO screen, squelch open or closed
             rtx_cfg.afSpectrum  = (state.settings.afspec_off == 0) &&
@@ -107,16 +227,27 @@ void *ui_threadFunc(void *arg)
             rtx_cfg.rssiCalVhf  = state.settings.rssi_cal_vhf;
             rtx_cfg.rssiCalUhf  = state.settings.rssi_cal_uhf;
             rtx_cfg.freqCal     = state.settings.freq_cal;
+            rtx_cfg.dmrTxCal    = state.settings.dmr_txcal;
             rtx_cfg.rxAudioGain = 15 - ((state.settings.audio_atten > 15) ? 15
                                          : state.settings.audio_atten);
-            rtx_cfg.rxToneEn    = state.channel.fm.rxToneEn;
-            rtx_cfg.rxTone      = ctcss_tone[state.channel.fm.rxTone];
-            rtx_cfg.txToneEn    = state.channel.fm.txToneEn;
-            rtx_cfg.txTone      = ctcss_tone[state.channel.fm.txTone];
+            // tones only on FM: elsewhere the union holds other data
+            bool isFm = (state.channel.mode == OPMODE_FM);
+            rtx_cfg.rxToneEn    = isFm ? state.channel.fm.rxToneEn : 0;
+            rtx_cfg.rxTone      = isFm ? ctcss_tone[state.channel.fm.rxTone] : 0;
+            rtx_cfg.txToneEn    = isFm ? state.channel.fm.txToneEn : 0;
+            rtx_cfg.txTone      = isFm ? ctcss_tone[state.channel.fm.txTone] : 0;
             // DCS only exists for FM channels (the union holds DMR data otherwise)
             rtx_cfg.rxDcs       = (state.channel.mode == OPMODE_FM) ? state.channel.fm.rxDcs : 0;
             rtx_cfg.txDcs       = (state.channel.mode == OPMODE_FM) ? state.channel.fm.txDcs : 0;
             rtx_cfg.toneEn      = state.tone_enabled;
+            rtx_cfg.tonePtt     = state.tone_key && (state.channel.mode == OPMODE_FM);
+            rtx_cfg.toneHz      = (uint16_t) (1750 + state.settings.tone_trim);
+            rtx_cfg.dmrDst      = state.dmr_dst;
+            rtx_cfg.dmrCc       = state.dmr_cc;
+            rtx_cfg.dmrTs       = state.dmr_ts;
+            rtx_cfg.dmrPriv     = state.dmr_priv ? 1 : 0;
+            rtx_cfg.dmrMode     = state.dmr_mode;
+            rtx_cfg.dmrRxTs     = state.dmr_rxts;
 
             // Enable Tx if channel allows it and we are in UI main screen
             freq_t txf = state.channel.tx_frequency;
@@ -124,24 +255,69 @@ void *ui_threadFunc(void *arg)
                          ((txf >= 430000000) && (txf <= 440000000));
             rtx_cfg.txDisable = state.channel.rx_only || state.txDisable ||
                                 (state.settings.tx_lock && !ham);
+            // APRS beacon and calibration tone: sent from the menus too,
+            // where state.txDisable switches the PTT off
+            rtx_cfg.aprsTxOk  = (state.channel.mode == OPMODE_FM) && !state.channel.rx_only &&
+                                !(state.settings.tx_lock && !ham);
+            // digipeater and KISS TNC: where the background APRS decoder runs
+            rtx_cfg.aprsDigi  = (rtx_cfg.aprsListen && rtx_cfg.aprsTxOk)
+                                ? ((state.settings.aprs_cfg >> 6) & 0x03) : 0;
+            rtx_cfg.aprsKiss  = state.aprs_kiss && rtx_cfg.aprsListen;
 
             // Copy new M17 CAN, source and destination addresses
             rtx_cfg.can = state.settings.m17_can;
             rtx_cfg.canRxEn = state.settings.m17_can_rx;
             strncpy(rtx_cfg.source_address,      state.settings.callsign, 10);
-            strncpy(rtx_cfg.destination_address, state.settings.m17_dest, 10);
+            memset(rtx_cfg.destination_address, 0, sizeof(rtx_cfg.destination_address));
+            memcpy(rtx_cfg.destination_address, state.settings.m17_dest,
+                   sizeof(state.settings.m17_dest) - 1);
+            memcpy(rtx_cfg.pwrTrim, state.settings.pwr_trim, sizeof(rtx_cfg.pwrTrim));
 
             pthread_mutex_unlock(&rtx_mutex);
 
+            crumb(CR_UI, 7);
             rtx_configure(&rtx_cfg);
             sync_rtx = false;
         }
 
         // Update UI and render on screen, if necessary
-        if(ui_updateGUI() == true)
+        crumb(CR_UI, 8);
+        #ifdef RD55_TRACE
+        long long trT1 = getTick();
+        #endif
+        bool drawn = ui_updateGUI();
+        #ifdef RD55_TRACE
+        long long trT2 = getTick();
+        #endif
+        if(drawn == true)
         {
+            crumb(CR_UI, 9);
             gfx_render();
         }
+        crumb(CR_UI, 10);
+
+        #ifdef RD55_TRACE
+        {
+            // once a second: longest loop, FSM, drawing and rendering times (ms)
+            extern void rd55_trace(char tag, const uint16_t *v, uint8_t n);
+            static uint16_t trMax[4] = { 0, 0, 0, 0 };
+            static uint16_t trN = 0;
+            static long long trLast = 0;
+            long long trT3 = getTick();
+            uint16_t d[4] = { (uint16_t) (trT3 - time), (uint16_t) (trT1 - time),
+                              (uint16_t) (trT2 - trT1), (uint16_t) (trT3 - trT2) };
+            for(int i = 0; i < 4; i++) if(d[i] > trMax[i]) trMax[i] = d[i];
+            trN++;
+            if((trT3 - trLast) >= 1000)
+            {
+                uint16_t v[5] = { trN, trMax[0], trMax[1], trMax[2], trMax[3] };
+                rd55_trace('U', v, 5);
+                trLast = trT3;
+                trN = 0;
+                for(int i = 0; i < 4; i++) trMax[i] = 0;
+            }
+        }
+        #endif
 
         // 40Hz update rate for keyboard and UI
         time += 25;
@@ -169,16 +345,20 @@ void *main_thread(void *arg)
         state.gpsDetected = true;
     #endif
 
+    crumbs_start();
     while(state.devStatus != SHUTDOWN)
     {
         time = getTick();
+        crumbs_feed();
 
         #if defined(PLATFORM_TTWRPLUS)
         pmu_handleIRQ();
         #endif
 
         // Check if power off is requested
+        crumb(CR_DEV, 1);
         pthread_mutex_lock(&state_mutex);
+        crumb(CR_DEV, 2);
         if(platform_pwrButtonStatus() == false)
             state.devStatus = SHUTDOWN;
         pthread_mutex_unlock(&state_mutex);
@@ -189,7 +369,9 @@ void *main_thread(void *arg)
         #endif
 
         // Run state update task
+        crumb(CR_DEV, 3);
         state_task();
+        crumb(CR_DEV, 4);
 
         // Run this loop once every 5ms
         time += 5;

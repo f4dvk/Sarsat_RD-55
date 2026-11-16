@@ -14,6 +14,8 @@
 #include "protocols/DECODERS/declog.h"
 #include "protocols/DECODERS/sstv_decoder.h"
 #include "protocols/DECODERS/sstv_view.h"
+#include "protocols/DECODERS/dec_mem.h"
+#include <new>
 
 static sstv_view_t view;
 
@@ -97,7 +99,7 @@ private:
         uint32_t oy = ((uint32_t) y * SSTV_VIEW_H) / height;
         if(oy >= SSTV_VIEW_H) return;
 
-        uint16_t *row = &view.pix[oy * SSTV_VIEW_W];
+        sstv_pix_t *row = &view.pix[oy * SSTV_VIEW_W];
         for(uint32_t ox = 0; ox < SSTV_VIEW_W; ox++)
         {
             /* average the source pixels that fall in this screen column */
@@ -113,7 +115,11 @@ private:
                 b += p & 0x1F;
             }
             if(k == 0) k = 1;
+#ifdef PLATFORM_RD55
+            row[ox] = (uint8_t) ((((r / k) >> 2) << 5) | (((g / k) >> 3) << 2) | ((b / k) >> 3));
+#else
             row[ox] = (uint16_t) (((r / k) << 11) | ((g / k) << 5) | (b / k));
+#endif
         }
         view.srcLine   = y;
         view.srcHeight = height;
@@ -126,17 +132,20 @@ static SstvRx *rx = NULL;
 static bool start(uint32_t rate)
 {
     memset(&view, 0, sizeof(view));
-    view.pix = (uint16_t *) malloc(SSTV_VIEW_W * SSTV_VIEW_H * sizeof(uint16_t));
-    rx = new SstvRx((float) rate / SSTV_DECIM);
+    /* decoder memory (dec_mem.h): the picture, then the decoder built in place */
+    view.pix = (sstv_pix_t *) dec_alloc(SSTV_VIEW_W * SSTV_VIEW_H * sizeof(sstv_pix_t));
+    void *mem = dec_alloc(sizeof(SstvRx));
+    rx = (mem != NULL) ? new (mem) SstvRx((float) rate / SSTV_DECIM) : NULL;
     for(unsigned k = 0; k < SSTV_NTAPS; k++) hist[k] = 2048;
     hpos = phase = 0;
     if((view.pix == NULL) || (rx == NULL))
     {
-        free(view.pix); view.pix = NULL;
-        delete rx;      rx = NULL;
+        dec_free(view.pix); view.pix = NULL;
+        if(rx != NULL) { rx->~SstvRx(); dec_free(rx); }
+        rx = NULL;
         return false;
     }
-    memset(view.pix, 0, SSTV_VIEW_W * SSTV_VIEW_H * sizeof(uint16_t));
+    memset(view.pix, 0, SSTV_VIEW_W * SSTV_VIEW_H * sizeof(sstv_pix_t));
     declog_status("waiting for a sync");
     return true;
 }
@@ -149,8 +158,8 @@ static void feed(const int16_t *adc, size_t n)
     size_t need = n / SSTV_DECIM + 1;
     if(dsize < need)
     {
-        free(dbuf);
-        dbuf  = (int16_t *) malloc(need * sizeof(int16_t));
+        dec_free(dbuf);
+        dbuf  = (int16_t *) dec_alloc(need * sizeof(int16_t));
         dsize = (dbuf != NULL) ? need : 0;
         if(dbuf == NULL) return;
     }
@@ -180,11 +189,12 @@ static void feed(const int16_t *adc, size_t n)
 
 static void stop(void)
 {
-    delete rx; rx = NULL;
-    free(dbuf); dbuf = NULL; dsize = 0;
-    uint16_t *p = view.pix;
+    if(rx != NULL) { rx->~SstvRx(); dec_free(rx); }
+    rx = NULL;
+    dec_free(dbuf); dbuf = NULL; dsize = 0;
+    sstv_pix_t *p = view.pix;
     view.pix = NULL;
-    free(p);
+    dec_free(p);
 }
 
 extern "C" const decoder_t dec_sstv = { "SSTV", 30000, start, feed, stop };

@@ -37,11 +37,20 @@ typedef struct
     uint8_t  aprsListen;    /**< FM: decode APRS in the background (144-148 MHz, v6) */
     uint8_t  ismScan;       /**< ISM mode: scan the 433 MHz SRD band */
     uint8_t  afSpectrum;    /**< FM: audio spectrum capture for the VFO screen */
-    uint8_t  aprsFlat;      /**< FM: flat RX audio, on an APRS frequency with background APRS */
+    uint8_t  aprsFreq;      /**< FM: on an APRS frequency with background APRS (RX gain at least Gain dec) */
+    uint8_t  fmDiscri;      /**< FM: discriminator audio, flat RX (channel W/N "DISC") */
     int8_t   micGain;       /**< FM TX: mic gain over the TYT level, dB */
     int8_t   rssiCalVhf;    /**< RSSI correction below 300 MHz, dB */
     int8_t   rssiCalUhf;    /**< RSSI correction above 300 MHz, dB */
     int16_t  freqCal;       /**< Frequency correction, 0.1 ppm */
+    int8_t   dmrTxCal;      /**< DMR TX frequency trim, HR_C6000 0x04 steps (~20 Hz) */
+    uint8_t  txMcu;         /**< FM TX: modulation from the MCU instead of the microphone, set by OpMode_FM: 1 APRS AFSK / calibration, 2 the 1750 Hz key */
+    uint8_t  aprsBeacon;    /**< FM: APRS beacon period, minutes (0 = off) */
+    uint8_t  aprsLevel;     /**< FM: APRS TX audio level, 1..15 */
+    int8_t   pwrTrim[6];    /**< TX power trim, APC DAC steps: VHF L / M / H, UHF L / M / H */
+    uint8_t  aprsDigi;      /**< FM: APRS digipeater mode (protocols/DECODERS/aprs_digi.h), 0 = off */
+    uint8_t  aprsKiss;      /**< FM: KISS TNC on the USB serial port */
+    uint8_t  aprsTxOk;      /**< FM: an APRS frame may be sent on this channel (txDisable also covers the menus, where the PTT is off) */
 
     uint16_t rxToneEn : 1,  /**< RX CTC/DCS tone enable        */
              rxTone   : 15; /**< RX CTC/DCS tone               */
@@ -53,10 +62,19 @@ typedef struct
     uint8_t  txDcs;         /**< TX DCS selection, 0 = off (see core/dcs.h) */
 
     bool     toneEn;
+    uint16_t toneHz;        /**< FM: frequency of the tone of the 1750 key, Hz */
+    bool     tonePtt;       /**< FM: transmit (with toneEn) while a key holds the 1750 Hz tone, as the PTT would */
 
     uint8_t  can      : 4,  /**< M17 Channel Access Number     */
              canRxEn  : 1,  /**< M17 Check CAN on RX           */
              _unused  : 3;
+
+    uint32_t dmrDst;        /**< DMR: TX destination, talkgroup or private ID */
+    uint8_t  dmrCc;         /**< DMR: colour code (0-15) */
+    uint8_t  dmrTs;         /**< DMR: timeslot, 1 or 2 */
+    uint8_t  dmrPriv;       /**< DMR: private call (group call otherwise) */
+    uint8_t  dmrMode;       /**< DMR: channel access mode (core/settings.h enum dmrMode) */
+    uint8_t  dmrRxTs;       /**< DMR: receive timeslot, 1 or 2 (dmrTs: transmit) */
 
     char     source_address[10];       /**< M17 call source address    */
     char     destination_address[10];  /**< M17 call routing address   */
@@ -140,6 +158,13 @@ void rtx_task();
  * @return RSSI value in dBm.
  */
 rssi_t rtx_getRssi();
+
+/**
+ * Strongest RSSI reading of the last ~1.5 s, dBm: the level of a frame that
+ * has just been decoded (a short burst is diluted in the 0.5 s mean of
+ * rtx_getRssi(), which is also late). Falls back to rtx_getRssi().
+ */
+rssi_t rtx_getRssiPeak();
 
 /**
  * Filtered noise level of the receiver (AT1846S register 0x1B, low byte):

@@ -195,6 +195,12 @@ void *_sbrk_r(struct _reent *ptr, ptrdiff_t incr)
         // cause undefined behaviour. So when exceptions are disabled, a heap
         // overflow causes a reboot.
         errorLog("\n***Heap overflow\n");
+        #if defined(_ARCH_CORTEXM3)
+        {
+            miosix::FastInterruptDisableLock dLock;
+            IRQerrorLog("\r\n***Heap overflow\r\n");
+        }
+        #endif
         _exit(1);
         #else //__NO_EXCEPTIONS
         return reinterpret_cast<void*>(-1);

@@ -89,7 +89,11 @@ bool flash_eraseSector(const uint8_t secNum)
     // A sticky error flag from an earlier operation blocks the next one
     FLASH->SR = FLASH_SR_CLEAR;
 
-    FLASH->CR &= ~FLASH_CR_PSIZE;   // x8 parallelism, any supply voltage
+    // x32 parallelism: the MCU runs at 3.3 V (2.7-3.6 V needed), the 128 KiB
+    // erase takes ~1 s instead of ~2 s at x8, a second less of whole-CPU
+    // stall (2026-11-14). Programming stays x8 (any address alignment).
+    FLASH->CR &= ~FLASH_CR_PSIZE;
+    FLASH->CR |= FLASH_CR_PSIZE_1;
     FLASH->CR |= FLASH_CR_SER;      // Sector erase
     FLASH->CR &= ~FLASH_CR_SNB;
     FLASH->CR |= (secNum << 3);     // Sector number
@@ -98,7 +102,7 @@ bool flash_eraseSector(const uint8_t secNum)
     // Wait until erase ends
     while((FLASH->SR & FLASH_SR_BSY) != 0) ;
 
-    FLASH->CR &= ~FLASH_CR_SER;
+    FLASH->CR &= ~(FLASH_CR_SER | FLASH_CR_PSIZE);
 
     uint32_t err = FLASH->SR & FLASH_SR_ERRORS;
     FLASH->SR = FLASH_SR_CLEAR;

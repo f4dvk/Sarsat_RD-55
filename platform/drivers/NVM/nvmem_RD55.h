@@ -1,0 +1,69 @@
+/***************************************************************************
+ *   Baofeng RD-55 Pro: storage in the external SPI flash, see nvmem_RD55.c *
+ *                                                                         *
+ *   SPDX-License-Identifier: GPL-3.0-or-later                             *
+ ***************************************************************************/
+
+#ifndef NVMEM_RD55_H
+#define NVMEM_RD55_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* NVM area and partition (as for nvm_read / nvm_write / nvm_erase) holding the
+ * memory channels, and its size: 12 sectors of 4 KB */
+#define RD55_CH_NVM_AREA   0
+#define RD55_CH_NVM_PART   2
+#define RD55_CH_AREA_SIZE  0xC000u
+
+/* Memory channels the radio can hold (cps_io_RD55.c) */
+#define RD55_MAX_CHANNELS   200
+
+/* The last one, number 200, is the APRS channel: always there (144.800 MHz
+ * until another frequency is stored), its name is fixed, it cannot be deleted
+ * and the APRS frames are transmitted on it whatever the VFO or the memory
+ * channel in use. The others are the channels of the user, numbered from 1
+ * without holes. */
+#define RD55_APRS_POS       (RD55_MAX_CHANNELS - 1)
+#define RD55_USER_CHANNELS  (RD55_MAX_CHANNELS - 1)
+
+/* true when the flash was recognised and the storage may be written */
+bool rd55_nvmReady(void);
+
+/* Read-only access to the whole flash, for the factory calibration of the
+ * stock firmware (never written). 0 when read, -1 without the known flash. */
+#include <stddef.h>
+int rd55_flashRead(uint32_t address, void *data, size_t len);
+
+/* number of memory channels stored */
+#include <stdint.h>
+uint16_t cps_rd55_channelCount(void);
+
+/* transmit frequency of the APRS channel, Hz. From RAM: any thread. */
+uint32_t cps_rd55_aprsTxFreq(void);
+
+/* receive frequency of the APRS channel, Hz. From RAM: any thread. */
+uint32_t cps_rd55_aprsRxFreq(void);
+
+/* true on the receive frequency of the APRS channel: the only place where
+ * the background APRS decoder runs in FM, in VFO or on a memory channel */
+bool cps_rd55_isAprsFreq(uint32_t rxHz);
+
+/* position of the channel after (dir > 0) or before `pos` in the list, the
+ * APRS channel coming after the last one of the user; `pos` when none */
+uint16_t cps_rd55_step(uint16_t pos, int dir);
+
+/* position of the entry `idx` of the channel list, where the APRS channel
+ * directly follows the channels of the user; 0xFFFF past the end */
+uint16_t cps_rd55_listPos(uint16_t idx);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NVMEM_RD55_H */

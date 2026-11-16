@@ -352,7 +352,7 @@ public:
      * voice low-pass stays, it is the anti-alias filter of the ADC tap), or
      * back to the FM voice profile. Register 0x58, see setOpMode().
      *
-     * @param flat: true for the flat RX audio (APRS frequencies).
+     * @param flat: true for the flat RX audio (discriminator, W/N "DISC").
      */
     inline void setFmFlat(const bool flat)
     {

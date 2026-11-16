@@ -38,27 +38,34 @@ static void drawTopBar(const sarsat_report_t *rep, bool flash, const char *title
     if(flash)
     {
         point_t p0 = {0, 0};
-        gfx_drawRect(p0, CONFIG_SCREEN_WIDTH, layout.top_h, yellow_fab413, true);
+        gfx_drawRect(p0, SCREEN_W, layout.top_h, yellow_fab413, true);
     }
     else
-        th_hgrad(0, 0, CONFIG_SCREEN_WIDTH, layout.top_h, th_mix(th_bg, mc, 110), th_mix(th_bg, mc, 30));
-    th_hgrad(0, (int16_t) (layout.top_h - 1), CONFIG_SCREEN_WIDTH, 1, mc, th_mix(th_bg, mc, 60));
+        th_hgrad(0, 0, SCREEN_W, layout.top_h, th_mix(th_bg, mc, 110), th_mix(th_bg, mc, 30));
+    th_hgrad(0, (int16_t) (layout.top_h - 1), SCREEN_W, 1, mc, th_mix(th_bg, mc, 60));
 
     point_t tp = {layout.horizontal_pad, layout.top_pos.y};
     gfx_print(tp, layout.top_font, TEXT_ALIGN_LEFT, fg, "%s", title);
 
-    /* RSSI of the receiver, dBm, right aligned (x = right margin) */
+    /* RSSI of the receiver, dBm, right aligned (x = right margin), when it
+     * clears the title (narrower screen with Marg H) */
     rssi_t rssi = last_state.rssi;
-    point_t rp = {layout.horizontal_pad, layout.top_pos.y};
-    gfx_print(rp, FONT_SIZE_6PT, TEXT_ALIGN_RIGHT, flash ? color_black : color_white,
-              "%ddBm", (int) rssi);
+    char r[12];
+    snprintf(r, sizeof(r), "%ddBm", (int) rssi);
+    if(2 * layout.horizontal_pad + gfx_getTextWidth(layout.top_font, title) + 4 +
+       gfx_getTextWidth(FONT_SIZE_6PT, r) <= (uint16_t) SCREEN_W)
+    {
+        point_t rp = {layout.horizontal_pad, layout.top_pos.y};
+        gfx_print(rp, FONT_SIZE_6PT, TEXT_ALIGN_RIGHT, flash ? color_black : color_white,
+                  "%s", r);
+    }
 }
 
 static void drawHint(const char *hint)
 {
-    point_t hp = {0, CONFIG_SCREEN_HEIGHT - 2};
+    point_t hp = {0, SCREEN_H - 2};
     color_t mc = th_modeColor(DEC_SARSAT);
-    th_hgrad(0, CONFIG_SCREEN_HEIGHT - 11, CONFIG_SCREEN_WIDTH, 1, th_mix(th_bg, mc, 60), mc);
+    th_hgrad(0, SCREEN_H - 11, SCREEN_W, 1, th_mix(th_bg, mc, 60), mc);
     gfx_print(hp, FONT_SIZE_6PT, TEXT_ALIGN_CENTER, th_dim, "%s", hint);
 }
 
@@ -102,7 +109,7 @@ static void drawLevelView(const sarsat_report_t *rep)
     point_t bar = {layout.horizontal_pad + 22, y + 1};
     color_t fill = (l->verdict == SARSAT_LVL_OK) ? color_green :
                    (l->verdict == SARSAT_LVL_LOW) ? yellow_fab413 : color_red;
-    drawMeter(bar, CONFIG_SCREEN_WIDTH - bar.x - layout.horizontal_pad - 36, ROW_L - 3,
+    drawMeter(bar, SCREEN_W - bar.x - layout.horizontal_pad - 36, ROW_L - 3,
               l->rms, 4800, fill);
     gfx_print(p, FONT_SIZE_6PT, TEXT_ALIGN_RIGHT, color_white, "%u", l->rms);
     y += ROW_L;
@@ -111,7 +118,7 @@ static void drawLevelView(const sarsat_report_t *rep)
     p.y = y + ROW_L - 2;
     gfx_print(p, FONT_SIZE_6PT, TEXT_ALIGN_LEFT, color_white, "pk");
     bar.y = y + 1;
-    drawMeter(bar, CONFIG_SCREEN_WIDTH - bar.x - layout.horizontal_pad - 36, ROW_L - 3,
+    drawMeter(bar, SCREEN_W - bar.x - layout.horizontal_pad - 36, ROW_L - 3,
               l->peak, 32767, color_blue);
     gfx_print(p, FONT_SIZE_6PT, TEXT_ALIGN_RIGHT, color_white, "%u", l->peak);
     y += ROW_L + 2;
@@ -137,8 +144,8 @@ static void drawLevelView(const sarsat_report_t *rep)
     p.y = y + ROW_L;
     gfx_print(p, FONT_SIZE_8PT, TEXT_ALIGN_LEFT, yellow_fab413, "Gain %u/15",
               last_state.settings.sarsat_gain);
-    bar.x = CONFIG_SCREEN_WIDTH / 2 + 10; bar.y = y + 2;
-    drawMeter(bar, CONFIG_SCREEN_WIDTH - bar.x - layout.horizontal_pad, ROW_L - 3,
+    bar.x = SCREEN_W / 2 + 10; bar.y = y + 2;
+    drawMeter(bar, SCREEN_W - bar.x - layout.horizontal_pad, ROW_L - 3,
               last_state.settings.sarsat_gain, 15, yellow_fab413);
     y += ROW_L + 3;
 
@@ -167,7 +174,7 @@ static color_t lineColor(const char *s, uint8_t idx)
 static void drawTextView(const sarsat_report_t *rep, ui_state_t *ui_state)
 {
     const uint16_t body_top = layout.top_h + 2;
-    const uint16_t body_h   = CONFIG_SCREEN_HEIGHT - 12 - body_top;
+    const uint16_t body_h   = SCREEN_H - 12 - body_top;
     const uint8_t  rows     = (uint8_t) (body_h / ROW_H);
 
     if(rep->nLines == 0)
@@ -185,7 +192,7 @@ static void drawTextView(const sarsat_report_t *rep, ui_state_t *ui_state)
         point_t bar = {layout.horizontal_pad + 30, p.y - ROW_H + 2};
         gfx_print((point_t){layout.horizontal_pad, p.y}, FONT_SIZE_6PT, TEXT_ALIGN_LEFT,
                   th_dim, "rms");
-        drawMeter(bar, CONFIG_SCREEN_WIDTH - bar.x - layout.horizontal_pad, ROW_H - 2,
+        drawMeter(bar, SCREEN_W - bar.x - layout.horizontal_pad, ROW_H - 2,
                   rep->level.rms, 4800,
                   (rep->level.verdict == SARSAT_LVL_OK) ? color_green : yellow_fab413);
         if(rep->nBchFail > 0 || rep->nNoSync > 0)
@@ -196,7 +203,7 @@ static void drawTextView(const sarsat_report_t *rep, ui_state_t *ui_state)
                       (unsigned long) (rep->nNoSync + rep->nBchFail),
                       (unsigned long) rep->nNoSync, (unsigned long) rep->nBchFail);
         }
-        drawHint("5:niveau   EXIT:quitter");
+        drawHint("5:niveau #:freq EXIT");
         return;
     }
 
@@ -219,18 +226,20 @@ static void drawTextView(const sarsat_report_t *rep, ui_state_t *ui_state)
     if(rep->nLines > rows)
     {
         uint16_t track_h = body_h - 2;
-        point_t tr = {CONFIG_SCREEN_WIDTH - 3, body_top};
+        point_t tr = {SCREEN_W - 3, body_top};
         gfx_drawRect(tr, 2, track_h, color_dkgrey, true);
         uint16_t th = track_h * rows / rep->nLines;
         if(th < 4) th = 4;
         uint16_t ty = body_top + (track_h - th) * ui_state->sarsat_scroll / max_scroll;
-        point_t th_p = {CONFIG_SCREEN_WIDTH - 3, ty};
+        point_t th_p = {SCREEN_W - 3, ty};
         gfx_drawRect(th_p, 2, th, color_white, true);
     }
 
     char hint[48];
-    sniprintf(hint, sizeof(hint), "#%lu %s %u-%u/%u   5:niveau  EXIT",
-              (unsigned long) rep->nDecoded, rep->repeat ? "rep." : "",
+    char lv[10] = "";
+    if(rep->rssi != 0) sniprintf(lv, sizeof(lv), "%ddBm ", (int) rep->rssi);   /* level of the decoded burst */
+    sniprintf(hint, sizeof(hint), "#%lu %s%s%u-%u/%u 5:niv EXIT",
+              (unsigned long) rep->nDecoded, rep->repeat ? "rep. " : "", lv,
               ui_state->sarsat_scroll + 1,
               (ui_state->sarsat_scroll + rows > rep->nLines) ? rep->nLines
                                                              : ui_state->sarsat_scroll + rows,
@@ -257,18 +266,41 @@ void _ui_drawSarsat(ui_state_t *ui_state)
     bool flash = (now < ui_state->sarsat_flash_until);
 
     gfx_clearScreen();
-    drawTopBar(&rep, flash, "SARSAT 406");
+
+    /* frequency entry (#): the digits typed, dashes for the rest */
+    if(ui_state->dec_fin)
+    {
+        char d[6], ent[16];
+        for(uint8_t i = 0; i < 6; i++)
+            d[i] = (i < ui_state->v6_ndigits) ? (char) ('0' + ui_state->v6_digits[i]) : '-';
+        sniprintf(ent, sizeof(ent), "FREQ %c%c%c.%c%c%c", d[0], d[1], d[2], d[3], d[4], d[5]);
+        drawTopBar(&rep, false, ent);
+        point_t p = {0, SCREEN_H / 2};
+        gfx_print(p, FONT_SIZE_8PT, TEXT_ALIGN_CENTER, color_white, "Frequence MHz.kHz");
+        p.y += ROW_H + 4;
+        gfx_print(p, FONT_SIZE_6PT, TEXT_ALIGN_CENTER, th_dim, "400.000 - 480.000");
+        drawHint("0-9  MENU:valider  EXIT");
+        return;
+    }
+
+    /* the title tells the frequency when it is not the usual 406.025 */
+    char title[16] = "SARSAT 406";
+    uint32_t khz = (uint32_t) (last_state.channel.rx_frequency / 1000);
+    if(khz != 406025)
+        sniprintf(title, sizeof(title), "SAR %lu.%03lu", (unsigned long) (khz / 1000),
+                  (unsigned long) (khz % 1000));
+    drawTopBar(&rep, flash, title);
 
     if(rep.noMemory)
     {
-        point_t p = {0, CONFIG_SCREEN_HEIGHT / 2};
+        point_t p = {0, SCREEN_H / 2};
         gfx_print(p, FONT_SIZE_8PT, TEXT_ALIGN_CENTER, color_red, "Memoire insuffisante");
         drawHint("EXIT:quitter");
         return;
     }
     if(!rep.active)
     {
-        point_t p = {0, CONFIG_SCREEN_HEIGHT / 2};
+        point_t p = {0, SCREEN_H / 2};
         gfx_print(p, FONT_SIZE_8PT, TEXT_ALIGN_CENTER, yellow_fab413, "Demarrage capture...");
         drawHint("EXIT:quitter");
         return;
@@ -284,7 +316,7 @@ void _ui_drawSarsatNoUhf(void)
 {
     gfx_clearScreen();
     point_t p0 = {0, 0};
-    gfx_drawRect(p0, CONFIG_SCREEN_WIDTH, layout.top_h, color_dkgrey, true);
+    gfx_drawRect(p0, SCREEN_W, layout.top_h, color_dkgrey, true);
     point_t tp = {layout.horizontal_pad, layout.top_pos.y};
     gfx_print(tp, layout.top_font, TEXT_ALIGN_LEFT, yellow_fab413, "SARSAT 406");
 

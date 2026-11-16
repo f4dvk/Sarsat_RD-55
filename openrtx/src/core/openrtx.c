@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include "core/crumbs.h"
 #include "interfaces/platform.h"
 #include "interfaces/keyboard.h"
 #include "interfaces/display.h"
@@ -26,6 +27,7 @@ void openrtx_init()
     state.devStatus = STARTUP;
 
     platform_init();    // Initialize low-level platform drivers
+    crumbs_init();      // Freeze record of the previous run, if any
     state_init();       // Initialize radio state
 
     gfx_init();         // Initialize display and graphics driver
@@ -73,6 +75,7 @@ void *openrtx_run(void *arg)
     main_thread(NULL);
 
     // Device thread terminated, complete shutdown sequence
+    crumbs_stop();
     state_terminate();
     platform_terminate();
 

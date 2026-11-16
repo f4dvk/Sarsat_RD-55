@@ -279,6 +279,11 @@ private:
         cmd[1] = addr;
         cmd[2] = 0x00;
 
+        // NOTE: on the DM-1701 the first data byte of a read is unreliable
+        // for the configuration registers (2026-11-13 trace: 0xF0 read as
+        // 0x70, 0x21 as 0x00, a 1 us pause after the address changed
+        // nothing), the following bytes of a burst are right. Do not
+        // read-modify-write them with this function (see dmr_rx.c cfgRead()).
         ScopedChipSelect cs(uSpi, uCs);
         spi_transfer(uSpi, cmd, ret, 3);
 

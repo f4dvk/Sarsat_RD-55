@@ -27,7 +27,11 @@ static const uint32_t VOICE_PROMPTS_DATA_VERSION = 0x1000; // v1000 OpenRTX
 #define VOICE_PROMPTS_TOC_SIZE 350
 #define CODEC2_HEADER_SIZE 7
 #define VP_SEQUENCE_BUF_SIZE 128
+#ifdef PLATFORM_RD55
+#define BEEP_SEQ_BUF_SIZE 32        /* RD-55: RAM is short, the series are a few notes */
+#else
 #define BEEP_SEQ_BUF_SIZE 256
+#endif
 
 typedef struct {
     uint32_t magic;
@@ -75,7 +79,13 @@ static vpSequence_t vpCurrentSequence = {
     .c2DataLength = 0,
 };
 
+#define VP_TOC_BYTES (VOICE_PROMPTS_TOC_SIZE * sizeof(uint32_t))
+#if defined(PLATFORM_RD55) && !defined(VP_USE_FILESYSTEM)
+/* RD-55: the table is read where it is in flash, no 1.4 KB copy in RAM */
+static const uint32_t *tableOfContents = NULL;
+#else
 static uint32_t tableOfContents[VOICE_PROMPTS_TOC_SIZE];
+#endif
 static bool vpDataLoaded = false;
 static bool voicePromptActive = false;
 
@@ -118,14 +128,18 @@ static void loadVpHeader(vpHeader_t *header)
 static void loadVpToC()
 {
 #ifdef VP_USE_FILESYSTEM
-    fread(&tableOfContents, sizeof(tableOfContents), 1, vpFile);
+    fread(&tableOfContents, VP_TOC_BYTES, 1, vpFile);
     size_t vpDataOffset = ftell(vpFile);
 
-    if (vpDataOffset == (sizeof(vpHeader_t) + sizeof(tableOfContents)))
+    if (vpDataOffset == (sizeof(vpHeader_t) + VP_TOC_BYTES))
         vpDataLoaded = true;
 #else
     uint8_t *tocPtr = vpData + sizeof(vpHeader_t);
-    memcpy(&tableOfContents, tocPtr, sizeof(tableOfContents));
+#ifdef PLATFORM_RD55
+    tableOfContents = (const uint32_t *) tocPtr;
+#else
+    memcpy(&tableOfContents, tocPtr, VP_TOC_BYTES);
+#endif
     vpDataLoaded = true;
 #endif
 }
@@ -146,13 +160,13 @@ static void fetchCodec2Data(uint8_t *data, const size_t offset)
     if (vpFile == NULL)
         return;
 
-    size_t start = sizeof(vpHeader_t) + sizeof(tableOfContents)
+    size_t start = sizeof(vpHeader_t) + VP_TOC_BYTES
                  + CODEC2_HEADER_SIZE;
 
     fseek(vpFile, start + offset, SEEK_SET);
     fread(data, 8, 1, vpFile);
 #else
-    uint8_t *dataPtr = vpData + sizeof(vpHeader_t) + sizeof(tableOfContents)
+    uint8_t *dataPtr = vpData + sizeof(vpHeader_t) + VP_TOC_BYTES
                      + CODEC2_HEADER_SIZE;
 
     if ((dataPtr + 8) >= &_vpdata_end) {

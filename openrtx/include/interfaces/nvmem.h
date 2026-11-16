@@ -198,6 +198,24 @@ int nvm_writeSettings(const settings_t *settings);
  */
 int nvm_writeSettingsAndVfo(const settings_t *settings, const channel_t *vfo);
 
+/**
+ * VFO A / B: read the VFO not shown, saved with the settings and the shown
+ * VFO by nvm_writeSettingsAndVfos(). Platforms without it return -1 (the
+ * other VFO starts as a copy of the shown one) and save only the shown VFO.
+ *
+ * @param vfo: pointer to the data structure to be filled.
+ * @return 0 on success, -1 on failure.
+ */
+int nvm_readVfoOther(vfoMem_t *vfo);
+
+/**
+ * Write settings, the VFO shown and the other VFO of the A / B pair.
+ *
+ * @return 0 on success, -1 on failure.
+ */
+int nvm_writeSettingsAndVfos(const settings_t *settings, const channel_t *vfo,
+                             const vfoMem_t *other);
+
 #ifdef __cplusplus
 }
 #endif
