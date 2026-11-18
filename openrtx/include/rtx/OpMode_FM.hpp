@@ -116,6 +116,12 @@ private:
     bool startAprsCal(rtxStatus_t *const status, bool key);
     bool startPttTone(rtxStatus_t *const status);
     void endPttTone(rtxStatus_t *const status, bool backToMic);
+#ifdef PLATFORM_RD55
+    // SSTV picture (rtx/sstvsend.h), on the audio path of the beacon
+    bool startSstvTx(rtxStatus_t *const status);
+    void stepSstvTx(rtxStatus_t *const status);
+    void endSstvTx(rtxStatus_t *const status, uint8_t result);
+#endif
 
     bool             aprsTxOn;   ///< A beacon is on the air
     uint8_t          aprsTxTail; ///< Blocks left to play after the frame

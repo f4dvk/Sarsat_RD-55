@@ -34,6 +34,8 @@ static volatile uint8_t  idleHalf = 1;       // half that may be filled
 static Thread           *waiting  = 0;
 static volatile uint16_t level    = 8;       // Q8: 256 = 16 bit sample >> 4
 static const int32_t     DAC_MID  = 512;
+static volatile uint32_t ticks    = 0;       // samples played since the start
+static volatile uint32_t halves   = 0;       // halves played since the start
 
 static void IRQstopPlaying()
 {
@@ -52,6 +54,7 @@ void __attribute__((used)) rd55DacTick()
     if(s >  (DAC_MID - 1)) s =  DAC_MID - 1;
     if(s < -DAC_MID)       s = -DAC_MID;
     DAC->DHR12R1 = (uint32_t) (DAC_MID + s);
+    ticks++;
 
     bool syncPoint = false;
     if(circ && (pos == bufSize / 2))
@@ -68,6 +71,7 @@ void __attribute__((used)) rd55DacTick()
     }
 
     if(!syncPoint) return;
+    halves++;
 
     if(stopReq)
     {
@@ -92,6 +96,21 @@ void __attribute__((naked, used)) TIM3_IRQHandler()
 extern "C" void rd55dac_setLevel(uint16_t q8)
 {
     level = (q8 > 256) ? 256 : q8;
+}
+
+/*
+ * Where the stream is: halves played since the start (a long transmission
+ * keeps its audio in step with it, see the SSTV picture in OpMode_FM.cpp) and
+ * samples played.
+ */
+extern "C" uint32_t rd55dac_halves()
+{
+    return halves;
+}
+
+extern "C" uint32_t rd55dac_ticks()
+{
+    return ticks;
 }
 
 extern "C" void rd55dac_init()
@@ -129,6 +148,8 @@ static int rd55dac_start(const uint8_t instance, const void *config,
         idleHalf = 1;
         stopReq  = false;
         waiting  = 0;
+        ticks    = 0;
+        halves   = 0;
         c->running = 1;
         c->priv    = NULL;
     }

@@ -63,6 +63,12 @@ void aa_textC(aaFontId_t id, int16_t xc, int16_t y, color_t c, const char *s);
 void aa_bitmap(int16_t x, int16_t y, uint8_t w, uint8_t h, const uint8_t *bits,
                color_t c, uint8_t k);
 
+/* Text drawn somewhere else than on the screen (the SSTV picture): coverage
+ * 0..15 of one row of a string, row 0 = top of the line, pen at x. Only the
+ * points of the string are written, alpha[] has w entries. */
+void aa_rowAlpha(aaFontId_t id, const char *s, int16_t x, int16_t row,
+                 uint8_t *alpha, uint16_t w);
+
 #ifdef __cplusplus
 }
 #endif

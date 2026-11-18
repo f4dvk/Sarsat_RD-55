@@ -15,6 +15,10 @@
 #define W0 0x1C0000
 #define W1 0x1D0000
 #define EE1 0x1C4000
+#define I0 0x1D0000         /* picture area */
+#define I1 0x1FE000
+#define OUTSIDE(a) ((((a) < W0) || ((a) >= W1)) && (!imgAllowed || ((a) < I0) || ((a) >= I1)))
+static int imgAllowed = 0;  /* the picture tests: writes in the picture area are expected */
 static uint8_t mem[FSZ], orig[FSZ];
 static uint8_t jedec[3] = {0xC4, 0x60, 0x15};
 static int cs = 1, wren = 0, nbyte = 0, cmd = 0, bad = 0;
@@ -71,7 +75,7 @@ uint8_t spiBitbang_sendRecv(const void *priv, uint8_t d)
             if(n <= 3) { addr = (n==1) ? ((uint32_t)d<<16) : addr | ((uint32_t)d << (8*(3-n))); }
             else if(wren)
             {
-                if((addr < W0) || (addr >= W1)) nout++;
+                if(OUTSIDE(addr)) nout++;
                 cutCheck();
                 mem[addr % FSZ] &= d; nprog++;
                 addr = (addr & ~0xFFu) | ((addr + 1) & 0xFF);
@@ -82,7 +86,7 @@ uint8_t spiBitbang_sendRecv(const void *priv, uint8_t d)
             if((n == 3) && wren)
             {
                 uint32_t s = addr & ~0xFFFu;
-                if((s < W0) || (s >= W1)) nout++;
+                if(OUTSIDE(s)) nout++;
                 if(cut == 1)        /* cut during the erase: sector half erased */
                     for(int i = 0; i < 4096; i++) if(rnd() & 1) mem[(s + i) % FSZ] = 0xFF;
                 cutCheck();
@@ -98,6 +102,13 @@ static int outside(void)
     return memcmp(mem, orig, W0) || memcmp(mem + W1, orig + W1, FSZ - W1);
 }
 
+/* the same, the picture area left out */
+static int outsideImg(void)
+{
+    return memcmp(mem, orig, W0) || memcmp(mem + W1, orig + W1, I0 - W1) ||
+           memcmp(mem + I1, orig + I1, FSZ - I1);
+}
+
 static int fails = 0;
 
 /* stand-in for core/cps.c */
@@ -108,6 +119,68 @@ channel_t cps_getDefaultChannel()
     return c;
 }
 #define CHECK(c, msg) do { if(!(c)) { printf("ECHEC: %s\n", msg); fails++; } else printf("ok: %s\n", msg); } while(0)
+
+/* N: picture area */
+static void imageTests(void)
+{
+    static uint8_t pic[20000], back[20000];
+    for(size_t i = 0; i < sizeof(pic); i++) pic[i] = (uint8_t) (i * 37 + (i >> 8));
+    unsigned long p0, e0;
+
+    /* factory image: nothing written before a picture is stored */
+    memcpy(mem, orig, FSZ); nvm_terminate(); nvm_init();
+    static uint8_t win[W1 - W0]; memcpy(win, mem + W0, sizeof(win));    /* as the start leaves it */
+    p0 = nprog; e0 = nerase;
+    CHECK(rd55_imgWrite(0, pic, 64) < 0 && nprog == p0, "N ecriture sans ouverture: refusee");
+    CHECK(rd55_imgBegin(RD55_IMG_SIZE + 1) < 0 && rd55_imgBegin(0) < 0 && nerase == e0, "N taille hors zone: refusee");
+    CHECK(rd55_imgRead(RD55_IMG_SIZE - 8, back, 16) < 0, "N lecture au-dela de la zone: refusee");
+    CHECK(!outside(), "N rien modifie jusque-la");
+
+    imgAllowed = 1;
+    CHECK(rd55_imgBegin(sizeof(pic)) == 0, "N zone vierge d'usine: prise, effacee pour l'image");
+    int w = 0;
+    for(size_t o = 0; o < sizeof(pic); o += 256)
+        w |= rd55_imgWrite((uint32_t) o, pic + o, (sizeof(pic) - o > 256) ? 256 : sizeof(pic) - o);
+    CHECK(w == 0, "N image ecrite et relue bloc par bloc");
+    CHECK(rd55_imgWrite(sizeof(pic) - 4, pic, 8) < 0, "N ecriture depassant la taille ouverte: refusee");
+    CHECK(rd55_imgWrite(RD55_IMG_SIZE - 4, pic, 8) < 0, "N ecriture depassant la zone: refusee");
+    CHECK(!memcmp(mem + W0, win, sizeof(win)), "N fenetre des reglages et canaux intacte");
+    nvm_terminate(); nvm_init();
+    CHECK(rd55_imgRead(0, back, sizeof(back)) == 0 && !memcmp(pic, back, sizeof(pic)), "N image relue identique apres redemarrage");
+    CHECK(nout == 0 && !outsideImg(), "N rien hors des deux zones autorisees");
+
+    /* a second, shorter picture over the first one */
+    CHECK(rd55_imgBegin(5000) == 0 && rd55_imgWrite(0, pic + 100, 5000) == 0 &&
+          rd55_imgRead(0, back, 5000) == 0 && !memcmp(pic + 100, back, 5000), "N seconde image ecrite par-dessus la premiere");
+    CHECK(nout == 0 && !outsideImg(), "N rien hors des deux zones autorisees");
+
+    /* the whole area */
+    int r = rd55_imgBegin(RD55_IMG_SIZE);
+    for(uint32_t o = 0; (r == 0) && (o < RD55_IMG_SIZE); o += sizeof(pic))
+        r = rd55_imgWrite(o, pic, (RD55_IMG_SIZE - o > sizeof(pic)) ? sizeof(pic) : RD55_IMG_SIZE - o);
+    CHECK(r == 0 && nout == 0 && !outsideImg(), "N image de la taille maximale: tient dans la zone");
+    nvm_terminate(); nvm_init();
+    CHECK(rd55_imgBegin(100) == 0, "N zone deja prise: reutilisable apres redemarrage");
+
+    /* area holding foreign data: never touched */
+    memcpy(mem, orig, FSZ);
+    for(int i = 0; i < 300; i++) mem[I0 + 0x9000 + i] = (uint8_t) (i * 11 + 3);
+    static uint8_t snap[I1 - I0]; memcpy(snap, mem + I0, sizeof(snap));
+    nvm_terminate(); nvm_init();
+    p0 = nprog; e0 = nerase;
+    CHECK(rd55_imgBegin(sizeof(pic)) < 0 && rd55_imgWrite(0, pic, 64) < 0, "N zone occupee par des donnees inconnues: refusee");
+    CHECK(nprog == p0 && nerase == e0 && !memcmp(snap, mem + I0, sizeof(snap)), "N zone laissee intacte");
+
+    /* another flash chip */
+    memcpy(mem, orig, FSZ); jedec[0] = 0xEF;
+    nvm_terminate(); nvm_init();
+    p0 = nprog; e0 = nerase;
+    CHECK(rd55_imgBegin(100) < 0 && rd55_imgRead(0, back, 16) < 0 && nprog == p0 && nerase == e0 &&
+          !memcmp(mem, orig, FSZ), "N puce flash non reconnue: ni lecture ni ecriture");
+    jedec[0] = 0xC4;
+    imgAllowed = 0;
+    nvm_terminate();
+}
 
 /* ------------------------------------------------------------ channels -- */
 
@@ -427,6 +500,7 @@ int main(int argc, char **argv)
     CHECK(nout == 0 && !outside(), "E rien hors fenetre");
 
     fails += channelTests();
+    imageTests();
 
     printf("%s (%d echec)\n", fails ? "ECHEC" : "TOUT EST CORRECT", fails);
     return fails != 0;

@@ -51,6 +51,10 @@ jobs:
         run: make -f Makefile.ais && ./test_ais
       - name: DSC / ATIS
         run: make -f Makefile.dsc && ./test_dsc
+      - name: SSTV transmitter, its picture and the Bluetooth transfer
+        run: make -C ../sstv_tx test
+      - name: JPEG decoder against PIL
+        run: python3 -m pip install --quiet --break-system-packages pillow numpy && make -C ../jpgd test
       # these need files that are not in the repository (WAV recordings, dump
       # of the radio's external flash): built only
       - name: Decoder bench, SARSAT engine and settings storage (build only)

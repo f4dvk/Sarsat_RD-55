@@ -4,6 +4,7 @@
  *   SPDX-License-Identifier: GPL-3.0-or-later                             *
  ***************************************************************************/
 
+#include "drivers/BT/bt_RD55.h"
 #include <interfaces/audio.h>
 #include <interfaces/platform.h>
 #include <interfaces/nvmem.h>
@@ -125,6 +126,8 @@ int8_t platform_getChSelector()
 
 bool platform_getPttStatus()
 {
+    // the Bluetooth probe uses this line as the serial input of the K plug
+    if(rd55bt_probeBaud() != 0) return false;
     return (gpio_readPin(PTT_SW) == 0) ? true : false;
 }
 

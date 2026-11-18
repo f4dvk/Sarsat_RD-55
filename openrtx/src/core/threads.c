@@ -5,6 +5,9 @@
  */
 
 #ifdef PLATFORM_RD55
+#if defined(PLATFORM_RD55)
+#include "drivers/BT/bt_RD55.h"
+#endif
 #include "drivers/NVM/nvmem_RD55.h"
 #endif
 #include "hwconfig.h"
@@ -371,6 +374,11 @@ void *main_thread(void *arg)
         // Run GPS task
         #if defined(CONFIG_GPS)
         gps_task(gps);
+        #endif
+
+        #if defined(PLATFORM_RD55)
+        // Bluetooth link: picture transfer
+        rd55bt_task();
         #endif
 
         // Run state update task

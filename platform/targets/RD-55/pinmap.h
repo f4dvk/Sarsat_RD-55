@@ -65,6 +65,8 @@
 #define GPS_TX         GPIOA, 2      /* USART2, 9600 baud */
 #define GPS_RX         GPIOA, 3
 #define BT_PWR         GPIOB, 7      /* probable */
+#define BT_TX          GPIOB, 10     /* USART3, 19200 baud in the stock firmware */
+#define BT_RX          GPIOB, 11
 #define FM_RADIO_EN    GPIOB, 14     /* broadcast FM receiver */
 
 #endif /* PINMAP_H */

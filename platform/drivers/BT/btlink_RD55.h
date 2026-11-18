@@ -1,0 +1,66 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * Picture transfer over the Bluetooth link of the RD-55 Pro: the protocol.
+ *
+ * The module is a transparent serial bridge (BLE service FFE0, characteristic
+ * FFE1): what the phone writes comes out on the serial port, what the radio
+ * sends is notified to the phone. Writes of 240 bytes or more are lost by the
+ * module, so a frame is at most 198 bytes and goes in one write.
+ *
+ * Frame, both ways:   A5  type  seq  len  payload[len]  crc_hi  crc_lo
+ * crc = CRC-16/CCITT (XMODEM: polynomial 0x1021, start 0) of type, seq, len and payload. The radio
+ * answers every valid frame with type | 0x80 and the same seq; a frame with a
+ * wrong checksum is dropped without an answer, the phone sends it again.
+ * Numbers are little endian.
+ *
+ *   01 HELLO   -                    -> version(1) maxData(1) room(4) stored(1) format(1) len(4)
+ *   02 BEGIN   format(1) len(4) crc(2)        -> status(1)
+ *   03 DATA    offset(4) data[1..192]         -> status(1) next(4)
+ *   04 END     -                              -> status(1)
+ *   05 ABORT   -                              -> status(1)
+ *
+ * BEGIN erases the room for the picture (some seconds for a large one) and
+ * answers when it is done. DATA must come in rising order: `next` is the
+ * offset the radio expects, a block already written is acknowledged again, so
+ * a lost answer costs nothing. END checks the whole picture against the crc of
+ * BEGIN (see sstv_image_RD55.h for that checksum) and only then makes it the
+ * picture of the SSTV transmission.
+ */
+#ifndef BTLINK_RD55_H
+#define BTLINK_RD55_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define BTLINK_SOF      0xA5
+#define BTLINK_MAX_DATA 192
+
+enum btlinkType   { BTL_HELLO = 1, BTL_BEGIN, BTL_DATA, BTL_END, BTL_ABORT };
+enum btlinkStatus { BTL_OK = 0, BTL_REFUSED, BTL_FLASH, BTL_CHECKSUM, BTL_BADREQ, BTL_BUSY };
+
+/* Bytes from the module, with the time in ms (a frame left unfinished for
+ * half a second is forgotten). Answers go out through rd55bt_write(). */
+void btlink_rx(const uint8_t *data, size_t len, uint32_t nowMs);
+
+/* Transfer in progress: bytes received and expected; false when none. */
+bool btlink_progress(uint32_t *done, uint32_t *total);
+
+/* True once after each picture stored (the link is then switched off), and
+ * the time in ms of the last valid frame, 0 when none yet. */
+bool     btlink_takeDone(void);
+uint32_t btlink_lastFrame(void);
+
+/* Pictures received and stored since power on. */
+uint16_t btlink_count(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BTLINK_RD55_H */

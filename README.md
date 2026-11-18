@@ -9,8 +9,33 @@
 > FM, tous les décodeurs, réglages et canaux mémoire conservés dans la flash
 > externe (200 canaux créés depuis le poste, le n° 200 étant le canal APRS),
 > émission au micro avec trois puissances, CTCSS et DCS dans les deux sens,
-> 1750 Hz, émission APRS sur le canal 200 avec écoute préalable.
+> 1750 Hz, émission APRS sur le canal 200 avec écoute préalable, GPS et
+> SmartBeaconing, **émission SSTV** (Scottie 1, Martin 1, PD90, PD120) d'un
+> logo ou d'une **photo reçue par Bluetooth**.
 > Pas de DMR sur ce poste.
+>
+> **SSTV** (Modes → SSTV) : `Send` choisit le mode et émet sur la fréquence
+> affichée, avec l'aperçu de l'image à l'écran ; `View` montre l'image ; `Band`
+> met ou non le bandeau avec l'indicatif (`Call`) ; `Image` dit ce qui est en
+> mémoire (logo du firmware, logo ou photo en flash externe) et y remet le
+> logo ; `BT` ouvre la réception d'une image par Bluetooth, et se coupe après
+> le transfert ou cinq minutes sans activité.
+> - Photo : JPEG de base (non progressif) jusqu'à 640×496, émis en pleine
+>   définition en PD120 et réduit de moitié dans les autres modes ; 180 Ko au
+>   plus. Décodeur : `platform/drivers/SSTV/jpgd.c`.
+> - Envoi depuis un PC : `python3 tools/rd55_btsend.py photo.jpg` (paquet
+>   Python `bleak`). Le protocole est décrit dans
+>   `platform/drivers/BT/btlink_RD55.h` ; environ 1,4 Ko/s.
+> - Logo : `tools/sstv_logo.py` (table du firmware, ou `--bin` pour l'envoyer).
+> - **Module Bluetooth** : pont série BLE « WX_UART2BLE » (service FFE0,
+>   caractéristique FFE1) sur USART3, alimenté par PB7. Ce firmware le pilote
+>   à **115200 bauds** ; le module sort d'usine à 19200. Le réglage se fait une
+>   fois par Service → BTprobe (module relié au câble de programmation, PTT
+>   inactif pendant ce temps), module non connecté : `at+baud=115200`. Pour
+>   revenir au firmware d'origine : BTprobe sur 115200, puis `at+baud=19200`.
+> - Tests sur PC : `tests/sstv_tx` (générateur, image, protocole Bluetooth),
+>   `tests/jpgd` (décodeur JPEG contre celui de PIL), et l'audio produit se
+>   décode avec `tests/decoders/test_dec sstv fichier.wav`.
 >
 > - Construction : `./build.sh rd55` → `release/sarsat_rd55.dat`
 > - Flash : mode bootloader (PTT + les deux touches latérales à l'allumage),
@@ -19,8 +44,10 @@
 >   `platform/drivers/*/*RD55*`.
 > - Test sur PC du stockage en flash externe (modèle de flash SPI, coupures
 >   d'alimentation simulées) : `tests/rd55_nvm`.
-> - La flash externe n'est écrite que dans la fenêtre 0x1C0000–0x1CFFFF ;
->   l'étalonnage d'usine (0xC000–0xC4FF) est seulement lu.
+> - La flash externe n'est écrite que dans la fenêtre 0x1C0000–0x1CFFFF
+>   (réglages, canaux) et dans la zone image 0x1D0000–0x1FDFFF, prise seulement
+>   si elle est vierge ; 0x190000–0x1BFFFF reste libre ; l'étalonnage d'usine
+>   (0xC000–0xC4FF) est seulement lu.
 
 ## Sarsat_DM-1701
 

@@ -22,6 +22,9 @@
 #include "core/gps.h"
 #ifdef PLATFORM_RD55
 #include "drivers/NVM/nvmem_RD55.h"
+#include "drivers/SSTV/sstv_image_RD55.h"
+#include "protocols/DECODERS/sstv_tx.h"
+#include "rtx/sstvsend.h"
 #endif
 #include <stdlib.h>
 #include <string.h>
@@ -283,6 +286,232 @@ extern "C" uint16_t aprstx_count(void)
 {
     return aprsTxCount;
 }
+
+#ifdef PLATFORM_RD55
+/*
+ * SSTV picture transmission (rtx/sstvsend.h). It borrows the transmit side of
+ * the APRS beacon (buffer, MCU -> RTX path, stream) and goes out like the
+ * 1750 Hz key: on the frequency in use, with its power and its tone, at the
+ * fixed deviation of the key. 32 kHz divides the 128 MHz of the timer
+ * exactly: the lines keep their length, the picture does not lean.
+ */
+static const uint32_t  SSTV_RATE   = 32000;
+static const long long SSTV_MAX_MS = 150000;    // PD120 lasts 127 s: safety stop
+// Blocks of 75 ms: the thread has one block of time to make the next one,
+// which now and then means decoding a strip of a JPEG picture read from the
+// external flash. Longer blocks would not leave room for that picture: block
+// buffer, working rows and JPEG strip share the 32 KB of the decoder arena.
+static const size_t    SSTV_HALF    = 2400;
+static const long long SSTV_HALF_MS = 75;
+static volatile uint16_t sstvLate = 0;          // blocks made too late
+static long long        sstvStepT = 0;
+// The audio is kept in step with the stream: block n goes in the half that
+// plays n-th, whatever the number of times the thread came by. Counting the
+// calls instead let the picture run ahead of the stream now and then (lines
+// too short, LibreSDR 2026-11-17, once the screen was off).
+static uint32_t         sstvMade  = 0;          // blocks made
+static volatile uint16_t sstvEarly = 0;         // calls with nothing to make
+static volatile int16_t  sstvLost  = 0;         // ms the stream fell behind the clock
+extern "C" uint32_t rd55dac_halves();
+extern "C" uint32_t rd55dac_ticks();
+
+static volatile bool    sstvReq   = false;
+static volatile bool    sstvStop  = false;
+static volatile uint8_t sstvMode  = 0;
+static volatile uint8_t sstvState = SSTVSEND_IDLE;
+static volatile uint8_t sstvPct   = 0;
+static bool             sstvOn    = false;      // the transmission is a picture
+static sstv_tx_t       *sstv      = NULL;       // with its working rows behind
+static freq_t           sstvFreq  = 0;
+
+extern "C" void sstvsend_request(uint8_t mode)
+{
+    sstvMode = (mode < SSTV_MODE_N) ? mode : 0;
+    sstvStop = false;
+    sstvPct  = 0;
+    sstvReq  = true;
+}
+
+extern "C" void sstvsend_stop(void)
+{
+    sstvReq  = false;
+    sstvStop = true;
+}
+
+extern "C" uint8_t sstvsend_state(void)
+{
+    return sstvState;
+}
+
+extern "C" uint8_t sstvsend_percent(void)
+{
+    return sstvPct;
+}
+
+extern "C" uint16_t sstvsend_late(void)
+{
+    return sstvLate;
+}
+
+extern "C" uint16_t sstvsend_early(void)
+{
+    return sstvEarly;
+}
+
+extern "C" int16_t sstvsend_lostMs(void)
+{
+    return sstvLost;
+}
+
+bool OpMode_FM::startSstvTx(rtxStatus_t *const status)
+{
+    if(!openAprsTx(status)) return false;
+
+    // a longer buffer than the one of the beacon
+    dec_free(aprsTxBuf);
+    aprsTxBuf = (stream_sample_t *) dec_alloc(2 * SSTV_HALF * sizeof(stream_sample_t));
+    // with the memory a JPEG picture needs; without it when it does not fit
+    // (the logo of the firmware goes out instead)
+    size_t imgMem = SSTVIMG_MEM_TX;
+    sstv = (aprsTxBuf == NULL) ? NULL
+         : (sstv_tx_t *) dec_alloc(sizeof(sstv_tx_t) + SSTV_WORK_BYTES + imgMem);
+    if((sstv == NULL) && (aprsTxBuf != NULL))
+    {
+        imgMem = 0;
+        sstv   = (sstv_tx_t *) dec_alloc(sizeof(sstv_tx_t) + SSTV_WORK_BYTES);
+    }
+    if(sstv == NULL)
+    {
+        audioPath_release(aprsTxPath);
+        aprsTxPath = -1;
+        dec_free(aprsTxBuf);
+        aprsTxBuf = NULL;
+        enterRx   = true;
+        status->opStatus = OFF;
+        return false;
+    }
+
+    uint8_t *work = (uint8_t *) (sstv + 1);
+    uint16_t picW = SSTV_W, picH = SSTV_H;
+    sstvtx_size(sstvMode, &picW, &picH);
+    sstvimg_begin(state.settings.callsign, state.settings.sstv_noband == 0,
+                  (imgMem != 0) ? (void *) (work + SSTV_WORK_BYTES) : NULL, imgMem, picW);
+    sstvtx_begin(sstv, sstvMode, SSTV_RATE, TONE_KEY_AMP, sstvimg_row, work);
+
+    // the first two blocks ready before the carrier
+    sstvtx_fill(sstv, aprsTxBuf, SSTV_HALF);
+    sstvtx_fill(sstv, aprsTxBuf + SSTV_HALF, SSTV_HALF);
+    sstvMade  = 2;
+    sstvEarly = 0;
+    sstvLost  = 0;
+
+    sstvFreq = status->txFrequency;
+    keyAprsTx(status, 0, true);
+    aprsTxId = audioStream_start(aprsTxPath, aprsTxBuf, 2 * SSTV_HALF,
+                                 SSTV_RATE, STREAM_OUTPUT | BUF_CIRC_DOUBLE);
+
+    status->opStatus = TX;
+    aprsTxOn   = true;
+    aprsCal    = true;          // not a beacon: its state and count are left alone
+    sideTone   = false;
+    sstvOn     = true;
+    aprsTxTail = 0;
+    aprsTxT0   = getTick();
+    sstvStepT  = aprsTxT0;
+    sstvLate   = 0;
+    sstvPct    = 0;
+    sstvState  = SSTVSEND_TX;
+    if(aprsTxId < 0) endSstvTx(status, SSTVSEND_FAIL);
+    return aprsTxOn;
+}
+
+void OpMode_FM::stepSstvTx(rtxStatus_t *const status)
+{
+    // stopped from the menu, by the PTT or by a change of frequency
+    if(sstvStop || platform_getPttStatus() || (status->txFrequency != sstvFreq))
+    {
+        endSstvTx(status, SSTVSEND_STOPPED);
+        return;
+    }
+    if(((getTick() - aprsTxT0) > SSTV_MAX_MS) ||
+       (audioPath_getStatus(aprsTxPath) != PATH_OPEN))
+    {
+        endSstvTx(status, SSTVSEND_FAIL);
+        return;
+    }
+
+    stream_sample_t *idle = outputStream_getIdleBuffer(aprsTxId);
+    if(idle == NULL)
+    {
+        endSstvTx(status, SSTVSEND_FAIL);
+        return;
+    }
+
+    // the half that is free takes block (halves played + 1); read again if
+    // the stream moved on meanwhile
+    uint32_t h = rd55dac_halves();
+    idle = outputStream_getIdleBuffer(aprsTxId);
+    if(rd55dac_halves() != h)
+    {
+        h    = rd55dac_halves();
+        idle = outputStream_getIdleBuffer(aprsTxId);
+    }
+
+    // the stream against the clock: samples it did not play
+    long long now = getTick();
+    long long gap = (now - aprsTxT0) - (long long) (rd55dac_ticks() / (SSTV_RATE / 1000));
+    if(gap > sstvLost) sstvLost = (int16_t) ((gap > 30000) ? 30000 : gap);
+    sstvStepT = now;
+
+    if(sstvMade > h + 1)
+    {
+        // that half already has its block: nothing to make this time
+        if(sstvEarly < 999) sstvEarly++;
+    }
+    else if(aprsTxTail == 0)
+    {
+        // blocks the thread came too late for are dropped: back in step
+        int n = (int) SSTV_HALF;
+        while((sstvMade < h + 1) && (n == (int) SSTV_HALF))
+        {
+            n = sstvtx_fill(sstv, idle, SSTV_HALF);
+            sstvMade++;
+            if(sstvLate < 999) sstvLate++;
+        }
+        if(n == (int) SSTV_HALF)
+        {
+            n = sstvtx_fill(sstv, idle, SSTV_HALF);
+            sstvMade++;
+        }
+        sstvPct = sstvtx_percent(sstv);
+        if(n < (int) SSTV_HALF) aprsTxTail = 1;      // this block, then stop
+    }
+    else
+    {
+        memset(idle, 0, SSTV_HALF * sizeof(stream_sample_t));
+        outputStream_sync(aprsTxId, true);
+        endSstvTx(status, SSTVSEND_SENT);
+        return;
+    }
+
+    // waits for the block being played: 75 ms
+    if(outputStream_sync(aprsTxId, true) == false)
+        sleepFor(0u, 40u);
+}
+
+void OpMode_FM::endSstvTx(rtxStatus_t *const status, uint8_t result)
+{
+    // the stream first: its interrupt reads the buffer
+    if(aprsTxId >= 0) audioStream_terminate(aprsTxId);
+    aprsTxId = -1;
+    dec_free(sstv);
+    sstv     = NULL;
+    sstvOn   = false;
+    sstvStop = false;
+    endAprsTx(status, aprsTxState);
+    sstvState = result;
+}
+#endif
 
 OpMode_FM::OpMode_FM() : rfSqlOpen(false), sqlOpen(false), enterRx(true),
                          aprsPath(-1), aprsId(-1), aprsBuf(NULL), aprsHalf(0),
@@ -601,6 +830,14 @@ void OpMode_FM::stepAprsTx(rtxStatus_t *const status)
     platform_ledOff(GREEN);
     platform_ledOn(RED);
 
+#ifdef PLATFORM_RD55
+    if(sstvOn)
+    {
+        stepSstvTx(status);
+        return;
+    }
+#endif
+
     if(aprsCal)
     {
         // tone until switched off; a new level is applied by keying again
@@ -772,10 +1009,17 @@ void OpMode_FM::disable()
     {
         // mode left during a beacon: off the air at once
         rtxStatus_t dummy;
+#ifdef PLATFORM_RD55
+        if(sstvOn) endSstvTx(&dummy, SSTVSEND_STOPPED);
+        else
+#endif
         endAprsTx(&dummy, APRSTX_FAIL);
     }
     aprsTxReq  = false;
     aprsCalReq = false;
+#ifdef PLATFORM_RD55
+    sstvReq    = false;
+#endif
     if(pttTone)
     {
         rtxStatus_t dummy;
@@ -803,7 +1047,12 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
     // APRS beacon on the air: nothing else until it is over
     if(aprsTxOn)
     {
-        status->txMcu = sideTone ? 2 : 1;      // a new configuration clears it
+        // a new configuration clears it; the picture goes out like the key tone
+#ifdef PLATFORM_RD55
+        status->txMcu = (sideTone || sstvOn) ? 2 : 1;
+#else
+        status->txMcu = sideTone ? 2 : 1;
+#endif
         stepAprsTx(status);
         return;
     }
@@ -930,6 +1179,20 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
         else if(startAprsCal(status, false))
             return;
     }
+
+#ifdef PLATFORM_RD55
+    // SSTV picture (menu Modes -> SSTV TX), under the rule of the beacon
+    if(sstvReq && (status->opStatus == RX) && !ptt)
+    {
+        sstvReq = false;
+        if(status->aprsTxOk == 0)
+            sstvState = SSTVSEND_NOTX;
+        else if(startSstvTx(status))
+            return;
+        else
+            sstvState = SSTVSEND_FAIL;
+    }
+#endif
 
     // APRS beacon: on request, or on the timer while on an APRS frequency
     {

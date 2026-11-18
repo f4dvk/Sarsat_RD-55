@@ -35,6 +35,13 @@ static inline void waitSerialTxFifoEmpty()
  * \internal
  * Interrupt handler function, called by USART1_IRQHandler.
  */
+/* Taken first by whoever defines it (RD-55: the Bluetooth probe) */
+extern "C" bool __attribute__((weak)) usart1_rxTap(char c)
+{
+    (void) c;
+    return false;
+}
+
 void __attribute__((noinline)) usart1irqImpl()
 {
     unsigned int status = USART1->SR;
@@ -45,8 +52,8 @@ void __attribute__((noinline)) usart1irqImpl()
         //Always read data, since this clears interrupt flags
         c = USART1->DR;
 
-        //If no error put data in buffer
-        if ((status & (1 << 1)) == 0) {
+        //If no error put data in buffer, unless someone else takes it
+        if (((status & (1 << 1)) == 0) && !usart1_rxTap(c)) {
             if (rxQueue.tryPut(c) == false) {
                 /* TODO: fifo overflow */
                 ;

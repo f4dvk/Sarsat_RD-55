@@ -54,6 +54,9 @@
 #include "ui/ui_default.h"
 #include "rtx/rtx.h"
 #include "rtx/aprstx.h"
+#ifdef PLATFORM_RD55
+#include "rtx/sstvsend.h"
+#endif
 #include "interfaces/platform.h"
 #include "interfaces/display.h"
 #include "interfaces/cps_io.h"
@@ -3650,6 +3653,10 @@ void ui_updateFSM(bool *sync_rtx)
         }
         bool sqlForced = state.monitor || (state.settings.sqlLevel == 0);
         bool sqlLight = rtx_rxSquelchOpen() && !_ui_quietSquelch() && !sqlForced;
+#ifdef PLATFORM_RD55
+        // an SSTV picture on the air keeps the screen on: it shows its progress
+        if(sstvsend_state() == SSTVSEND_TX) volMoved = true;
+#endif
         if (txOngoing || sqlLight || volMoved)
         {
             _ui_exitStandby(now);

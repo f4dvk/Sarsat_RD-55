@@ -137,3 +137,28 @@ void aa_bitmap(int16_t x, int16_t y, uint8_t w, uint8_t h, const uint8_t *bits,
     aaglyph_t g = {0, w, h, 0, 0, w};
     blit(bits, &g, x, y, c, k);
 }
+
+void aa_rowAlpha(aaFontId_t id, const char *s, int16_t x, int16_t row,
+                 uint8_t *alpha, uint16_t w)
+{
+    const aafont_t *f = aa_font(id);
+    for(; *s; s++)
+    {
+        const aaglyph_t *g = glyphOf(f, f->glyph, *s);
+        if((g == NULL) || (g->adv == 0)) continue;
+        int16_t r = (int16_t) (row - (f->ascent + g->yo));
+        if((r >= 0) && (r < g->h))
+        {
+            const uint8_t *p = f->bits + g->off;
+            uint16_t i = (uint16_t) (r * g->w);
+            for(uint8_t q = 0; q < g->w; q++, i++)
+            {
+                uint8_t v  = (i & 1) ? (p[i >> 1] & 0x0F) : (p[i >> 1] >> 4);
+                int16_t px = (int16_t) (x + g->xo + q);
+                if((v != 0) && (px >= 0) && (px < (int16_t) w) && (v > alpha[px]))
+                    alpha[px] = v;
+            }
+        }
+        x = (int16_t) (x + g->adv);
+    }
+}

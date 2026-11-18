@@ -776,6 +776,11 @@ rd55_src = ['platform/targets/RD-55/platform.c',
             'platform/drivers/audio/adc_stream_RD55.cpp',
             'platform/drivers/audio/dac_stream_RD55.cpp',
             'platform/drivers/GPS/gps_RD55.c',
+            'platform/drivers/SSTV/sstv_image_RD55.c',
+            'platform/drivers/SSTV/jpgd.c',
+            'platform/drivers/BT/bt_RD55.c',
+            'platform/drivers/BT/btlink_RD55.c',
+            'openrtx/src/protocols/DECODERS/sstv_tx.c',
             'platform/drivers/GPS/nmea_rbuf.c',
             'platform/drivers/baseband/radio_RD55.c']
 rd55_inc = ['platform/targets/RD-55']

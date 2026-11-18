@@ -30,6 +30,13 @@
 #include "rtx/rtx.h"
 #include "rtx/decoders.h"
 #include "rtx/aprstx.h"
+#ifdef PLATFORM_RD55
+#include "rtx/sstvsend.h"
+#include "protocols/DECODERS/sstv_tx.h"
+#include "drivers/SSTV/sstv_image_RD55.h"
+#include "drivers/BT/bt_RD55.h"
+#include "drivers/BT/btlink_RD55.h"
+#endif
 #include "protocols/DECODERS/aprs_tx.h"
 #include "protocols/DECODERS/aprs_digi.h"
 #include "core/voicePrompts.h"
@@ -268,6 +275,13 @@ enum v6Item
     V_APTXT,                                      /* text added to the APRS beacon (RD-55) */
     V_GPS, V_GPSINF,                              /* GPS receiver: on / off, information screen */
     V_CHSAVE, V_CHDEL, V_CHAPRS,                            /* memory channels made on the radio (RD-55) */
+    V_SSTVTX,                                     /* SSTV picture: the mode, sent when confirmed (RD-55) */
+    V_SSTVIMG,                                    /* SSTV picture: its copy in the external flash (RD-55) */
+    V_BTPROBE,                                    /* Bluetooth module bridged to the K plug (RD-55) */
+    V_BT,                                         /* Bluetooth link: picture transfer (RD-55) */
+    V_SSTVVIEW,                                   /* SSTV picture shown on the screen (RD-55) */
+    V_SSTVRX,                                     /* SSTV sub-menu: the receive mode (RD-55) */
+    V_SSTVBAND,                                   /* SSTV picture: callsign band on top or not (RD-55) */
 };
 
 /* TX power trim (Service -> PwrL / PwrM / PwrH): the band is the one of the
@@ -387,6 +401,16 @@ static const v6item_t catModes[]   =
     {"Sonde", V_M_SONDE},   {"SSTV", V_M_SSTV}, {"ISM 433", V_M_ISM},
     {"Marine", V_M_MARINE},
 };
+#ifdef PLATFORM_RD55
+/* SSTV sub-menu, opened by Modes -> SSTV: the receive mode, then all that
+ * the transmission of a picture needs */
+static const v6item_t catSstv[]    =
+{
+    {"RX", V_SSTVRX},       {"Send", V_SSTVTX},     {"View", V_SSTVVIEW},
+    {"Band", V_SSTVBAND},   {"Call", V_APCALL},     {"Image", V_SSTVIMG},
+    {"BT", V_BT},
+};
+#endif
 /* APRS sub-menu, opened by Modes -> APRS (not in the category grid): the
  * receive mode, a beacon now, the background reception, then the beacon
  * settings */
@@ -414,6 +438,9 @@ static const v6item_t catService[] =
     {"BatCal", V_BATCAL}, {"Marg H", V_MARGX}, {"Marg V", V_MARGY},
     {"F Lock", V_FLOCK}, {"SqlMes", V_SQLMES},
     {"AMBE", V_AMBE}, {"Reset", V_RESET}, {"About", V_ABOUT},
+#ifdef PLATFORM_RD55
+    {"BTprobe", V_BTPROBE},
+#endif
 };
 
 #define NITEMS(a) ((uint8_t) (sizeof(a) / sizeof((a)[0])))
@@ -502,6 +529,8 @@ static color_t itemColor(uint8_t id)
         case V_APPATH:   return th_rgb(180, 130, 255);
         case V_APDIGI:   return th_rgb(255, 130,  40);
         case V_APKISS:   return th_rgb( 40, 255, 120);
+        case V_SSTVTX:   return th_rgb(255,  80,  60);
+        case V_SSTVIMG: case V_SSTVVIEW: case V_SSTVRX: case V_SSTVBAND: return th_modeColor(DEC_SSTV);
         case V_APBCN:    return th_rgb(255, 176,   0);
         case V_APLVL:    return th_rgb(255, 130,  40);
         case V_APCAL:    return th_rgb(255,  80,  60);
@@ -524,15 +553,20 @@ static const v6cat_t cats[] =
     {"Modes",    catModes,    NITEMS(catModes)},
     {"Service",  catService,  NITEMS(catService)},
     {"APRS",     catAprs,     NITEMS(catAprs)},       /* sub-menu of Modes */
+#ifdef PLATFORM_RD55
+    {"SSTV",     catSstv,     NITEMS(catSstv)},       /* sub-menu of Modes */
+#endif
 };
 #define NALL     NITEMS(cats)
-#define NCATS    (NALL - 1)        /* categories of the grid */
+#define NCATS    6                 /* categories of the grid */
 #define CAT_MODES 4
-#define CAT_APRS  (NALL - 1)
-/* colour of a category, the APRS sub-menu in the APRS mode colour */
+#define CAT_APRS  6
+#define CAT_SSTV  7                /* RD-55 only */
+/* colour of a category, the sub-menus in the colour of their mode */
 static color_t catColor(uint8_t cat)
 {
-    return (cat == CAT_APRS) ? th_modeColor(DEC_APRS) : th_catColor(cat);
+    return (cat == CAT_APRS) ? th_modeColor(DEC_APRS)
+         : (cat == CAT_SSTV) ? th_modeColor(DEC_SSTV) : th_catColor(cat);
 }
 
 static const uint32_t powerLevels[3] = {1000, 2500, 5000};
@@ -611,6 +645,8 @@ static void itemIcon(uint8_t id, const uint32_t **a, const uint32_t **b)
         case V_TONEHZ:   *a = icon_rxctcs_a;   *b = icon_rxctcs_b;   break;
         case V_PWRL: case V_PWRM: case V_PWRH: *a = icon_power_a; *b = icon_power_b; break;
         case V_APSEND:   *a = icon_power_a;    *b = icon_power_b;    break;
+        case V_SSTVTX: case V_SSTVIMG: case V_SSTVVIEW: case V_SSTVRX: case V_SSTVBAND:
+            *a = icon_sstv_a; *b = icon_sstv_b; break;
         case V_MARGX: case V_MARGY: *a = icon_display_a; *b = icon_display_b; break;
         default:         *a = icon_about_a;    *b = icon_about_b;    break;
     }
@@ -624,7 +660,7 @@ static bool isAction(uint8_t id)
         case V_CHLIST: case V_BANKS: case V_SYSINF: case V_TIME:
         case V_RESET: case V_ABOUT: case V_POTREG: case V_SQLMES: case V_BOOTNM:
         case V_AMBE: case V_APCALL: case V_APSEND:
-        case V_CHSAVE: case V_CHDEL: case V_CHAPRS:
+        case V_CHSAVE: case V_CHDEL: case V_CHAPRS: case V_SSTVIMG: case V_SSTVVIEW: case V_SSTVRX:
         case V_M_SARSAT: case V_M_APRS: case V_M_POCSAG: case V_APRSRX: case V_M_MARINE:
         case V_M_SONDE: case V_M_SSTV: case V_M_ISM: case V_M_DMR:
             return true;
@@ -656,6 +692,16 @@ static bool chanDmr(void)
 {
     return !vfoMode() && (state.channel.mode == OPMODE_DMR);
 }
+
+#ifdef PLATFORM_RD55
+/* speeds of the Bluetooth probe, 0 = off */
+static const uint32_t btBauds[6] = { 0, 9600, 19200, 38400, 57600, 115200 };
+static uint8_t sstvSel = 0;         /* SSTV mode last chosen, until power-off */
+static bool      sstvView      = false;     /* SstvView: the picture alone, until a key */
+static long long sstvImgArmed  = -100000;   /* first MENU on SstvImg */
+static bool      sstvImgDone   = false;     /* a write was tried since */
+static int8_t    sstvImgResult = 0;
+#endif
 
 static int32_t itemGet(uint8_t id)
 {
@@ -724,6 +770,17 @@ static int32_t itemGet(uint8_t id)
         case V_APDIGI: return (((state.settings.aprs_cfg >> 6) & 0x03) < APRS_DIGI_COUNT)
                               ? ((state.settings.aprs_cfg >> 6) & 0x03) : 0;
         case V_APKISS: return state.aprs_kiss ? 1 : 0;
+#ifdef PLATFORM_RD55
+        case V_SSTVTX: return sstvSel;
+        case V_BT:     return state.settings.bt_enabled ? 1 : 0;
+        case V_SSTVBAND: return state.settings.sstv_noband ? 0 : 1;
+        case V_BTPROBE:
+        {
+            uint32_t b = rd55bt_probeBaud();
+            for(uint8_t i = 1; i < 6; i++) if(btBauds[i] == b) return i;
+            return 0;
+        }
+#endif
         case V_TONEHZ: return state.settings.tone_trim;
         case V_PWRL: case V_PWRM: case V_PWRH: return state.settings.pwr_trim[pwrSlot(id)];
         case V_APLAT: case V_APLON:
@@ -991,6 +1048,24 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             state.settings.aprs_cfg = (uint8_t) ((state.settings.aprs_cfg & 0x3F) | ((v & 0x03) << 6));
             *sync_rtx = true;
             break;
+#ifdef PLATFORM_RD55
+        case V_BTPROBE:
+            rd55bt_probe(btBauds[(v >= 0 && v < 6) ? v : 0]);
+            break;
+        case V_BT:
+            state.settings.bt_enabled = (v != 0) ? 1 : 0;
+            break;
+        case V_SSTVBAND:
+            state.settings.sstv_noband = (v != 0) ? 0 : 1;
+            break;
+#endif
+#ifdef PLATFORM_RD55
+        case V_SSTVTX:
+            /* confirming the mode sends the picture, on the frequency in use */
+            sstvSel = (uint8_t) v;
+            if(state.channel.mode == OPMODE_FM) sstvsend_request(sstvSel);
+            break;
+#endif
         case V_APKISS:
             state.aprs_kiss = (v != 0);
             *sync_rtx = true;
@@ -1076,6 +1151,12 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
         case V_APSSID: *hi = 15; break;
         case V_APDIGI: *hi = APRS_DIGI_COUNT - 1; break;
         case V_APKISS: *hi = 1; break;
+#ifdef PLATFORM_RD55
+        case V_SSTVTX: *hi = SSTV_MODE_N - 1; break;
+        case V_BTPROBE: *hi = 5; break;
+        case V_BT:      *hi = 1; break;
+        case V_SSTVBAND: *hi = 1; break;
+#endif
         case V_TONEHZ: *lo = -50; *hi = 50; *wrap = false; break;
         case V_PWRL: case V_PWRM: case V_PWRH: *lo = -120; *hi = 120; *wrap = false; break;
         case V_APLAT:  *lo = -540000;  *hi = 540000;  *wrap = false; break;
@@ -1302,6 +1383,20 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
             snprintf(buf, len, "%s", dn[(v >= 0 && v < APRS_DIGI_COUNT) ? v : 0]);
             break;
         }
+#ifdef PLATFORM_RD55
+        case V_BT: case V_SSTVBAND:
+            snprintf(buf, len, "%s", v ? "ON" : "OFF");
+            break;
+        case V_BTPROBE:
+            if((v <= 0) || (v > 5)) snprintf(buf, len, "OFF");
+            else snprintf(buf, len, "%lu", (unsigned long) btBauds[v]);
+            break;
+#endif
+#ifdef PLATFORM_RD55
+        case V_SSTVTX:
+            snprintf(buf, len, "%s", sstvModeNames[(v >= 0 && v < SSTV_MODE_N) ? v : 0]);
+            break;
+#endif
         case V_APKISS:
             snprintf(buf, len, "%s", v ? "ON" : "OFF");
             break;
@@ -1348,6 +1443,15 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
                 snprintf(buf, len, "update %u", (unsigned) (state.channel_index + 1));
             else
                 snprintf(buf, len, "%u/%u", (unsigned) cps_rd55_channelCount(), RD55_USER_CHANNELS);
+            break;
+        case V_SSTVIMG:
+            if((getTick() - sstvImgArmed) < CHDEL_CONFIRM_MS) snprintf(buf, len, "again=yes");
+            else
+            {
+                uint8_t f = 0;
+                snprintf(buf, len, "%s", !sstvimg_stored(&f, NULL) ? "built-in"
+                                         : (f == SSTVIMG_FMT_LOGO) ? "logo" : "photo");
+            }
             break;
         case V_CHAPRS:
         {
@@ -1459,6 +1563,27 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
         case V_CHAPRS:
             chanToAprs(ui);
             break;
+        case V_SSTVVIEW:
+            /* the picture that would be sent, until a key is pressed */
+            if(sstvsend_state() != SSTVSEND_TX) sstvView = true;
+            break;
+        case V_SSTVIMG:
+            /* MENU twice: the logo of the firmware is written in the picture
+             * area of the external flash, the first time after a check of the
+             * whole area (a few seconds) */
+            if(sstvsend_state() == SSTVSEND_TX) break;
+            if((getTick() - sstvImgArmed) < CHDEL_CONFIRM_MS)
+            {
+                sstvImgArmed  = -CHDEL_CONFIRM_MS;
+                sstvImgResult = (int8_t) sstvimg_install();
+                sstvImgDone   = true;
+            }
+            else
+            {
+                sstvImgArmed = getTick();
+                sstvImgDone  = false;
+            }
+            break;
         case V_CHSAVE:
             /* name of the channel in the boot name editor; MENU saves the
              * VFO as a new channel, or the memory channel shown in place */
@@ -1539,7 +1664,16 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
         case V_APRSRX:   _ui_openMode(DEC_APRS,   sync_rtx); break;
         case V_M_POCSAG: _ui_openMode(DEC_POCSAG, sync_rtx); break;
         case V_M_SONDE:  _ui_openMode(DEC_SONDE,  sync_rtx); break;
+#ifdef PLATFORM_RD55
+        case V_M_SSTV:
+            /* the SSTV sub-menu: receive mode, transmission, picture */
+            ui->v6_cat  = CAT_SSTV;
+            ui->v6_item = 0;
+            break;
+        case V_SSTVRX:   _ui_openMode(DEC_SSTV,   sync_rtx); break;
+#else
         case V_M_SSTV:   _ui_openMode(DEC_SSTV,   sync_rtx); break;
+#endif
         case V_M_ISM:    _ui_openMode(DEC_ISM,    sync_rtx); break;
         case V_M_MARINE: _ui_openMode(DEC_MARINE, sync_rtx); break;
         case V_M_DMR:
@@ -1584,6 +1718,20 @@ void v6_menuKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
 {
     memContext = (ui->last_main_state == MAIN_MEM);
     if(msg.keys == 0) return;
+#ifdef PLATFORM_RD55
+    /* SSTV picture on the air: EXIT stops it, the other keys wait */
+    if(sstvsend_state() == SSTVSEND_TX)
+    {
+        if(msg.keys & KEY_ESC) sstvsend_stop();
+        return;
+    }
+    /* SstvView: any key closes the picture */
+    if(sstvView)
+    {
+        sstvView = false;
+        return;
+    }
+#endif
     const v6cat_t *cat = &cats[ui->v6_cat];
     bool up   = (msg.keys & (KEY_UP | KNOB_LEFT)) != 0;
     bool down = (msg.keys & (KEY_DOWN | KNOB_RIGHT)) != 0;
@@ -1720,6 +1868,11 @@ void v6_menuKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
             ui->v6_cat  = CAT_MODES;
             ui->v6_item = 1;
         }
+        else if(ui->v6_cat == CAT_SSTV)
+        {
+            ui->v6_cat  = CAT_MODES;
+            ui->v6_item = 4;                /* the SSTV tile */
+        }
         else
             ui->v6_level = 0;
     }
@@ -1732,11 +1885,110 @@ void v6_menuKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
 
 
 
+#ifdef PLATFORM_RD55
+/*
+ * SSTV picture on the air: the picture itself, at half size (the screen is
+ * exactly half of it), dark where it is still to be sent and at full
+ * brightness where it has been, with a line at the row going out. PD120 only
+ * sends rows 4 to 251: they are shown as sent, with the two bands the mode
+ * leaves out in black.
+ */
+static bool     sstvShown = false;      /* the picture is on the screen */
+static uint16_t sstvDone  = 0;          /* its rows already shown as sent */
+
+static void sstvTxDraw(uint8_t mode, bool view)
+{
+    static uint8_t   row[3][SSTV_W / 2];    /* one row of the screen, R G B */
+    static uint8_t   out[SSTV_W / 2];
+    static uint32_t  mem[(SSTVIMG_MEM_VIEW + 3) / 4];       /* to decode a JPEG picture */
+    static sstvimg_t img;
+
+    bool     pd120 = (mode == SSTV_PD120);
+    uint16_t first = pd120 ? 2 : 0;                         /* screen rows of the picture */
+    uint16_t rows  = (uint16_t) (SSTV_H / 2 - 2 * first);
+    /* screen margins set (Service -> Marg): the right and bottom edges are cut */
+    uint16_t cols  = (SCREEN_W < SSTV_W / 2) ? (uint16_t) SCREEN_W : SSTV_W / 2;
+    uint16_t shown = (SCREEN_H < (int16_t) (rows + first)) ? (uint16_t) (SCREEN_H - first) : rows;
+    uint16_t sent  = view ? shown : (uint16_t) (((uint32_t) sstvsend_percent() * rows) / 100);
+    if(sent > shown) sent = shown;
+
+    /*
+     * Nothing else draws while the picture is shown, so the frame is kept:
+     * the whole picture once, dark, then only the rows sent since the last
+     * time, at full brightness. A JPEG picture skips the dark pass: it would
+     * read the whole file from the external flash while the transmitter
+     * starts reading it too; its rows appear as they are sent.
+     */
+    uint16_t from, to;
+    bool     dark;
+    if(!sstvShown)
+    {
+        gfx_clearScreen();
+        sstvimg_open(&img, state.settings.callsign, state.settings.sstv_noband == 0,
+                     mem, sizeof(mem), SSTV_W / 2);
+        from = 0; to = shown; dark = !view && (img.jpg == NULL);
+        if(!view && (img.jpg != NULL)) to = sent;
+        sstvShown = true;
+        sstvDone  = 0;
+    }
+    else
+    {
+        from = sstvDone; to = sent; dark = false;
+    }
+
+    for(uint8_t pass = 0; pass < 2; pass++)
+    {
+        for(uint16_t y = from; y < to; y++)
+        {
+            sstvimg_rowOf(&img, y, SSTV_W / 2, rows, row[0], row[1], row[2]);
+            for(uint16_t x = 0; x < cols; x++)
+            {
+                uint16_t r = row[0][x], g = row[1][x], b = row[2][x];
+                if(dark) { r /= 3; g /= 3; b /= 3; }
+                out[x] = (uint8_t) ((r & 0xE0) | ((g >> 3) & 0x1C) | (b >> 6));
+            }
+            point_t o = {0, (int16_t) (y + first)};
+            gfx_drawImage332(o, cols, 1, out);
+        }
+        if(!dark) break;
+        /* first frame: the dark picture, then what is already sent */
+        from = 0; to = sent; dark = false;
+    }
+    sstvDone = sent;
+
+    if(view) return;                    /* the picture alone */
+
+    if(sent < shown)
+    {
+        point_t m = {0, (int16_t) (sent + first)};
+        gfx_drawRect(m, cols, 1, th_amber, true);
+    }
+
+    char txt[24];
+    snprintf(txt, sizeof(txt), "%s %u%%  EXIT:stop", sstvModeNames[mode], sstvsend_percent());
+    th_chip(2, SCREEN_H - 14, 11, FONT_SIZE_6PT, th_panel, th_amber, txt);
+}
+#endif
+
 void v6_menuDraw(ui_state_t *ui)
 {
     fmtUi = ui;
     char v[24], pos[28], title[12];
     memContext = (ui->last_main_state == MAIN_MEM);
+#ifdef PLATFORM_RD55
+    if(sstvsend_state() == SSTVSEND_TX)
+    {
+        sstvView = false;
+        sstvTxDraw(sstvSel, false);
+        return;
+    }
+    if(sstvView)
+    {
+        sstvTxDraw(SSTV_SCOTTIE1, true);
+        return;
+    }
+    sstvShown = false;
+#endif
     gfx_clearScreen();
 
     if(ui->v6_cat >= NALL) ui->v6_cat = 0;
@@ -1913,6 +2165,64 @@ void v6_menuDraw(ui_state_t *ui)
         if(state.channel.mode != OPMODE_FM) snprintf(pos, sizeof(pos), "FM channel only");
         else snprintf(pos, sizeof(pos), "%s", st[(k < 8) ? k : 0]);
     }
+#ifdef PLATFORM_RD55
+    else if(sid == V_M_SSTV)
+        snprintf(pos, sizeof(pos), "RX, send, picture");
+    else if(sid == V_SSTVRX)
+        snprintf(pos, sizeof(pos), "MENU: SSTV receive mode");
+    else if(sid == V_SSTVVIEW)
+        snprintf(pos, sizeof(pos), "MENU: show the picture");
+    else if(sid == V_SSTVBAND)
+        snprintf(pos, sizeof(pos), cur ? "callsign band on top" : "picture without the band");
+    else if(sid == V_BT)
+    {
+        uint32_t done = 0, all = 0;
+        if(btlink_progress(&done, &all) && (all != 0))
+            snprintf(pos, sizeof(pos), "receiving %lu%% of %lu KB", (unsigned long) (done * 100 / all),
+                     (unsigned long) ((all + 512) / 1024));
+        else if(btlink_count() != 0)
+            snprintf(pos, sizeof(pos), "%u picture(s) received", btlink_count());
+        else
+            snprintf(pos, sizeof(pos), cur ? "ready, off after transfer" : "picture transfer: off");
+    }
+    else if(sid == V_BTPROBE)
+        snprintf(pos, sizeof(pos), cur ? "module on K plug, PTT off" : "Bluetooth probe: off");
+    else if(sid == V_SSTVIMG)
+    {
+        if((getTick() - sstvImgArmed) < CHDEL_CONFIRM_MS)
+            snprintf(pos, sizeof(pos), "MENU again: write logo");
+        else if(sstvImgDone)
+            snprintf(pos, sizeof(pos), "%s", (sstvImgResult == 0)  ? "written and checked"
+                                           : (sstvImgResult == -1) ? "refused: area not blank"
+                                                                   : "flash error");
+        else
+        {
+            uint8_t  f = 0;
+            uint32_t n = 0;
+            if(!sstvimg_stored(&f, &n)) snprintf(pos, sizeof(pos), "MENU: logo to the flash");
+            else if(f == SSTVIMG_FMT_LOGO) snprintf(pos, sizeof(pos), "logo read from the flash");
+            else snprintf(pos, sizeof(pos), "photo %lu KB, MENU: logo", (unsigned long) ((n + 512) / 1024));
+        }
+    }
+    else if(sid == V_SSTVTX)
+    {
+        static const char *const st[] =
+        {
+            "MENU: mode, then send", "", "picture sent", "stopped",
+            "TX not allowed here", "audio path error"
+        };
+        uint8_t k = sstvsend_state();
+        if(state.channel.mode != OPMODE_FM) snprintf(pos, sizeof(pos), "FM channel only");
+        else if(k == SSTVSEND_TX)
+            snprintf(pos, sizeof(pos), "ON AIR %u%%  EXIT: stop", sstvsend_percent());
+        else if(ui->v6_edit)
+            snprintf(pos, sizeof(pos), "^v mode  MENU: send %us", sstvtx_seconds((uint8_t) ui->v6_val));
+        else if((k == SSTVSEND_SENT) && (sstvsend_late() != 0))
+            /* audio blocks made too late and dropped: lines torn in the picture */
+            snprintf(pos, sizeof(pos), "sent, %u late blocks", sstvsend_late());
+        else snprintf(pos, sizeof(pos), "%s", st[(k < 6) ? k : 0]);
+    }
+#endif
     else if(sid == V_APCALL)
         snprintf(pos, sizeof(pos), "%.6s-%u  MENU: edit", state.settings.callsign,
                  aprs_cfgSsid(&state.settings));
@@ -1987,7 +2297,8 @@ void v6_menuDraw(ui_state_t *ui)
                     (sid == V_MICG) || (sid == V_AMBE) || (sid == V_MARGX) || (sid == V_MARGY) ||
                     (sid == V_APSEND) || (sid == V_APCALL) || (sid == V_APBCN) || (sid == V_APLVL) ||
                     (sid == V_APPATH) || (sid == V_M_APRS) || (sid == V_APRSRX) || (sid == V_APCAL) || isPwrItem(sid) ||
-                    (sid == V_APDIGI) || (sid == V_APKISS) ||
+                    (sid == V_APDIGI) || (sid == V_APKISS) || (sid == V_SSTVTX) || (sid == V_SSTVIMG) || (sid == V_BTPROBE) || (sid == V_BT) || (sid == V_M_SSTV) ||
+                    (sid == V_SSTVRX) || (sid == V_SSTVVIEW) || (sid == V_SSTVBAND) ||
                     (isPosItem(sid) && ui->v6_edit);
     th_hint(pos, longHint ? NULL : ui->v6_edit ? "^v MENU:ok" : (isAction(sid) ? NULL : "MENU:edit"));
     th_pageDots(page, pages);

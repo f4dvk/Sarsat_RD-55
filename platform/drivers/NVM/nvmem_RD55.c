@@ -28,6 +28,14 @@
  *     own area the same way).
  * Otherwise nothing is written and the radio starts with default settings.
  * Every write is read back.
+ *
+ * A second area, IMG_START..IMG_END at the end of the same unused run, holds
+ * one picture for the SSTV transmission (drivers/SSTV). It is written only
+ * through the rd55_img functions at the end of this file, which have their own
+ * bounds and their own rule: the area is taken once, when every byte of it is
+ * still 0x00 or 0xFF, by writing a marker in its last sector; from then on it
+ * belongs to this firmware. An area holding anything else is never touched.
+ * 0x190000 - 0x1BFFFF stays free (GPS track, Bluetooth).
  */
 
 #include "interfaces/nvmem.h"
@@ -59,6 +67,16 @@
 _Static_assert(RW_START >= 0x190000u, "write window overlaps stock data");
 _Static_assert(RW_END   <= 0x1FE000u, "write window overlaps stock data");
 _Static_assert((RW_START % SECTOR) == 0 && (RW_END % SECTOR) == 0, "window not sector aligned");
+
+/* The picture area: data, then one sector for the marker */
+#define IMG_START    0x1D0000u
+#define IMG_END      0x1FE000u
+#define IMG_MARK     (IMG_END - SECTOR)
+
+_Static_assert(IMG_START >= RW_END,      "picture area overlaps the settings window");
+_Static_assert(IMG_END   <= 0x1FE000u,   "picture area overlaps stock data");
+_Static_assert((IMG_START % SECTOR) == 0 && (IMG_END % SECTOR) == 0, "picture area not sector aligned");
+_Static_assert(RD55_IMG_SIZE == (IMG_MARK - IMG_START), "RD55_IMG_SIZE");
 
 /* Virtual addresses of the records */
 #define REC_VFO      0x0001
@@ -497,4 +515,83 @@ int nvm_writeSettings(const settings_t *settings)
     if(nvm_write(1, 0, REC_SETTINGS, settings, sizeof(settings_t)) < 0) return -1;
     settingsCrc = crc;
     return ret;
+}
+
+/* ------------------------------------------------------- picture area -- */
+
+static const uint8_t imgMark[8] = { 'R', 'D', '5', '5', 'I', 'M', 'G', '1' };
+static uint32_t      imgOpen    = 0;        /* bytes erased for the picture being written */
+
+static bool inImg(uint32_t off, size_t len)
+{
+    return (len != 0) && (len <= RD55_IMG_SIZE) && (off <= (RD55_IMG_SIZE - len));
+}
+
+static bool imgClaimed(void)
+{
+    uint8_t m[sizeof(imgMark)];
+    if(nvm_devRead(&rawFlash, IMG_MARK, m, sizeof(m)) < 0) return false;
+    return memcmp(m, imgMark, sizeof(m)) == 0;
+}
+
+/* Takes the area: only when nothing but 0x00 or 0xFF is in it */
+static int imgClaim(void)
+{
+    for(uint32_t a = IMG_START; a < IMG_END; a += 64)
+    {
+        uint8_t buf[64];
+        if(nvm_devRead(&rawFlash, a, buf, sizeof(buf)) < 0) return -EIO;
+        for(size_t i = 0; i < sizeof(buf); i++)
+            if((buf[i] != 0x00) && (buf[i] != 0xFF)) return -EACCES;
+    }
+
+    if(nvm_devErase(&rawFlash, IMG_MARK, SECTOR) < 0) return -EIO;
+    if(nvm_devWrite(&rawFlash, IMG_MARK, imgMark, sizeof(imgMark)) < 0) return -EIO;
+    return imgClaimed() ? 0 : -EIO;
+}
+
+int rd55_imgRead(uint32_t off, void *data, size_t len)
+{
+    if(!flashOk || !inImg(off, len)) return -1;
+    return (nvm_devRead(&rawFlash, IMG_START + off, data, len) < 0) ? -1 : 0;
+}
+
+int rd55_imgBegin(uint32_t len)
+{
+    imgOpen = 0;
+    if(!flashOk || !inImg(0, len)) return -EACCES;
+
+    if(!imgClaimed())
+    {
+        int ret = imgClaim();
+        if(ret < 0) return ret;
+    }
+
+    uint32_t size = ((len + SECTOR - 1) / SECTOR) * SECTOR;
+    if(nvm_devErase(&rawFlash, IMG_START, size) < 0) return -EIO;
+    imgOpen = len;
+    return 0;
+}
+
+int rd55_imgWrite(uint32_t off, const void *data, size_t len)
+{
+    /* only inside what rd55_imgBegin() erased */
+    if(!flashOk || !inImg(off, len) || (len > imgOpen) || (off > (imgOpen - len))) return -EACCES;
+
+    uint32_t address = IMG_START + off;
+    if(nvm_devWrite(&rawFlash, address, data, len) < 0) return -EIO;
+
+    /* read back */
+    const uint8_t *src = (const uint8_t *) data;
+    while(len > 0)
+    {
+        uint8_t chk[32];
+        size_t  n = (len > sizeof(chk)) ? sizeof(chk) : len;
+        if(nvm_devRead(&rawFlash, address, chk, n) < 0) return -EIO;
+        if(memcmp(chk, src, n) != 0) return -EIO;
+        address += n;
+        src     += n;
+        len     -= n;
+    }
+    return 0;
 }
