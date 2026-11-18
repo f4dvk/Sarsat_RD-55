@@ -985,6 +985,18 @@ tests/decoders/test_dec sstv image.wav                 # écrit sstv_out.ppm
 Tous les écrans ont été vérifiés dans l'émulateur avec ces signaux.
 `tools/icons.py` génère les icônes 24×24 à deux couleurs (`openrtx/include/ui/ui_icons_data.h`).
 
+### Tests automatiques GitHub
+
+`.github/workflows/sarsat.yml` remplace les tests hérités d'OpenRTX (contrôle
+de mise en forme clang-format, compilation de tous les postes OpenRTX, robot
+des tickets inactifs, symboles), qui ne s'appliquent pas à ce fork. À chaque
+push : compilation du RD-55 Pro avec `./build.sh rd55` (même commande que sur
+le PC, `.bin` et `.dat` gardés 30 jours dans l'onglet Actions), puis tests PC
+de l'émission APRS, du digipeater / KISS, de FLEX, de l'AIS et du DSC. Le banc
+`test_dec`, le moteur SARSAT et le test du stockage (`tests/rd55_nvm`) ne sont
+que compilés : leurs enregistrements WAV et la copie de la flash externe ne
+sont pas dans le dépôt.
+
 ## État et limites
 
 - **Validé sur la radio** : décodage SARSAT, sauvegarde du VFO, loi de volume.
