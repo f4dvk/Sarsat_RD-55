@@ -211,6 +211,25 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
         declog_fmtDeg(la, sizeof(la), in.lat_e5);
         declog_fmtDeg(lo, sizeof(lo), in.lon_e5);
         declog_add(&e, DL_POS, "%s %s", la, lo);
+
+        /* distance and bearing from the radio, when its GPS has a fix */
+        int32_t  hla, hlo;
+        uint32_t dm;
+        uint16_t brg;
+        if(declog_herePos(&hla, &hlo) &&
+           aprs_geo(hla, hlo, in.lat_e5, in.lon_e5, &dm, &brg))
+        {
+            static const char *const pts[8] = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" };
+            const char *pt = pts[((brg * 2u + 45u) / 90u) % 8u];
+            if(dm < 1000)
+                declog_add(&e, DL_POS, "%lu m  brg %03u %s", (unsigned long) dm, brg, pt);
+            else if(dm < 100000)
+                declog_add(&e, DL_POS, "%lu.%lu km  brg %03u %s", (unsigned long) (dm / 1000),
+                           (unsigned long) ((dm % 1000) / 100), brg, pt);
+            else
+                declog_add(&e, DL_POS, "%lu km  brg %03u %s", (unsigned long) ((dm + 500) / 1000),
+                           brg, pt);
+        }
     }
     if(in.has_course || in.has_alt)
     {

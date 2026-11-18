@@ -44,6 +44,15 @@ enum e_sync_state
   confirm,
 };
 
+// why an image ended (c_sstv_decoder::end_reason)
+enum e_end_reason
+{
+  end_complete,     // all its lines
+  end_timeout,      // no line sync for the timeout: signal lost
+  end_false_start,  // hardly any line sync in the first lines: it was noise
+  end_other_mode,   // the line syncs of another mode: a new picture began
+};
+
 enum e_state
 {
   detect_sync,
@@ -87,6 +96,13 @@ class c_sstv_decoder
   uint32_t mean_samples_per_line;
   uint32_t sync_timeout = 0;
   uint32_t confirm_count;
+  // Sarsat: a start on noise is given up early, another mode starting takes over
+  uint16_t good_syncs = 0;        // line syncs at the right place since the start
+  bool     start_checked = false; // the first lines have been judged
+  uint8_t  alt_mode = 0;          // other mode whose line length was just seen
+  uint8_t  alt_count = 0;         // times in a row
+  uint8_t  m_end_reason = 0;      // why the last image ended (e_end_reason)
+  void     begin_image();
   uint32_t pixel_accumulator;
   uint16_t pixel_n;
   int16_t last_phase = 0;
@@ -121,6 +137,9 @@ class c_sstv_decoder
   virtual void scope(uint16_t mag, int16_t freq)  {};
 
   public:
+
+  // why the last image ended (e_end_reason), valid when decode_image_non_blocking returns true
+  uint8_t end_reason() const { return m_end_reason; }
   virtual ~c_sstv_decoder() {}
   c_sstv_decoder(float Fs);
   void decode_image(uint8_t timeout_s, bool slant_correction);

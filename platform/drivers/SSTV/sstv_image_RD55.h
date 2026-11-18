@@ -71,6 +71,8 @@ void sstvimg_row(uint16_t y, uint16_t w, uint16_t h, uint8_t *r, uint8_t *g, uin
 
 /* A valid picture is stored in the external flash (checked at the first call,
  * and after sstvimg_install()). */
+/* checks the stored picture once, from a background thread after the start */
+void sstvimg_prime(void);
 bool sstvimg_inFlash(void);
 
 /* Stores the logo of the firmware in the external flash and checks it:

@@ -72,17 +72,31 @@ static bool lenOk(uint8_t format, uint32_t len)
 
 static bool flashCheck(void)
 {
+    /* The whole picture is read: about a second for a photo. It is done once
+     * in the background after the start (sstvimg_prime); a caller that comes
+     * meanwhile is told there is none yet rather than made to wait. */
+    static volatile bool busy = false;
+    if(busy) return false;
+    busy = true;
+
     struct imgHeader h;
     uint16_t sum;
-    flashState = 0;
-    if(rd55_imgRead(0, &h, sizeof(h)) < 0) return false;
-    if((memcmp(h.magic, "SIMG", 4) != 0) || !lenOk(h.format, h.len)) return false;
-    if(!dataCrc(h.len, &sum) || (sum != h.crc)) return false;
+    bool ok = (rd55_imgRead(0, &h, sizeof(h)) >= 0) &&
+              (memcmp(h.magic, "SIMG", 4) == 0) && lenOk(h.format, h.len) &&
+              dataCrc(h.len, &sum) && (sum == h.crc);
+    if(ok)
+    {
+        flashFmt = h.format;
+        flashLen = h.len;
+    }
+    flashState = ok ? 1 : 0;
+    busy = false;
+    return ok;
+}
 
-    flashFmt   = h.format;
-    flashLen   = h.len;
-    flashState = 1;
-    return true;
+void sstvimg_prime(void)
+{
+    if(flashState < 0) flashCheck();
 }
 
 bool sstvimg_stored(uint8_t *format, uint32_t *len)
@@ -141,6 +155,7 @@ int sstvimg_storeEnd(void)
     if(!dataCrc(pend.len, &sum)) return -2;
     if(sum != pend.crc) return -3;
     if(rd55_imgWrite(0, &pend, sizeof(pend)) < 0) return -2;
+    flashState = -1;
     return flashCheck() ? 0 : -2;
 }
 

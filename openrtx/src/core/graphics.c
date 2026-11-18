@@ -95,10 +95,17 @@ static const GFXfont fonts[] = {
  */
 
 /*
- * CONFIG_FB_RGB332: the framebuffer holds one byte per pixel (RRRGGGBB)
- * instead of two, for the targets short of RAM. The drawing code keeps
- * working on rgb565_t values, FB_GET / FB_PUT convert at the framebuffer and
- * the display driver expands the bytes while sending them to the panel.
+ * CONFIG_FB_RGB332: the framebuffer holds one byte per pixel instead of two,
+ * for the targets short of RAM. The byte was RRRGGGBB at first, hence the
+ * name; it is now the index of one of 256 RGB565 colours picked for what the
+ * interface draws (core/fb_palette.h, written by tools/fb_palette.py): the
+ * colours of the theme come out exact and their fades much closer. The
+ * drawing code keeps working on rgb565_t values, FB_GET / FB_PUT convert at
+ * the framebuffer and the display driver sends the colour of each index.
+ *
+ * Pictures do not go through the palette: gfx_drawRow565 and
+ * gfx_drawImage332Direct send their rows to the panel in full colour, the
+ * framebuffer only keeping the nearest indexes.
  *
  * Tried and dropped (2026-11-16, RD-55): ordered dithering of the three
  * components. With only 4 levels of blue it covered the dark background with
@@ -129,18 +136,27 @@ static rgb565_t _true2highColor(color_t true_color)
 }
 
 #ifdef CONFIG_FB_RGB332
+#define FB_PALETTE_IMPL
+#include <core/fb_palette.h>
+
+/* index of the colour (r << 11) | (g << 5) | b */
+static inline uint8_t _word2fb(uint16_t v)
+{
+    return fbLut[((v >> 12) << 9) | (((v >> 6) & 31) << 4) | ((v >> 1) & 15)];
+}
+
 static inline uint8_t _high2fb(rgb565_t c)
 {
-    return (uint8_t) (((c.r >> 2) << 5) | ((c.g >> 3) << 2) | (c.b >> 3));
+    return fbLut[((uint16_t) (c.r >> 1) << 9) | ((uint16_t) (c.g >> 1) << 4) | (c.b >> 1)];
 }
 
 static inline rgb565_t _fb2high(uint8_t p)
 {
-    uint8_t r = p >> 5, g = (p >> 2) & 7, b = p & 3;
+    uint16_t v = fbPalette[p];
     rgb565_t c;
-    c.r = (r << 2) | (r >> 1);
-    c.g = (g << 3) | g;
-    c.b = (b << 3) | (b << 1) | (b >> 1);
+    c.r = v >> 11;
+    c.g = (v >> 5) & 63;
+    c.b = v & 31;
     return c;
 }
 #define FB_GET(i)    _fb2high(framebuffer[i])
@@ -276,9 +292,8 @@ void gfx_drawImage565(point_t pos, uint16_t w, uint16_t h, const uint16_t *pix)
 #ifdef CONFIG_FB_RGB332
         for(int16_t i = 0; i < n; i++)
         {
-            uint16_t v = pix[y * w + sx + i];
             framebuffer[(x0 + i + offX) + (sy + offY) * CONFIG_SCREEN_WIDTH] =
-                (uint8_t) (((v >> 13) << 5) | (((v >> 8) & 7) << 2) | ((v >> 3) & 3));
+                _word2fb(pix[y * w + sx + i]);
         }
 #else
         memcpy(&framebuffer[(x0 + offX) + (sy + offY) * CONFIG_SCREEN_WIDTH], &pix[y * w + sx],
@@ -302,8 +317,75 @@ void gfx_drawImage332(point_t pos, uint16_t w, uint16_t h, const uint8_t *pix)
         int16_t n = w - sx;
         if(x0 + n > gfx_scrW) n = gfx_scrW - x0;
         if(n <= 0) continue;
-        memcpy(&framebuffer[(x0 + offX) + (sy + offY) * CONFIG_SCREEN_WIDTH], &pix[y * w + sx],
-               (size_t) n);
+        uint8_t *to = &framebuffer[(x0 + offX) + (sy + offY) * CONFIG_SCREEN_WIDTH];
+        for(int16_t i = 0; i < n; i++) to[i] = fbFrom332[pix[y * w + sx + i]];
+    }
+}
+
+/*
+ * Rows sent to the panel in full colour. The framebuffer gets the nearest
+ * indexes, and the display driver remembers that the row is on the panel:
+ * the next render leaves it alone as long as nothing else draws on it. A row
+ * that something draws over afterwards goes back to the palette.
+ */
+bool display_directWanted(uint8_t row, const void *fb, bool ifChanged);
+void display_directRow(uint8_t row, const uint16_t *pix, const void *fb);
+
+static uint16_t directLine[CONFIG_SCREEN_WIDTH];
+
+/* the n points of the framebuffer row at x0 are set: their colours are in
+ * directLine, the rest of the row is filled from the framebuffer */
+static void directSend(int16_t row, int16_t x0, int16_t n)
+{
+    const uint8_t *fb = &framebuffer[row * CONFIG_SCREEN_WIDTH];
+    for(int16_t x = 0; x < x0; x++) directLine[x] = fbPalette[fb[x]];
+    for(int16_t x = x0 + n; x < CONFIG_SCREEN_WIDTH; x++) directLine[x] = fbPalette[fb[x]];
+    display_directRow((uint8_t) row, directLine, framebuffer);
+}
+
+void gfx_drawRow565(int16_t y, const uint16_t *pix, uint16_t n)
+{
+    if((y < 0) || (y >= gfx_scrH)) return;
+    if(n > gfx_scrW) n = gfx_scrW;
+    int16_t  row = y + offY;
+    uint8_t *to  = &framebuffer[offX + row * CONFIG_SCREEN_WIDTH];
+    for(uint16_t i = 0; i < n; i++)
+    {
+        to[i] = _word2fb(pix[i]);
+        directLine[offX + i] = pix[i];
+    }
+    directSend(row, offX, (int16_t) n);
+}
+
+void gfx_drawImage332Direct(point_t pos, uint16_t w, uint16_t h, const uint8_t *pix,
+                            uint16_t first, int16_t skip)
+{
+    if(first > 0) gfx_drawImage332(pos, w, (first < h) ? first : h, pix);
+    /* the picture is at the left edge or to the right of it; cut at the right */
+    uint16_t stride = w;
+    if((pos.x < 0) || (pos.x >= gfx_scrW)) return;
+    if(w > gfx_scrW - pos.x) w = (uint16_t) (gfx_scrW - pos.x);
+    for(uint16_t y = first; y < h; y++)
+    {
+        int16_t sy = pos.y + y;
+        if((sy < 0) || (sy >= gfx_scrH) || ((int16_t) y == skip)) continue;
+        int16_t        row = sy + offY;
+        int16_t        x0  = pos.x + offX;
+        const uint8_t *src = &pix[y * stride];
+        uint8_t       *to  = &framebuffer[x0 + row * CONFIG_SCREEN_WIDTH];
+        for(uint16_t i = 0; i < w; i++) to[i] = fbFrom332[src[i]];
+        /* a picture being received is drawn at every frame: only the rows
+         * that changed are sent again */
+        if(!display_directWanted((uint8_t) row, framebuffer, true)) continue;
+        for(uint16_t i = 0; i < w; i++)
+        {
+            uint8_t p = src[i];
+            uint8_t r = p >> 5, g = (p >> 2) & 7, b = p & 3;
+            directLine[x0 + i] = (uint16_t) ((((r << 2) | (r >> 1)) << 11)
+                                           | (((g << 3) | g) << 5)
+                                           | ((b << 3) | (b << 1) | (b >> 1)));
+        }
+        directSend(row, x0, (int16_t) w);
     }
 }
 #endif

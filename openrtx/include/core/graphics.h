@@ -183,6 +183,21 @@ void gfx_drawImage565(point_t pos, uint16_t w, uint16_t h, const uint16_t *pix);
 void gfx_drawImage332(point_t pos, uint16_t w, uint16_t h, const uint8_t *pix);
 
 /**
+ * One row of a picture, n RGB565 points from the left edge, sent to the panel
+ * in full colour (CONFIG_FB_RGB332: the framebuffer only holds a palette).
+ * For rows nothing else draws on.
+ */
+void gfx_drawRow565(int16_t y, const uint16_t *pix, uint16_t n);
+
+/**
+ * RGB332 picture drawn at every frame, in full colour from its row `first`
+ * on (the rows above go through the palette: something is drawn over them),
+ * except the row `skip` (-1: none) left to what is drawn there.
+ */
+void gfx_drawImage332Direct(point_t pos, uint16_t w, uint16_t h, const uint8_t *pix,
+                            uint16_t first, int16_t skip);
+
+/**
  * Draw a horizontal line with specified vertical position and width.
  * @param y: vertical position, in pixel coordinates.
  * @param height: line height, in pixel coordinates.

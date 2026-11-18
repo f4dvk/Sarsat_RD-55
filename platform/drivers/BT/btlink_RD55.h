@@ -6,7 +6,8 @@
  * The module is a transparent serial bridge (BLE service FFE0, characteristic
  * FFE1): what the phone writes comes out on the serial port, what the radio
  * sends is notified to the phone. Writes of 240 bytes or more are lost by the
- * module, so a frame is at most 198 bytes and goes in one write.
+ * module: a frame is at most 202 bytes (a full DATA frame) and goes in one
+ * write, a size proven by the transfers.
  *
  * Frame, both ways:   A5  type  seq  len  payload[len]  crc_hi  crc_lo
  * crc = CRC-16/CCITT (XMODEM: polynomial 0x1021, start 0) of type, seq, len and payload. The radio

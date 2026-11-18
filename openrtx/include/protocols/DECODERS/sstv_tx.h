@@ -2,15 +2,15 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
  * sstv_tx.h -- SSTV picture transmission: the audio of a 320 x 256 colour
- * picture in Scottie 1, Martin 1, PD90 or PD120, made block by block for the
+ * picture in Scottie 1, Martin 1, PD90, PD120 or Robot 36, made block by block for the
  * MCU -> transmitter audio stream (the one of the APRS frames and of the
  * 1750 Hz key).
  *
  * The picture is asked row by row to a callback, in rising order, so that it
  * never has to be in RAM: one row at a time (two for the PD modes, which send
  * the colour of a pair of rows once). The callback is told the size of the
- * picture the mode sends, 320 x 256 or, for PD120, 640 x 496: what it makes of
- * its own picture at that size is its business.
+ * picture the mode sends, 320 x 256, 640 x 496 for PD120 or 320 x 240 for
+ * Robot 36: what it makes of its own picture at that size is its business.
  *
  * Timings from the SSTV Handbook (OK2MNM) and the Sarsat UV-K5 / RP2040
  * firmware, which sends the same four modes.
@@ -25,7 +25,7 @@
 extern "C" {
 #endif
 
-enum sstvMode { SSTV_SCOTTIE1 = 0, SSTV_MARTIN1, SSTV_PD90, SSTV_PD120, SSTV_MODE_N };
+enum sstvMode { SSTV_SCOTTIE1 = 0, SSTV_MARTIN1, SSTV_PD90, SSTV_PD120, SSTV_ROBOT36, SSTV_MODE_N };
 
 #define SSTV_W 320              /* Scottie 1, Martin 1, PD90 */
 #define SSTV_H 256
@@ -60,6 +60,7 @@ typedef struct
     uint32_t    rate;
     uint32_t    inc1500, incPix;        /* black, and Q4 step per level      */
     uint32_t    pixQ;                   /* one point, Q24 samples            */
+    uint32_t    scanQ;                  /* one point of the scan in progress */
     sstv_row_fn row;
     uint8_t    *work;
 }

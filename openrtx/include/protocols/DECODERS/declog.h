@@ -79,6 +79,11 @@ bool     declog_getTop(declog_entry_t *out, uint32_t *total);
  * (host bench) returns 0, the firmware gives rtx_getRssiPeak() (rtx.cpp). */
 int16_t  declog_rssiNow(void);
 
+/* Where the radio is, in 1e-5 degrees, when its GPS has a fix: for the
+ * distance and bearing of a received station. Weak default (host bench):
+ * false, the firmware gives the GPS position (rtx.cpp). */
+bool     declog_herePos(int32_t *lat_e5, int32_t *lon_e5);
+
 /* Entry building helpers */
 void     declog_init(declog_entry_t *e, uint32_t key);
 void     declog_add(declog_entry_t *e, uint8_t color, const char *fmt, ...)

@@ -697,7 +697,7 @@ static bool chanDmr(void)
 /* speeds of the Bluetooth probe, 0 = off */
 static const uint32_t btBauds[6] = { 0, 9600, 19200, 38400, 57600, 115200 };
 static uint8_t sstvSel = 0;         /* SSTV mode last chosen, until power-off */
-static bool      sstvView      = false;     /* SstvView: the picture alone, until a key */
+static bool      sstvView      = false;     /* SstvView: the picture alone, until EXIT */
 static long long sstvImgArmed  = -100000;   /* first MENU on SstvImg */
 static bool      sstvImgDone   = false;     /* a write was tried since */
 static int8_t    sstvImgResult = 0;
@@ -1336,7 +1336,10 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
         case V_GPS:
             /* on: the fix and the satellites used, as soon as there are some */
             if(!v) snprintf(buf, len, "OFF");
-            else if(last_state.gps_data.fix_quality == 0) snprintf(buf, len, "no fix");
+            else if(last_state.gps_data.fix_quality == FIX_QUALITY_NO_FIX) snprintf(buf, len, "no fix");
+            /* position kept from the last fix, none any more: as GPSInf and
+             * the main screen say it (it used to read "fix n sat" here) */
+            else if(last_state.gps_data.fix_quality == FIX_QUALITY_ESTIMATED) snprintf(buf, len, "fix lost");
             else snprintf(buf, len, "fix %u sat", last_state.gps_data.satellites_tracked);
             break;
         case V_GPSINF:
@@ -1564,7 +1567,7 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
             chanToAprs(ui);
             break;
         case V_SSTVVIEW:
-            /* the picture that would be sent, until a key is pressed */
+            /* the picture that would be sent, until EXIT */
             if(sstvsend_state() != SSTVSEND_TX) sstvView = true;
             break;
         case V_SSTVIMG:
@@ -1725,10 +1728,12 @@ void v6_menuKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
         if(msg.keys & KEY_ESC) sstvsend_stop();
         return;
     }
-    /* SstvView: any key closes the picture */
+    /* SstvView: EXIT closes the picture */
     if(sstvView)
     {
-        sstvView = false;
+        /* EXIT only: the key that opened the picture is often still held
+         * when a JPEG picture is at last drawn */
+        if(msg.keys & KEY_ESC) sstvView = false;
         return;
     }
 #endif
@@ -1887,11 +1892,10 @@ void v6_menuKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
 
 #ifdef PLATFORM_RD55
 /*
- * SSTV picture on the air: the picture itself, at half size (the screen is
- * exactly half of it), dark where it is still to be sent and at full
- * brightness where it has been, with a line at the row going out. PD120 only
- * sends rows 4 to 251: they are shown as sent, with the two bands the mode
- * leaves out in black.
+ * SSTV picture on the air: the picture itself, at the size of the screen,
+ * dark where it is still to be sent and at full brightness where it has been,
+ * with a line at the row going out. The picture has the shape the mode sends
+ * (PD120 and Robot 36 are a little less tall), black above and below.
  */
 static bool     sstvShown = false;      /* the picture is on the screen */
 static uint16_t sstvDone  = 0;          /* its rows already shown as sent */
@@ -1899,13 +1903,17 @@ static uint16_t sstvDone  = 0;          /* its rows already shown as sent */
 static void sstvTxDraw(uint8_t mode, bool view)
 {
     static uint8_t   row[3][SSTV_W / 2];    /* one row of the screen, R G B */
-    static uint8_t   out[SSTV_W / 2];
+    static uint16_t  out[SSTV_W / 2];       /* RGB565: sent to the panel as it is */
     static uint32_t  mem[(SSTVIMG_MEM_VIEW + 3) / 4];       /* to decode a JPEG picture */
     static sstvimg_t img;
 
-    bool     pd120 = (mode == SSTV_PD120);
-    uint16_t first = pd120 ? 2 : 0;                         /* screen rows of the picture */
-    uint16_t rows  = (uint16_t) (SSTV_H / 2 - 2 * first);
+    /* rows of the screen the picture of the mode takes: 128 for 320 x 256,
+     * 124 for PD120, 120 for Robot 36, centred */
+    uint16_t pw = SSTV_W, ph = SSTV_H;
+    sstvtx_size(mode, &pw, &ph);
+    uint16_t rows  = (uint16_t) (((uint32_t) ph * (SSTV_W / 2)) / pw);
+    if(rows > SSTV_H / 2) rows = SSTV_H / 2;
+    uint16_t first = (uint16_t) ((SSTV_H / 2 - rows) / 2);
     /* screen margins set (Service -> Marg): the right and bottom edges are cut */
     uint16_t cols  = (SCREEN_W < SSTV_W / 2) ? (uint16_t) SCREEN_W : SSTV_W / 2;
     uint16_t shown = (SCREEN_H < (int16_t) (rows + first)) ? (uint16_t) (SCREEN_H - first) : rows;
@@ -1945,10 +1953,9 @@ static void sstvTxDraw(uint8_t mode, bool view)
             {
                 uint16_t r = row[0][x], g = row[1][x], b = row[2][x];
                 if(dark) { r /= 3; g /= 3; b /= 3; }
-                out[x] = (uint8_t) ((r & 0xE0) | ((g >> 3) & 0x1C) | (b >> 6));
+                out[x] = (uint16_t) (((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
             }
-            point_t o = {0, (int16_t) (y + first)};
-            gfx_drawImage332(o, cols, 1, out);
+            gfx_drawRow565((int16_t) (y + first), out, cols);
         }
         if(!dark) break;
         /* first frame: the dark picture, then what is already sent */
@@ -1967,6 +1974,14 @@ static void sstvTxDraw(uint8_t mode, bool view)
     char txt[24];
     snprintf(txt, sizeof(txt), "%s %u%%  EXIT:stop", sstvModeNames[mode], sstvsend_percent());
     th_chip(2, SCREEN_H - 14, 11, FONT_SIZE_6PT, th_panel, th_amber, txt);
+}
+#endif
+
+#ifdef PLATFORM_RD55
+/* the picture is shown alone (SSTV -> View): the screen stays on */
+bool v6_sstvViewOn(void)
+{
+    return sstvView;
 }
 #endif
 

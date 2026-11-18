@@ -18,7 +18,7 @@ static void row(uint16_t y, uint16_t w, uint16_t h, uint8_t *r, uint8_t *g, uint
     lastRow = y;
     /* the 320 x 256 test picture; at 640 x 496 its rows 4..251, every point doubled */
     int k  = w / SSTV_W;
-    int sy = (h == SSTV_H) ? y : 4 + y / 2;
+    int sy = (h == SSTV_H) ? y : (h == 240) ? 8 + y : 4 + y / 2;      /* Robot 36: rows 8..247 */
     for(int x = 0; x < w; x++) { r[x] = img[sy][x / k][0]; g[x] = img[sy][x / k][1]; b[x] = img[sy][x / k][2]; }
 }
 

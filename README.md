@@ -10,7 +10,7 @@
 > externe (200 canaux créés depuis le poste, le n° 200 étant le canal APRS),
 > émission au micro avec trois puissances, CTCSS et DCS dans les deux sens,
 > 1750 Hz, émission APRS sur le canal 200 avec écoute préalable, GPS et
-> SmartBeaconing, **émission SSTV** (Scottie 1, Martin 1, PD90, PD120) d'un
+> SmartBeaconing, **émission SSTV** (Scottie 1, Martin 1, PD90, PD120, Robot 36) d'un
 > logo ou d'une **photo reçue par Bluetooth**.
 > Pas de DMR sur ce poste.
 >
@@ -19,13 +19,20 @@
 > met ou non le bandeau avec l'indicatif (`Call`) ; `Image` dit ce qui est en
 > mémoire (logo du firmware, logo ou photo en flash externe) et y remet le
 > logo ; `BT` ouvre la réception d'une image par Bluetooth, et se coupe après
-> le transfert ou cinq minutes sans activité.
+> le transfert ou cinq minutes sans activité ; il est toujours éteint au
+> démarrage. `View` se ferme par EXIT. En réception, un départ sur du souffle
+> est abandonné après quelques lignes, et une image d'un autre mode qui
+> commence pendant une réception prend la place de celle en cours.
 > - Photo : JPEG de base (non progressif) jusqu'à 640×496, émis en pleine
 >   définition en PD120 et réduit de moitié dans les autres modes ; 180 Ko au
 >   plus. Décodeur : `platform/drivers/SSTV/jpgd.c`.
 > - Envoi depuis un PC : `python3 tools/rd55_btsend.py photo.jpg` (paquet
 >   Python `bleak`). Le protocole est décrit dans
 >   `platform/drivers/BT/btlink_RD55.h` ; environ 1,4 Ko/s.
+> - Envoi depuis un téléphone : application Android « RD-55 SSTV » du dossier
+>   `android/` (photo de la galerie ou de l'appareil, cadrage, 640×496 ou
+>   320×256, réglage de la qualité, débit et temps restant affichés).
+>   Construction : `cd android && ./gradlew assembleRelease`.
 > - Logo : `tools/sstv_logo.py` (table du firmware, ou `--bin` pour l'envoyer).
 > - **Module Bluetooth** : pont série BLE « WX_UART2BLE » (service FFE0,
 >   caractéristique FFE1) sur USART3, alimenté par PB7. Ce firmware le pilote
@@ -33,6 +40,14 @@
 >   fois par Service → BTprobe (module relié au câble de programmation, PTT
 >   inactif pendant ce temps), module non connecté : `at+baud=115200`. Pour
 >   revenir au firmware d'origine : BTprobe sur 115200, puis `at+baud=19200`.
+> - **Écran** : l'image écran tient sur un octet par point, faute de RAM.
+>   Cet octet désigne une couleur 16 bits d'une palette de 256 tirée des
+>   couleurs du thème (`tools/fb_palette.py` → `openrtx/include/core/fb_palette.h`,
+>   à relancer après un changement de couleurs) ; les photos (View, aperçu
+>   d'émission, image reçue) vont à l'écran en 16 bits sans passer par elle.
+> - **APRS** : avec un fix GPS, la fiche d'une station reçue qui donne sa
+>   position affiche sa distance et son cap. Quitter un mode ouvert depuis
+>   le menu ramène au menu.
 > - Tests sur PC : `tests/sstv_tx` (générateur, image, protocole Bluetooth),
 >   `tests/jpgd` (décodeur JPEG contre celui de PIL), et l'audio produit se
 >   décode avec `tests/decoders/test_dec sstv fichier.wav`.

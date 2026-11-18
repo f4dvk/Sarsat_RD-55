@@ -646,6 +646,21 @@ uint16_t c_sstv_decoder :: get_frequency_sample()
   return smoothed_sample_16;
 }
 
+// first sample of an image whose mode is in decode_mode
+void c_sstv_decoder :: begin_image()
+{
+  state = decode_line;
+  confirmed_sync_sample = sample_number;
+  pixel_accumulator = 0;
+  pixel_n = 0;
+  last_x = 0;
+  image_sample = 0;
+  sync_timeout = m_timeout;
+  good_syncs = 0;
+  start_checked = false;
+  alt_count = 0;
+}
+
 void c_sstv_decoder :: decode_sample(uint16_t sample, uint16_t &pixel_y, uint16_t &pixel_x, uint8_t &pixel_colour, uint8_t &pixel, bool &pixel_complete, bool &line_complete, bool &image_complete)
 {
 
@@ -720,13 +735,7 @@ void c_sstv_decoder :: decode_sample(uint16_t sample, uint16_t &pixel_y, uint16_
       {
         if( line_length > (99*modes[decode_mode].samples_per_line)/(100*m_scale) and line_length < (101*modes[decode_mode].samples_per_line)/(100*m_scale) )
         {
-          state = decode_line;
-          confirmed_sync_sample = sample_number;
-          pixel_accumulator = 0;
-          pixel_n = 0;
-          last_x = 0;
-          image_sample = 0;
-          sync_timeout = m_timeout;
+          begin_image();
         }
         else
         {
@@ -770,7 +779,25 @@ void c_sstv_decoder :: decode_sample(uint16_t sample, uint16_t &pixel_y, uint16_
         state = detect_sync;
         sync_counter = 0;
         image_complete = true;
+        m_end_reason = end_complete;
         break;
+      }
+
+      // Sarsat: two sync intervals of the right length are enough to start,
+      // and noise gives them now and then. A real picture then has a sync at
+      // nearly every line: after 8 lines with less than 2 of them, it was
+      // noise, given up at once instead of drawing noise for the timeout.
+      if(!start_checked && image_sample >= 8u*modes[decode_mode].samples_per_line)
+      {
+        start_checked = true;
+        if(good_syncs < 2)
+        {
+          state = detect_sync;
+          sync_counter = 0;
+          image_complete = true;
+          m_end_reason = end_false_start;
+          break;
+        }
       }
 
       //Auto Slant Correction
@@ -780,6 +807,8 @@ void c_sstv_decoder :: decode_sample(uint16_t sample, uint16_t &pixel_y, uint16_
         if( line_length > (99*modes[decode_mode].samples_per_line)/(100*m_scale) && line_length < (101*modes[decode_mode].samples_per_line)/(100*m_scale) )
         {
           sync_timeout = m_timeout; //reset timeout on each good sync pulse
+          if(good_syncs < 0xFFFF) good_syncs++;
+          alt_count = 0;
           const uint32_t samples_since_confirmed = sample_number-confirmed_sync_sample;
           const uint16_t num_lines = round(1.0*m_scale*samples_since_confirmed/modes[decode_mode].samples_per_line);
           if(m_auto_slant_correction)
@@ -787,10 +816,56 @@ void c_sstv_decoder :: decode_sample(uint16_t sample, uint16_t &pixel_y, uint16_
             mean_samples_per_line = mean_samples_per_line - (mean_samples_per_line >> 2) + ((m_scale*samples_since_confirmed/num_lines) >> 2);
           }
         }
+        // Sarsat: a sync interval that is the line of another mode, twice in
+        // a row: another picture began over this one, the decoder takes it.
+        // A multiple of the present line is only syncs missed, not a mode.
+        else
+        {
+          const uint32_t own = modes[decode_mode].samples_per_line/m_scale;
+          bool multiple = false;
+          for(uint32_t k = 2; k <= 6; ++k)
+          {
+            if(line_length > (99*k*own)/100 && line_length < (101*k*own)/100) multiple = true;
+          }
+          uint8_t found = num_modes;
+          uint32_t least_error = UINT32_MAX;
+          for(uint8_t mode = 0; mode < num_modes && !multiple; ++mode)
+          {
+            if(mode == decode_mode) continue;
+            if( line_length > (99*modes[mode].samples_per_line)/(100*m_scale) and line_length < (101*modes[mode].samples_per_line)/(100*m_scale) )
+            {
+              uint32_t error = abs((int32_t)(line_length)-(int32_t)(modes[mode].samples_per_line/m_scale));
+              if(error < least_error)
+              {
+                least_error = error;
+                found = mode;
+              }
+            }
+          }
+          if(found == num_modes)
+          {
+            if(!multiple) alt_count = 0;
+          }
+          else
+          {
+            alt_count = (alt_count != 0 && found == alt_mode) ? alt_count+1 : 1;
+            alt_mode = found;
+            if(alt_count >= 2)
+            {
+              decode_mode = (e_mode)found;
+              mean_samples_per_line = modes[found].samples_per_line;
+              begin_image();
+              last_y = 0;
+              image_complete = true;
+              m_end_reason = end_other_mode;
+              break;
+            }
+          }
+        }
       }
 
       //if no hsync seen, go back to idle
-      else
+      if(!sync_found)
       {
         sync_timeout--;
         if(!sync_timeout)
@@ -798,6 +873,7 @@ void c_sstv_decoder :: decode_sample(uint16_t sample, uint16_t &pixel_y, uint16_
           state = detect_sync;
           sync_counter = 0;
           image_complete = true;
+          m_end_reason = end_timeout;
           break;
         }
       }

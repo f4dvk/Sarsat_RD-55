@@ -1,0 +1,135 @@
+package fr.f4dvk.rd55sstv.link
+
+/**
+ * Protocole de transfert d'image vers le RD-55 Pro, tel que le poste le
+ * parle (platform/drivers/BT/btlink_RD55.h dans le depot du firmware, et
+ * l'outil de reference tools/rd55_btsend.py).
+ *
+ * Trame, dans les deux sens :  A5  type  seq  len  donnees[len]  crc_haut  crc_bas
+ * crc = CRC-16/CCITT (XMODEM : polynome 0x1021, depart 0) de type, seq, len
+ * et des donnees. Le poste repond a chaque trame valide par type | 0x80 et le
+ * meme seq. Les nombres sont en petit-boutiste.
+ */
+object Proto {
+    const val SOF = 0xA5
+    const val HELLO = 1
+    const val BEGIN = 2
+    const val DATA = 3
+    const val END = 4
+    const val ABORT = 5
+
+    const val FORMAT_LOGO = 0
+    const val FORMAT_JPEG = 1
+
+    const val OK = 0
+    const val REFUSED = 1
+    const val FLASH = 2
+    const val CHECKSUM = 3
+    const val BADREQ = 4
+    const val BUSY = 5
+
+    /**
+     * Le module Bluetooth perd les ecritures de 240 octets et plus. Une trame
+     * de donnees fait 202 octets au plus et tient dans une seule ecriture,
+     * taille eprouvee par les transferts depuis un PC.
+     */
+    const val MAX_WRITE = 202
+
+    fun statusText(status: Int): String = when (status) {
+        OK -> "terminé"
+        REFUSED -> "refusé : la zone image du poste contient d'autres données"
+        FLASH -> "erreur d'écriture dans la mémoire du poste"
+        CHECKSUM -> "l'image n'est pas arrivée intacte"
+        BADREQ -> "demande refusée par le poste"
+        BUSY -> "le poste est en train d'émettre une image"
+        else -> "réponse inconnue ($status)"
+    }
+
+    fun crc16(data: ByteArray, from: Int = 0, to: Int = data.size, start: Int = 0): Int {
+        var crc = start
+        for (i in from until to) {
+            crc = crc xor ((data[i].toInt() and 0xFF) shl 8)
+            repeat(8) {
+                crc = if (crc and 0x8000 != 0) ((crc shl 1) xor 0x1021) and 0xFFFF else (crc shl 1) and 0xFFFF
+            }
+        }
+        return crc
+    }
+
+    /**
+     * Somme de controle de l'image stockee : on part de 0 ; pour chaque bloc
+     * de 64 octets (le dernier peut etre plus court), CRC des deux octets de
+     * la valeur courante, poids fort d'abord, suivis du bloc.
+     */
+    fun pictureCrc(data: ByteArray): Int {
+        var sum = 0
+        val block = ByteArray(66)
+        var o = 0
+        while (o < data.size) {
+            val n = minOf(64, data.size - o)
+            block[0] = (sum shr 8).toByte()
+            block[1] = sum.toByte()
+            System.arraycopy(data, o, block, 2, n)
+            sum = crc16(block, 0, n + 2)
+            o += n
+        }
+        return sum
+    }
+
+    fun frame(type: Int, seq: Int, payload: ByteArray = ByteArray(0)): ByteArray {
+        require(payload.size <= 196)
+        val out = ByteArray(payload.size + 6)
+        out[0] = SOF.toByte()
+        out[1] = type.toByte()
+        out[2] = seq.toByte()
+        out[3] = payload.size.toByte()
+        System.arraycopy(payload, 0, out, 4, payload.size)
+        val crc = crc16(out, 1, 4 + payload.size)
+        out[4 + payload.size] = (crc shr 8).toByte()
+        out[5 + payload.size] = crc.toByte()
+        return out
+    }
+
+    fun le32(v: Int): ByteArray =
+        byteArrayOf(v.toByte(), (v shr 8).toByte(), (v shr 16).toByte(), (v shr 24).toByte())
+
+    fun readLe32(b: ByteArray, at: Int): Int =
+        (b[at].toInt() and 0xFF) or ((b[at + 1].toInt() and 0xFF) shl 8) or
+            ((b[at + 2].toInt() and 0xFF) shl 16) or ((b[at + 3].toInt() and 0xFF) shl 24)
+
+    fun beginPayload(format: Int, length: Int, crc: Int): ByteArray =
+        byteArrayOf(format.toByte()) + le32(length) + byteArrayOf(crc.toByte(), (crc shr 8).toByte())
+}
+
+/** Une reponse du poste. */
+class Reply(val type: Int, val seq: Int, val payload: ByteArray)
+
+/**
+ * Reassemble les reponses du poste a partir des morceaux que le Bluetooth
+ * livre : une reponse peut arriver coupee en deux, ou collee a la suivante.
+ */
+class ReplyParser {
+    private var buf = ByteArray(0)
+
+    fun feed(chunk: ByteArray): List<Reply> {
+        buf += chunk
+        val out = ArrayList<Reply>()
+        var i = 0
+        while (i < buf.size) {
+            if ((buf[i].toInt() and 0xFF) != Proto.SOF) { i++; continue }
+            if (buf.size - i < 4) break
+            val n = buf[i + 3].toInt() and 0xFF
+            if (n > 16) { i++; continue }               // les reponses sont courtes
+            if (buf.size - i < n + 6) break
+            val crc = Proto.crc16(buf, i + 1, i + 4 + n)
+            val got = ((buf[i + 4 + n].toInt() and 0xFF) shl 8) or (buf[i + 5 + n].toInt() and 0xFF)
+            if (crc == got) {
+                out += Reply(buf[i + 1].toInt() and 0xFF, buf[i + 2].toInt() and 0xFF,
+                    buf.copyOfRange(i + 4, i + 4 + n))
+                i += n + 6
+            } else i++
+        }
+        buf = buf.copyOfRange(i, buf.size)
+        return out
+    }
+}

@@ -13,7 +13,7 @@ img: img.c ../../platform/drivers/SSTV/jpgd.c ../../platform/drivers/SSTV/sstv_i
 
 test: all
 	python3 -c "from PIL import Image; Image.open('card.png').convert('RGB').tobytes() and open('card.rgb','wb').write(Image.open('card.png').convert('RGB').tobytes())"
-	for m in 0 1 2 3; do ./gen $$m card.rgb m$$m.wav || exit 1; done
+	for m in 0 1 2 3 4; do ./gen $$m card.rgb m$$m.wav || exit 1; done
 	./img F4DVK logo.rgb
 
 clean:

@@ -61,7 +61,23 @@ public:
                            (unsigned) ((view.srcLine + 1) * 100u / view.srcHeight));
                 declog_push(&e);
             }
-            if(done)
+            if(done && (end_reason() == end_false_start))
+            {
+                /* a start on noise, given up after a few lines: not a picture */
+                view.inProgress = false;
+            }
+            else if(done && (end_reason() == end_other_mode) && (view.srcHeight != 0))
+            {
+                /* another picture began over this one */
+                view.inProgress = false;
+                declog_entry_t e;
+                declog_init(&e, 0);
+                declog_add(&e, DL_TITLE, "SSTV %s", view.mode);
+                declog_add(&e, DL_WARN, "interrupted at %u%%",
+                           (unsigned) ((view.srcLine + 1) * 100u / view.srcHeight));
+                declog_push(&e);
+            }
+            else if(done)
             {
                 view.inProgress = false;
                 view.images++;

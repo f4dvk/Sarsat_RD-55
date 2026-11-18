@@ -9,6 +9,7 @@
  *   SPDX-License-Identifier: GPL-3.0-or-later                             *
  ***************************************************************************/
 
+#include <core/fb_palette.h>
 #include <stdbool.h>
 #include <interfaces/display.h>
 #include <interfaces/delays.h>
@@ -134,23 +135,32 @@ void display_terminate()
  */
 static uint32_t rowHash[CONFIG_SCREEN_HEIGHT];
 static bool     hashValid = false;
+/* rows on the panel in full colour (display_directRow), not from the palette */
+static uint8_t  directRows[(CONFIG_SCREEN_HEIGHT + 7) / 8];
+
+static uint32_t hashOf(const uint8_t *row)
+{
+    const uint32_t *w = (const uint32_t *) row;
+    uint32_t h = 2166136261u;
+    for(uint8_t i = 0; i < CONFIG_SCREEN_WIDTH / 4; i++)
+        h = (h ^ w[i]) * 16777619u;
+    return h;
+}
 
 static void sendRows(uint8_t startRow, uint8_t endRow, const uint8_t *fb)
 {
-    /* One byte per pixel, RRRGGGBB (CONFIG_FB_RGB332), expanded to RGB565 */
+    /* One byte per pixel, the index of a colour of the palette */
     const uint8_t *pix = fb + (startRow * CONFIG_SCREEN_WIDTH);
     uint32_t count = (endRow - startRow + 1) * CONFIG_SCREEN_WIDTH;
 
     setWindow(startRow, endRow);
+    for(uint16_t y = startRow; y <= endRow; y++)
+        directRows[y >> 3] &= (uint8_t) ~(1 << (y & 7));
 
     /* The panel takes the most significant byte first. */
     for(; count > 0; count--)
     {
-        uint8_t  p = *pix++;
-        uint8_t  r = p >> 5, g = (p >> 2) & 7, b = p & 3;
-        uint16_t v = (uint16_t) ((((r << 2) | (r >> 1)) << 11)
-                               | (((g << 3) | g) << 5)
-                               | ((b << 3) | (b << 1) | (b >> 1)));
+        uint16_t v = fbPalette[*pix++];
         spiSend(v >> 8);
         spiSend(v & 0xFF);
     }
@@ -170,10 +180,7 @@ void display_renderRows(uint8_t startRow, uint8_t endRow, void *fb)
 
     for(uint16_t y = startRow; y <= endRow; y++)
     {
-        const uint32_t *w = (const uint32_t *) (pix + y * CONFIG_SCREEN_WIDTH);
-        uint32_t h = 2166136261u;
-        for(uint8_t i = 0; i < CONFIG_SCREEN_WIDTH / 4; i++)
-            h = (h ^ w[i]) * 16777619u;
+        uint32_t h = hashOf(pix + y * CONFIG_SCREEN_WIDTH);
 
         bool changed = (!hashValid) || (h != rowHash[y]);
         rowHash[y] = h;
@@ -190,6 +197,37 @@ void display_renderRows(uint8_t startRow, uint8_t endRow, void *fb)
     if((startRow == 0) && (endRow == CONFIG_SCREEN_HEIGHT - 1)) hashValid = true;
 
     gpio_setPin(LCD_CS);
+}
+
+/*
+ * Full colour rows. The framebuffer row holds the nearest palette indexes:
+ * its hash is kept as for a rendered row, so that the next render leaves the
+ * row alone until something else draws on it.
+ */
+bool display_directWanted(uint8_t row, const void *fb, bool ifChanged)
+{
+    if(row >= CONFIG_SCREEN_HEIGHT) return false;
+    if(!ifChanged || !hashValid) return true;
+    if((directRows[row >> 3] & (1 << (row & 7))) == 0) return true;
+    return hashOf((const uint8_t *) fb + row * CONFIG_SCREEN_WIDTH) != rowHash[row];
+}
+
+void display_directRow(uint8_t row, const uint16_t *pix, const void *fb)
+{
+    if(row >= CONFIG_SCREEN_HEIGHT) return;
+
+    gpio_clearPin(LCD_CS);
+    setWindow(row, row);
+    for(uint16_t x = 0; x < CONFIG_SCREEN_WIDTH; x++)
+    {
+        spiSend(pix[x] >> 8);
+        spiSend(pix[x] & 0xFF);
+    }
+    spiFlush();
+    gpio_setPin(LCD_CS);
+
+    rowHash[row] = hashOf((const uint8_t *) fb + row * CONFIG_SCREEN_WIDTH);
+    directRows[row >> 3] |= (uint8_t) (1 << (row & 7));
 }
 
 void display_render(void *fb)

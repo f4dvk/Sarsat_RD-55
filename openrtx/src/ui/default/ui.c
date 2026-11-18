@@ -1306,11 +1306,15 @@ static void _ui_drawHud(void)
     const color_t brk = {  0, 150, 200, 255};
 
     gfx_fillScreen(hudBg);
+#ifndef PLATFORM_RD55
+    /* scan lines: not on the RD-55, where the user finds them unpleasant
+     * on this panel (2026-11-18) */
     for(int16_t y = 1; y < H; y += 3)
     {
         point_t p = {0, y};
         gfx_drawRect(p, (uint16_t) W, 1, th_rgb(3, 10, 22), true);
     }
+#endif
 
     /* corner brackets */
     const int16_t a = 10;
@@ -1598,10 +1602,15 @@ static void _ui_aprsTick(long long now)
     _ui_exitStandby(now);
 }
 
+/* the mode in use was opened from the menu: leaving it goes back there, at
+ * the entry it was opened from, instead of the VFO (user, 2026-11-18) */
+static bool modeFromMenu = false;
+
 void _ui_openMode(uint8_t kind, bool *sync_rtx)
 {
     if(kind >= DEC_COUNT) return;
     const modeDef_t *m = _ui_modeDef(kind);
+    modeFromMenu = (state.ui_screen == MENU_TOP);
 
     if((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM))
         ui_state.last_main_state = state.ui_screen;
@@ -1669,7 +1678,8 @@ void _ui_closeMode(bool *sync_rtx)
     state.dec_restore = false;
     state.txDisable = false;
     *sync_rtx = true;
-    state.ui_screen = ui_state.last_main_state;
+    state.ui_screen = modeFromMenu ? MENU_TOP : ui_state.last_main_state;
+    modeFromMenu = false;
 }
 
 static void _ui_sarsatEnter(bool *sync_rtx)
@@ -3656,6 +3666,8 @@ void ui_updateFSM(bool *sync_rtx)
 #ifdef PLATFORM_RD55
         // an SSTV picture on the air keeps the screen on: it shows its progress
         if(sstvsend_state() == SSTVSEND_TX) volMoved = true;
+        // and so does the picture shown alone (SSTV -> View), until a key closes it
+        if(v6_sstvViewOn()) volMoved = true;
 #endif
         if (txOngoing || sqlLight || volMoved)
         {

@@ -437,8 +437,12 @@ static void drawFreqBox(const char *label, color_t labelColor)
 {
     /* faint scan lines inside the box, then the corner brackets */
     color_t bc = bandColor();
+#ifndef CONFIG_FB_RGB332
+    /* one byte per pixel: the palette has no tint that faint, the nearest
+     * one draws plain stripes behind the frequency (user, 2026-11-18) */
     for(int16_t y = FBOX_T + 3; y < FBOX_B - 1; y += 3)
         hline(8, y, SCREEN_W - 16, mix(c_bg, bc, 22));
+#endif
     brackets(2, FBOX_T, SCREEN_W - 3, FBOX_B, 7, mix(c_bg, bc, 210));
     if(label != NULL)
         aa_text(AA_TINY, 7, FLABEL_Y, labelColor, label);

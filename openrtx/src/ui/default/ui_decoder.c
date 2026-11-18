@@ -429,7 +429,13 @@ static void drawSstv(ui_state_t *ui)
     {
         point_t o = {0, 0};
 #ifdef PLATFORM_RD55
-        gfx_drawImage332(o, SSTV_VIEW_W, SSTV_VIEW_H, v->pix);
+        /* full colour, but for the rows of the status chip and the row of
+         * the marker, which go through the palette of the framebuffer */
+        int16_t mark = -1;
+        if((ui->dec_view == 0) && v->inProgress && (v->srcHeight != 0))
+            mark = (int16_t) (((uint32_t) (v->srcLine + 1) * SSTV_VIEW_H) / v->srcHeight);
+        gfx_drawImage332Direct(o, SSTV_VIEW_W, SSTV_VIEW_H, v->pix,
+                               (ui->dec_view == 0) ? 14 : 0, mark);
 #else
         gfx_drawImage565(o, SSTV_VIEW_W, SSTV_VIEW_H, v->pix);
 #endif

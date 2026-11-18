@@ -17,6 +17,7 @@
  * to be free: fine for a probe typed by hand, not a way to move data.
  */
 
+#include "drivers/SSTV/sstv_image_RD55.h"
 #include "peripherals/gpio.h"
 #include "hwconfig.h"
 #include "air32f103.h"
@@ -133,6 +134,17 @@ void rd55bt_write(const uint8_t *data, size_t len)
 
 void rd55bt_task(void)
 {
+    // The radio always starts with the link off, whatever was saved: the
+    // module shares its pin with the PTT, and nobody wants it on unasked.
+    static bool started = false;
+    if(!started)
+    {
+        started = true;
+        state.settings.bt_enabled = 0;
+        // the stored picture is checked now, not when the SSTV menu opens
+        sstvimg_prime();
+    }
+
     // the probe has the port to itself
     bool want = (state.settings.bt_enabled != 0) && (probeBaud == 0);
     if(want != linkOn)

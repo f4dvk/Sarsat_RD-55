@@ -360,6 +360,7 @@ void v6_inputTick(ui_state_t *ui);
 void v6_menuOpen(ui_state_t *ui);
 void v6_menuKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx);
 void v6_menuDraw(ui_state_t *ui);
+bool v6_sstvViewOn(void);
 void v6_updateVfoTx(void);
 void v6_drawSqlMes(ui_state_t *ui);
 void v6_drawAmbe(ui_state_t *ui);

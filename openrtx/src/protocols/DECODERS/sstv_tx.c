@@ -17,41 +17,62 @@
 #define COMP(t, c) ((t)->work + (c) * SSTV_WMAX)
 #define TMP(t, c)  ((t)->work + (4 + (c)) * SSTV_WMAX)
 
-enum { P_END = 0, P_TONE, P_SCAN };
+/* P_SCAN2 and P_TONE2: what the odd lines send in their place (Robot 36) */
+enum { P_END = 0, P_TONE, P_SCAN, P_SCAN2, P_TONE2 };
 
 typedef struct
 {
     uint8_t  kind;
-    uint8_t  comp;      /* P_SCAN: component sent                         */
-    uint16_t hz;        /* P_TONE                                         */
-    uint32_t ns;        /* P_TONE: duration                               */
+    uint8_t  comp;      /* P_SCAN: component sent; P_SCAN2: on the even lines,
+                           the odd ones send comp2                        */
+    uint16_t hz;        /* P_TONE; P_TONE2: on the even lines             */
+    uint32_t ns;        /* P_TONE: duration; scans: one point, 0 = the
+                           point of the mode                              */
+    uint8_t  comp2;     /* P_SCAN2: component of the odd lines            */
+    uint16_t hz2;       /* P_TONE2: tone of the odd lines                 */
 }
 part_t;
 
 /* Scottie 1: green, blue, then the sync pulse in front of the red */
 static const part_t lineScottie[] =
 {
-    {P_TONE, 0, 1500, 1500000}, {P_SCAN, 1, 0, 0},
-    {P_TONE, 0, 1500, 1500000}, {P_SCAN, 2, 0, 0},
-    {P_TONE, 0, 1200, 9000000}, {P_TONE, 0, 1500, 1500000}, {P_SCAN, 0, 0, 0},
-    {P_END, 0, 0, 0}
+    {P_TONE, 0, 1500, 1500000, 0, 0}, {P_SCAN, 1, 0, 0, 0, 0},
+    {P_TONE, 0, 1500, 1500000, 0, 0}, {P_SCAN, 2, 0, 0, 0, 0},
+    {P_TONE, 0, 1200, 9000000, 0, 0}, {P_TONE, 0, 1500, 1500000, 0, 0}, {P_SCAN, 0, 0, 0, 0, 0},
+    {P_END, 0, 0, 0, 0, 0}
 };
 /* Martin 1: sync, then green, blue, red */
 static const part_t lineMartin[] =
 {
-    {P_TONE, 0, 1200, 4862000}, {P_TONE, 0, 1500, 572000}, {P_SCAN, 1, 0, 0},
-    {P_TONE, 0, 1500, 572000},  {P_SCAN, 2, 0, 0},
-    {P_TONE, 0, 1500, 572000},  {P_SCAN, 0, 0, 0},
-    {P_TONE, 0, 1500, 572000},
-    {P_END, 0, 0, 0}
+    {P_TONE, 0, 1200, 4862000, 0, 0}, {P_TONE, 0, 1500, 572000, 0, 0}, {P_SCAN, 1, 0, 0, 0, 0},
+    {P_TONE, 0, 1500, 572000, 0, 0},  {P_SCAN, 2, 0, 0, 0, 0},
+    {P_TONE, 0, 1500, 572000, 0, 0},  {P_SCAN, 0, 0, 0, 0, 0},
+    {P_TONE, 0, 1500, 572000, 0, 0},
+    {P_END, 0, 0, 0, 0, 0}
 };
 /* PD: sync, brightness of the first row, R-Y and B-Y of the pair, brightness
  * of the second row */
 static const part_t linePd[] =
 {
-    {P_TONE, 0, 1200, 20000000}, {P_TONE, 0, 1500, 2080000},
-    {P_SCAN, 0, 0, 0}, {P_SCAN, 1, 0, 0}, {P_SCAN, 2, 0, 0}, {P_SCAN, 3, 0, 0},
-    {P_END, 0, 0, 0}
+    {P_TONE, 0, 1200, 20000000, 0, 0}, {P_TONE, 0, 1500, 2080000, 0, 0},
+    {P_SCAN, 0, 0, 0, 0, 0}, {P_SCAN, 1, 0, 0, 0, 0}, {P_SCAN, 2, 0, 0, 0, 0}, {P_SCAN, 3, 0, 0, 0, 0},
+    {P_END, 0, 0, 0, 0, 0}
+};
+
+/*
+ * Robot 36: brightness on every line, at twice the speed of the colour; the
+ * colour of a pair of rows is shared, R-Y on the even lines and B-Y on the odd
+ * ones, announced by the tone in front of it (1500 or 2300 Hz). The components
+ * are the ones of the PD modes: brightness of the two rows in 0 and 3, R-Y in
+ * 1, B-Y in 2.
+ */
+static const part_t lineRobot36[] =
+{
+    {P_TONE,  0, 1200, 9000000, 0, 0},  {P_TONE, 0, 1500, 3000000, 0, 0},
+    {P_SCAN2, 0, 0, 275000, 3, 0},
+    {P_TONE2, 0, 1500, 4500000, 0, 2300}, {P_TONE, 0, 1900, 1500000, 0, 0},
+    {P_SCAN2, 1, 0, 137500, 2, 0},
+    {P_END, 0, 0, 0, 0, 0}
 };
 
 typedef struct
@@ -70,9 +91,10 @@ static const sstvdef_t modes[SSTV_MODE_N] =
     { lineMartin,  457600, 256, 44, 320, 256 },
     { linePd,      532000, 128, 99, 320, 256 },
     { linePd,      190000, 248, 95, 640, 496 },
+    { lineRobot36, 275000, 240,  8, 320, 240 },
 };
 
-const char *const sstvModeNames[SSTV_MODE_N] = { "Scottie1", "Martin1", "PD90", "PD120" };
+const char *const sstvModeNames[SSTV_MODE_N] = { "Scottie1", "Martin1", "PD90", "PD120", "Robot36" };
 
 #define LEAD_NS   300000000u    /* carrier alone before the header          */
 #define VIS_PARTS 13            /* then one more for Scottie: first sync     */
@@ -98,7 +120,8 @@ static uint64_t lineNs(const sstvdef_t *m)
 {
     uint64_t ns = 0;
     for(const part_t *p = m->parts; p->kind != P_END; p++)
-        ns += (p->kind == P_SCAN) ? (uint64_t) m->pixNs * m->width : p->ns;
+        ns += ((p->kind == P_SCAN) || (p->kind == P_SCAN2))
+              ? (uint64_t) ((p->ns != 0) ? p->ns : m->pixNs) * m->width : p->ns;
     return ns;
 }
 
@@ -159,9 +182,16 @@ static void loadLine(sstv_tx_t *t)
         return;
     }
 
-    // PD: a pair of rows, their colour sent once (the mean of the two)
+    // PD and Robot 36: a pair of rows, their colour sent once (the mean of
+    // the two). Robot 36 has one line per row: the pair is loaded on the
+    // even line and still there on the odd one.
     uint8_t *y0 = COMP(t, 0), *ry = COMP(t, 1), *by = COMP(t, 2), *y1 = COMP(t, 3);
     uint16_t ya = (uint16_t) (2 * t->line);
+    if(t->mode == SSTV_ROBOT36)
+    {
+        if(t->line & 1) return;
+        ya = t->line;
+    }
 
     t->row(ya, w, h, r, g, b);
     for(int x = 0; x < w; x++)
@@ -223,7 +253,7 @@ static bool next(sstv_tx_t *t)
             {
                 t->mute = false;
                 t->inc  = t->inc1500 + ((t->scan[t->px++] * t->incPix) >> 4);
-                t->t   += t->pixQ;
+                t->t   += t->scanQ;
                 t->segEnd = (uint32_t) ((t->t + (1u << 23)) >> 24);
                 return true;
             }
@@ -244,13 +274,15 @@ static bool next(sstv_tx_t *t)
         }
         if(t->part == 0) loadLine(t);
 
-        if(p->kind == P_SCAN)
+        bool odd = (t->line & 1) != 0;
+        if((p->kind == P_SCAN) || (p->kind == P_SCAN2))
         {
-            t->scan = COMP(t, p->comp);
-            t->px   = 0;
+            t->scan  = COMP(t, ((p->kind == P_SCAN2) && odd) ? p->comp2 : p->comp);
+            t->scanQ = (p->ns != 0) ? (uint32_t) nsToQ(p->ns, t->rate) : t->pixQ;
+            t->px    = 0;
             return next(t);
         }
-        tone(t, p->hz, p->ns);
+        tone(t, ((p->kind == P_TONE2) && odd) ? p->hz2 : p->hz, p->ns);
         t->part++;
     }
     else

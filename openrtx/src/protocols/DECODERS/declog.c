@@ -13,6 +13,12 @@
 static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
 static declog_t        log_;
 
+__attribute__((weak)) bool declog_herePos(int32_t *lat_e5, int32_t *lon_e5)
+{
+    (void) lat_e5; (void) lon_e5;
+    return false;
+}
+
 __attribute__((weak)) int16_t declog_rssiNow(void)
 {
     return 0;
