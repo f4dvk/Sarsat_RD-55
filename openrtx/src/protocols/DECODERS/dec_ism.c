@@ -32,6 +32,7 @@
 #include "protocols/DECODERS/rtl433.h"
 #ifdef PLATFORM_RD55
 #include "core/state.h"
+#include "interfaces/delays.h"              /* getTick() for the diagnostics */
 void rd55_consoleLine(const char *line);    /* platform.c, polled USART1 */
 #endif
 
@@ -75,7 +76,6 @@ static ook_t      *ook  = NULL;
 static fsk_t      *fsk  = NULL;
 static ism_work_t *work = NULL;
 static dec_dc_t    dc;
-static float       ookLp, ookK;     /* 3 kHz low-pass of the OOK branch */
 static uint32_t    blocks, packets, nOk, nRej;
 static uint32_t    rateHz, nSamples;
 static uint32_t    prevAt;              /* sample count at the kept packet */
@@ -795,11 +795,6 @@ static bool start(uint32_t rate)
     }
     ook_init(ook, (float) rate, onPacket, NULL);
     fsk_init(fsk, (float) rate, onFskBurst, NULL);
-    /* the OOK detector was tuned behind the receiver's 3 kHz low-pass
-     * (0x2B = 0x0500); the ISM mode now bypasses that filter for the FSK
-     * hiss metric (0x0700), so the OOK branch gets the same cut here */
-    ookLp = 0.0f;
-    ookK  = 1.0f - expf(-2.0f * 3.14159265f * 3000.0f / (float) rate);
     memset(&dc, 0, sizeof(dc));
     blocks = packets = nOk = nRej = 0;
     rateHz = rate;
@@ -815,8 +810,11 @@ static void feed(const int16_t *adc, size_t n)
     for(size_t i = 0; i < n; i++)
     {
         nSamples++;
-        ookLp += ((float) dec_sample(&dc, adc[i]) - ookLp) * ookK;
-        ook_sample(ook, ookLp);
+        /* unfiltered: the wide hiss (0x2B = 0x0700) IS the detector's
+         * signal -- a software 3 kHz low-pass here, meant to stand in for
+         * the receiver filter the ISM mode bypasses, erased the pulse
+         * edges and killed every OOK decode (C62 bench, 2026-11-20) */
+        ook_sample(ook, (float) dec_sample(&dc, adc[i]));
         /* raw counts: the DC offset of the tone in the IF must survive the
          * frame, dec_sample's DC tracker would absorb it */
         fsk_sample(fsk, (float) adc[i]);
@@ -829,6 +827,26 @@ static void feed(const int16_t *adc, size_t n)
                  (unsigned long) nOk, (unsigned long) nRej);
         declog_status(s);
     }
+
+#ifdef PLATFORM_RD55
+    /* field diagnostics ("Gain dec" at 0, like the FSK dumps), one line per
+     * second on the K console. t advances with the wall clock, n with the
+     * samples consumed: n must gain 48 per ms of t, any less means the DSP
+     * does not keep up at 48 kHz and the ring buffer silently loses halves
+     * (first suspect for the RD-55 decoding nothing where the C62 does,
+     * user photo of a Nexus-TH frame, 2026-11-20). */
+    if((state.settings.sarsat_gain == 0) && ((blocks % 20) == 0))
+    {
+        char s[120];
+        sniprintf(s, sizeof(s), "I t %lu n %lu pk %lu sh %lu gl %lu ca %d nz %d fb %lu fs %lu",
+                  (unsigned long) getTick(), (unsigned long) nSamples,
+                  (unsigned long) ook->n_packets, (unsigned long) ook->n_short,
+                  (unsigned long) ook->n_glitch, ook_carrier(ook) ? 1 : 0,
+                  (int) ook_noise(ook),
+                  (unsigned long) fsk->n_bursts, (unsigned long) fsk->n_short);
+        rd55_consoleLine(s);
+    }
+#endif
 }
 
 static void stop(void)
