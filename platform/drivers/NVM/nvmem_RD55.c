@@ -53,6 +53,7 @@
 #include "drivers/GPIO/gpio_air32f103.h"
 #include "drivers/NVM/W25Qx.h"
 #include "drivers/NVM/eeep.h"
+#include "rtx/aprsmsg.h"
 #include "hwconfig.h"
 #include "nvmem_RD55.h"
 #include <string.h>
@@ -92,6 +93,8 @@ _Static_assert(RD55_IMG_SIZE == (IMG_MARK - IMG_START), "RD55_IMG_SIZE");
 #define REC_VFO_B    0x0003
 #define REC_LAYOUT   0x0004
 #define REC_APRSTEXT 0x0005      /* text of the APRS beacon, RD55_APRS_TEXT_LEN + 1 bytes */
+#define REC_MSGTO    0x0006      /* recipient of the APRS reports, APRSMSG_TO_LEN + 1 bytes */
+#define REC_MSGDIR   0x0007      /* callsign directory, APRSMSG_DIR_N x (APRSMSG_TO_LEN + 1) */
 
 /* Sizes of the stored structures: records of another firmware version with a
  * different layout are ignored instead of being read into the wrong fields */
@@ -137,6 +140,8 @@ static W25Qx_DEVICE_DEFINE(rawFlash, rawCfg)
 
 static bool storageOk = false;
 static void aprsTextLoad(void);
+static void msgToLoad(void);
+static void msgDirLoad(void);
 static bool flashOk   = false;      /* the known flash answered at start */
 
 static bool inWindow(uint32_t address, size_t len)
@@ -344,6 +349,8 @@ void nvm_init()
                (l.channelSize  == sizeof(channel_t)) &&
                (l.vfoMemSize   == sizeof(vfoMem_t));
     aprsTextLoad();
+    msgToLoad();
+    msgDirLoad();
     traceState(present, usable);
 }
 
@@ -396,9 +403,44 @@ void rd55_aprsTextSet(const char *text)
     memcpy(aprsText, t, sizeof(aprsText));
 }
 
+/* recipient of the APRS reports ("MsgTo"): the RAM copy lives in
+ * rtx/aprsmsg.c, loaded and saved here next to the beacon text */
+static uint16_t msgToCrc = 0;           /* of what the flash holds */
+
+static uint16_t msgToRamCrc(void)
+{
+    char t[APRSMSG_TO_LEN + 1];
+    memset(t, 0, sizeof(t));
+    strncpy(t, aprsmsg_to(), APRSMSG_TO_LEN);
+    return crc_ccitt(t, sizeof(t));
+}
+
+static void msgDirRam(char *t)      /* APRSMSG_DIR_N x (TO_LEN + 1) bytes */
+{
+    for(uint8_t i = 0; i < APRSMSG_DIR_N; i++)
+    {
+        char *e = t + (size_t) i * (APRSMSG_TO_LEN + 1);
+        memset(e, 0, APRSMSG_TO_LEN + 1);
+        strncpy(e, aprsmsg_dirEntry(i), APRSMSG_TO_LEN);
+    }
+}
+
+static uint16_t msgDirRamCrc(void)
+{
+    char t[APRSMSG_DIR_N * (APRSMSG_TO_LEN + 1)];
+    msgDirRam(t);
+    return crc_ccitt(t, sizeof(t));
+}
+
+static uint16_t msgDirCrc = 0;          /* of what the flash holds */
+
 uint16_t nvm_extraHash(void)
 {
-    return crc_ccitt(aprsText, sizeof(aprsText));
+    uint16_t a = crc_ccitt(aprsText, sizeof(aprsText));
+    uint16_t b = msgToRamCrc();
+    uint16_t c = msgDirRamCrc();
+    return (uint16_t) (a ^ (uint16_t) ((b << 1) | (b >> 15))
+                         ^ (uint16_t) ((c << 2) | (c >> 14)));
 }
 
 static void aprsTextLoad(void)
@@ -425,6 +467,61 @@ static int aprsTextSave(void)
     if(crc == aprsTextCrc) return 0;
     if(nvm_write(1, 0, REC_APRSTEXT, t, sizeof(t)) < 0) return -1;
     aprsTextCrc = crc;
+    return 0;
+}
+
+static void msgToLoad(void)
+{
+    char t[APRSMSG_TO_LEN + 1];
+    if(storageOk && (nvm_read(1, 0, REC_MSGTO, t, sizeof(t)) >= 0))
+    {
+        t[APRSMSG_TO_LEN] = '\0';
+        bool ok = true;
+        for(size_t i = 0; t[i] != '\0'; i++)
+            if((t[i] < 0x20) || (t[i] > 0x7E)) ok = false;
+        if(ok) aprsmsg_setTo(t);
+    }
+    msgToCrc = msgToRamCrc();
+}
+
+static void msgDirLoad(void)
+{
+    char t[APRSMSG_DIR_N * (APRSMSG_TO_LEN + 1)];
+    if(storageOk && (nvm_read(1, 0, REC_MSGDIR, t, sizeof(t)) >= 0))
+    {
+        for(uint8_t i = 0; i < APRSMSG_DIR_N; i++)
+        {
+            char *e = t + (size_t) i * (APRSMSG_TO_LEN + 1);
+            e[APRSMSG_TO_LEN] = '\0';
+            bool ok = true;
+            for(size_t k = 0; e[k] != '\0'; k++)
+                if((e[k] < 0x20) || (e[k] > 0x7E)) ok = false;
+            if(ok) aprsmsg_dirSet(i, e);
+        }
+    }
+    msgDirCrc = msgDirRamCrc();
+}
+
+static int msgDirSave(void)
+{
+    char t[APRSMSG_DIR_N * (APRSMSG_TO_LEN + 1)];
+    msgDirRam(t);
+    uint16_t crc = crc_ccitt(t, sizeof(t));
+    if(crc == msgDirCrc) return 0;
+    if(nvm_write(1, 0, REC_MSGDIR, t, sizeof(t)) < 0) return -1;
+    msgDirCrc = crc;
+    return 0;
+}
+
+static int msgToSave(void)
+{
+    char t[APRSMSG_TO_LEN + 1];
+    memset(t, 0, sizeof(t));
+    strncpy(t, aprsmsg_to(), APRSMSG_TO_LEN);
+    uint16_t crc = crc_ccitt(t, sizeof(t));
+    if(crc == msgToCrc) return 0;
+    if(nvm_write(1, 0, REC_MSGTO, t, sizeof(t)) < 0) return -1;
+    msgToCrc = crc;
     return 0;
 }
 
@@ -505,6 +602,8 @@ int nvm_writeSettingsAndVfos(const settings_t *settings, const channel_t *vfo,
     }
 
     if(aprsTextSave() < 0) ret = -1;
+    if(msgToSave() < 0) ret = -1;
+    if(msgDirSave() < 0) ret = -1;
     return ret;
 }
 
@@ -518,6 +617,8 @@ int nvm_writeSettings(const settings_t *settings)
     if(!storageOk || !layoutOk) return -1;
 
     int ret = aprsTextSave();
+    if(msgToSave() < 0) ret = -1;
+    if(msgDirSave() < 0) ret = -1;
     uint16_t crc = crc_ccitt(settings, sizeof(settings_t));
     if(crc == settingsCrc) return ret;
     if(nvm_write(1, 0, REC_SETTINGS, settings, sizeof(settings_t)) < 0) return -1;

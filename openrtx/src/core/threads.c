@@ -211,6 +211,7 @@ void *ui_threadFunc(void *arg)
                 rtx_cfg.aprsFreq = rtx_cfg.aprsListen && onAprs;
             }
             rtx_cfg.fmDiscri    = (state.channel.mode == OPMODE_FM) && state.channel.discri;
+            rtx_cfg.fmAm        = (state.channel.mode == OPMODE_FM) && state.channel.am;
             // APRS beacon timer: only where the transmitter sits on an APRS
             // frequency, a beacon asked by hand goes out on any FM frequency
             {

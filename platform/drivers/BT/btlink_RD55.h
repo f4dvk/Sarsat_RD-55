@@ -21,6 +21,22 @@
  *   04 END     -                              -> status(1)
  *   05 ABORT   -                              -> status(1)
  *
+ * APRS messages (the application is a front end, the radio keeps the whole
+ * machine: transmissions, retries, ack matching -- rtx/aprsmsg.h):
+ *
+ *   10 MSGSTATE -                   -> state(1) kind(1) seq(1) tries(1) to[10]
+ *   11 MSGSEND  to[10] text[1..28]  -> status(1) seq(1)
+ *   12 RPTSEND  sig(1) dir(2)       -> status(1) seq(1)   (dir LE, 0xFFFF = KO)
+ *   13 SARSEND  -                   -> status(1) seq(1)
+ *
+ * The radio also sends, unsolicited (seq 0, plain type, no 0x80 -- the
+ * application answers nothing):
+ *
+ *   10 MSGSTATE state(1) kind(1) seq(1) tries(1) to[10]   on every change
+ *   14 MSGRX    src[10] msgno[8] text[...]                a message received
+ *                                                          for this station
+ * A reconnected application sends MSGSTATE once to catch up on the ack.
+ *
  * BEGIN erases the room for the picture (some seconds for a large one) and
  * answers when it is done. DATA must come in rising order: `next` is the
  * offset the radio expects, a block already written is acknowledged again, so
@@ -42,7 +58,9 @@ extern "C" {
 #define BTLINK_SOF      0xA5
 #define BTLINK_MAX_DATA 192
 
-enum btlinkType   { BTL_HELLO = 1, BTL_BEGIN, BTL_DATA, BTL_END, BTL_ABORT };
+enum btlinkType   { BTL_HELLO = 1, BTL_BEGIN, BTL_DATA, BTL_END, BTL_ABORT,
+                    BTL_MSGSTATE = 0x10, BTL_MSGSEND, BTL_RPTSEND, BTL_SARSEND,
+                    BTL_MSGRX };
 enum btlinkStatus { BTL_OK = 0, BTL_REFUSED, BTL_FLASH, BTL_CHECKSUM, BTL_BADREQ, BTL_BUSY };
 
 /* Bytes from the module, with the time in ms (a frame left unfinished for
@@ -59,6 +77,10 @@ uint32_t btlink_lastFrame(void);
 
 /* Pictures received and stored since power on. */
 uint16_t btlink_count(void);
+
+/* Unsolicited APRS pushes (bt task): the machine state when it changed,
+ * and the messages received for this station. */
+void btlink_pushAprs(void);
 
 #ifdef __cplusplus
 }

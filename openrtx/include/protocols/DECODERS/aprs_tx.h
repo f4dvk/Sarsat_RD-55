@@ -47,6 +47,17 @@ bool aprstx_callOk(const char *call);
  * position or when it does not fit. */
 int aprstx_buildBeacon(const aprs_beacon_t *b, uint8_t *out, int cap);
 
+/* Build the AX.25 UI frame (no FCS) of a free info field (an APRS text
+ * message, an ack): path WIDE1-1 alone (wide2 = 0) or WIDE1-1,WIDE2-<wide2>.
+ * Returns its length, 0 on a bad callsign or when it does not fit. */
+int aprstx_buildUi(const char *call, uint8_t ssid, const char *info,
+                   uint8_t wide2, uint8_t *out, int cap);
+
+/* The same frame over one of the APRS_PATH_x via lists (the beacon path
+ * setting): used by the automatic ack, which follows the beacon. */
+int aprstx_buildUiPath(const char *call, uint8_t ssid, const char *info,
+                       uint8_t path, uint8_t *out, int cap);
+
 typedef struct
 {
     const uint8_t *frame;

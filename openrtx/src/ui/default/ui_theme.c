@@ -5,6 +5,7 @@
  */
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 #include "ui/ui_theme.h"
 #include "ui/ui_default.h"
 #include "core/utils.h"
@@ -294,6 +295,50 @@ int16_t th_gchip(int16_t x, int16_t y, uint16_t h, fontSize_t font, color_t a,
 }
 
 static void statusBar(const char *title, color_t chip, bool gradient, bool locked);
+
+/*
+ * Compass rose: circle with the cardinal letters, an arrow toward the
+ * bearing of the received station (degrees true, north up), the distance
+ * at the centre. Drawn by the APRS popup and the decoded-frame card.
+ */
+void th_compass(int16_t cx, int16_t cy, uint8_t r, uint16_t brg,
+                uint32_t dist_m, color_t accent)
+{
+    point_t c = {cx, cy};
+    gfx_drawCircle(c, r, th_mix(th_bg, accent, 150));
+
+    /* cardinal letters just outside the circle (French: O for west) */
+    th_textC(cx, (int16_t) (cy - r - 1), FONT_SIZE_5PT, th_dim, "N");
+    th_textC(cx, (int16_t) (cy + r + 7), FONT_SIZE_5PT, th_dim, "S");
+    th_textC((int16_t) (cx + r + 4), (int16_t) (cy + 3), FONT_SIZE_5PT, th_dim, "E");
+    th_textC((int16_t) (cx - r - 4), (int16_t) (cy + 3), FONT_SIZE_5PT, th_dim, "O");
+
+    /* arrow: centre toward the bearing, with a small head */
+    float a  = (float) brg * 3.14159265f / 180.0f;
+    float sa = sinf(a), ca = cosf(a);
+    int16_t tx = (int16_t) (cx + (int) (sa * (float) (r - 2)));
+    int16_t ty = (int16_t) (cy - (int) (ca * (float) (r - 2)));
+    point_t t = {tx, ty};
+    gfx_drawLine(c, t, accent);
+    float hl = 5.0f;
+    point_t h1 = {(int16_t) (tx - (int) (sinf(a - 0.5f) * hl)),
+                  (int16_t) (ty + (int) (cosf(a - 0.5f) * hl))};
+    point_t h2 = {(int16_t) (tx - (int) (sinf(a + 0.5f) * hl)),
+                  (int16_t) (ty + (int) (cosf(a + 0.5f) * hl))};
+    gfx_drawLine(t, h1, accent);
+    gfx_drawLine(t, h2, accent);
+
+    /* the distance in the middle, short */
+    char d[8];
+    if(dist_m < 1000)
+        sniprintf(d, sizeof(d), "%um", (unsigned) dist_m);
+    else if(dist_m < 10000)
+        sniprintf(d, sizeof(d), "%u.%uk", (unsigned) (dist_m / 1000),
+                  (unsigned) ((dist_m % 1000) / 100));
+    else
+        sniprintf(d, sizeof(d), "%uk", (unsigned) ((dist_m + 500) / 1000));
+    th_textC(cx, (int16_t) (cy + 3), FONT_SIZE_5PT, th_text, d);
+}
 
 /* HUD corner brackets, as around the VFO frequency box */
 void th_brackets(int16_t x0, int16_t y0, int16_t x1, int16_t y1, int16_t arm,

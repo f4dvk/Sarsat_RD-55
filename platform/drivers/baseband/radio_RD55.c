@@ -219,6 +219,98 @@ void radio_terminate()
 }
 
 /*
+ * AM fix, the genuine algorithm of the UV-K5 firmwares (OneOfEleven's
+ * am_fix, carried by egzumer then F4HWN, validated on the C62 -- same chip
+ * family): in AM the automatic AGC hunts audibly between its gain steps
+ * and the demodulator distorts on strong signals. The AGC is frozen
+ * (register 0x7E) and the front-end gain (register 0x13) follows the
+ * signal instead, through a fine table -- fast attack towards 8 dB of
+ * headroom, 6 dB hysteresis and a ~300 ms hold before the gain creeps
+ * back up. The RSSI reading is compensated by the gain offset in use.
+ */
+static const struct { uint16_t reg; int8_t dB; } amFixGain[] = {
+    {0x03BE,  -7},                                  /* original setting */
+    {0x0000, -93}, {0x0008, -91}, {0x0010, -88}, {0x0001, -87},
+    {0x0009, -85}, {0x0011, -82}, {0x0002, -81}, {0x000A, -79},
+    {0x0012, -76}, {0x0003, -75}, {0x000B, -73}, {0x0013, -70},
+    {0x0004, -69}, {0x000C, -67}, {0x000D, -64}, {0x001C, -61},
+    {0x001D, -58}, {0x001E, -55}, {0x001F, -52}, {0x003E, -50},
+    {0x003F, -47}, {0x005E, -45}, {0x005F, -42}, {0x007E, -40},
+    {0x007F, -37}, {0x009F, -34}, {0x00BF, -32}, {0x00DF, -30},
+    {0x00FF, -28}, {0x01DF, -26}, {0x01FF, -24}, {0x02BF, -23},
+    {0x02DF, -21}, {0x02FF, -19}, {0x035E, -17}, {0x035F, -14},
+    {0x037E, -12}, {0x037F,  -9}, {0x038F,  -6}, {0x03BF,  -4},
+    {0x03DF,  -2}, {0x03FF,   0},
+};
+#define AMFIX_N ((uint8_t)(sizeof(amFixGain) / sizeof(amFixGain[0])))
+
+/* -89 dBm: any higher and the AM demodulator starts to clip (egzumer),
+ * in the chip's raw half-dB units */
+#define AMFIX_DESIRED_RSSI ((int16_t)((-89 + 160) * 2))
+
+static uint8_t amFixIdx      = 0;
+static int16_t amFixPrevRssi = 0;
+static uint8_t amFixHold     = 0;
+
+static void amFixReset(void)
+{
+    if(amFixIdx != 0) writeReg(0x13, amFixGain[0].reg);
+    amFixIdx      = 0;
+    amFixPrevRssi = 0;
+    amFixHold     = 0;
+}
+
+/* RSSI display compensation: gain taken out comes back in the reading */
+static int16_t amFixGainDiff(void)
+{
+    return (int16_t)(amFixGain[0].dB - amFixGain[amFixIdx].dB);
+}
+
+/* One regulation tick, called from the rtx thread (radio_getRssi, ~33 Hz)
+ * so the bus accesses stay serialised with the rest of the driver. */
+static void amFixStep(void)
+{
+    int16_t raw  = (int16_t)(readReg(0x67) & 0x01FF);
+    int16_t rssi = (amFixPrevRssi > 0) ? (int16_t)((amFixPrevRssi + raw) / 2)
+                                       : raw;
+    amFixPrevRssi = raw;
+
+    if(amFixHold > 0) amFixHold--;
+
+    int16_t diff_dB = (int16_t)((rssi - AMFIX_DESIRED_RSSI) / 2);
+
+    if(diff_dB > 0)                   /* decrease gain */
+    {
+        unsigned int index = amFixIdx;
+        if(diff_dB >= 10)
+        {
+            /* jump straight to a setting 8 dB short of the target */
+            int16_t desired = (int16_t)(amFixGain[index].dB - diff_dB + 8);
+            while(index > 1)
+                if(amFixGain[--index].dB <= desired) break;
+        }
+        else if(index > 1) index--;   /* slow step-by-step reduction */
+        if(index < 1) index = 1;
+        if(amFixIdx != index)
+        {
+            amFixIdx  = (uint8_t) index;
+            amFixHold = 10;           /* ~300 ms hold at 33 Hz */
+        }
+    }
+
+    if(diff_dB >= -6) amFixHold = 10; /* 6 dB hysteresis */
+
+    if(amFixHold == 0)                /* free to creep the gain back up */
+    {
+        unsigned int index = amFixIdx + 1u;
+        if(index > (AMFIX_N - 1u)) index = AMFIX_N - 1u;
+        amFixIdx = (uint8_t) index;
+    }
+
+    writeReg(0x13, amFixGain[amFixIdx].reg);
+}
+
+/*
  * IF filter, register 0x43, with the two values of the stock firmware
  * (0x0800A398): 0x3028 wide, 0x4048 narrow. The decoder modes always get the
  * wide filter, as on the other targets.
@@ -236,17 +328,31 @@ static void setBandwidth()
      * modes need the low frequencies); the low-pass stays, it is the
      * anti-alias filter of the ADC tap, as on the AT1846S targets.
      *
-     * ISM only: the low-pass goes too (0x0700) — the FSK burst slicer reads
-     * the hiss above 5 kHz to see the 124 us bits; the capture runs at
+     * ISM, Sonde and Marine: the low-pass goes too (0x0700) — the ISM FSK
+     * slicer reads the hiss above 5 kHz, and the M10/M20 sondes (9600 Bd)
+     * and AIS (9600 Bd) modulate well past 3 kHz; the capture runs at
      * 48 kHz so nothing aliases. The other decoders keep 0x0500, validated
-     * on this radio (Sarsat, APRS, SSTV).
+     * on this radio (Sarsat, APRS, SSTV, POCSAG).
      */
+    bool am = (opMode == OPMODE_FM) && (config->fmAm != 0);
     uint16_t r2b = 0x0000;
     if(opMode == OPMODE_DECODER)
-        r2b = (config->decoder == DEC_ISM) ? 0x0700 : 0x0500;
+        r2b = ((config->decoder == DEC_ISM) || (config->decoder == DEC_SONDE) ||
+               (config->decoder == DEC_MARINE)) ? 0x0700 : 0x0500;
     else if((opMode == OPMODE_FM) && (config->fmDiscri != 0))
         r2b = 0x0500;
+    else if(am)
+        r2b = 0x0100;                /* no FM de-emphasis, the 300 Hz stays */
     writeReg(0x2B, r2b);
+
+    /* AGC, register 0x7E: in AM the automatic AGC is frozen (bit 15, fix
+     * index 3 = register 0x13) and the AM fix regulates the gain itself;
+     * everything else returns to the automatic AGC. */
+    uint16_t r7e = readReg(0x7E);
+    r7e = (uint16_t)((r7e & ~(1u << 15) & ~(7u << 12)) |
+                     ((am ? 1u : 0u) << 15) | (3u << 12));
+    writeReg(0x7E, r7e);
+    if(!am) amFixReset();
 
     /*
      * Level of the audio output, which is also the ADC tap of the decoders:
@@ -322,7 +428,9 @@ void radio_enableRx()
     writeReg(0x37, 0x1F0F);
     writeReg(0x30, 0x0200);
     writeReg(0x30, 0xBFF1);
-    writeReg(0x47, 0x6142);                 // FM audio on the output
+    // AF output on: the FM demodulator, or the AM detector (air band)
+    writeReg(0x47, ((opMode == OPMODE_FM) && (config->fmAm != 0)) ? 0x6742
+                                                                  : 0x6142);
 
     radioStatus = RX;
 }
@@ -513,6 +621,13 @@ void radio_enableTx()
 
     if(opMode != OPMODE_FM) return;
 
+    /* AM channels are receive only, and the PA chains only cover the two
+     * stock bands: outside them (air band...) nothing must transmit */
+    if(config->fmAm != 0) return;
+    freq_t txf = config->txFrequency;
+    if(!(((txf >= 136000000) && (txf <= 174000000)) ||
+         ((txf >= 400000000) && (txf <= 520000000)))) return;
+
     freq_t  freq   = config->txFrequency;
     bool    narrow = (config->bandwidth == BW_12_5);
     uint8_t level  = (config->txPower >= 4000) ? 2 : ((config->txPower >= 2000) ? 1 : 0);
@@ -577,6 +692,7 @@ static void txTail()
 
 void radio_disableRtx()
 {
+    if(ready) amFixReset();
     if(ready && (radioStatus == TX)) txTail();
     paOff();
     writeReg(0x47, 0x6042);                 // audio output muted
@@ -608,6 +724,12 @@ rssi_t radio_getRssi()
     // BK4819 scale: half dB steps, -160 dBm at zero. Not calibrated here.
     int8_t cal = (config->rxFrequency < 300000000) ? config->rssiCalVhf
                                                    : config->rssiCalUhf;
+    if((radioStatus == RX) && (opMode == OPMODE_FM) && (config->fmAm != 0))
+    {
+        amFixStep();
+        int32_t raw = readReg(0x67) & 0x01FF;
+        return (rssi_t) ((raw / 2) - 160 + cal + amFixGainDiff());
+    }
     int32_t raw = readReg(0x67) & 0x01FF;
     return (rssi_t) ((raw / 2) - 160 + cal);
 }
@@ -657,7 +779,8 @@ bool radio_rd55ChannelBusy(freq_t freq)
     setFrequency(config->rxFrequency);
     writeReg(0x30, 0x0200);
     writeReg(0x30, 0xBFF1);
-    writeReg(0x47, 0x6142);
+    writeReg(0x47, ((opMode == OPMODE_FM) && (config->fmAm != 0)) ? 0x6742
+                                                                  : 0x6142);
 
     /*
      * Without a signal (console traces, 2026-11-16): glitch 36..126, noise

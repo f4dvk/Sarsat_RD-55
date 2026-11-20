@@ -63,6 +63,9 @@ enum uiScreen
     MENU_BOOTNAME,
     MENU_AMBE,
     MENU_DMRRX,
+    MENU_ADRASEC,                 /* PCT_Report position request, sticky  */
+    MENU_RPTWIZ,                  /* "Send report" wizard: signal, bearing */
+    MENU_MSGDIR,                  /* callsign directory + free messages   */
     LOW_BAT
 };
 
@@ -280,13 +283,20 @@ typedef struct ui_state_t
     uint8_t   v6_num[8];          /* digit entry (TxOffs, DMR ID / TG)    */
     uint8_t   v6_numlen;
     bool      dmrDebug;           /* DMR screen: test details (key 0)     */
-    char      bn_buf[25];         /* boot name, callsign, channel name or beacon text being edited */
+    char      bn_buf[32];         /* boot name, callsign, channel name, beacon text or message being edited */
     bool      bn_text;            /* the editor holds the text of the APRS beacon */
     uint8_t   bn_cur;             /* cursor position                      */
     uint8_t   bn_key;             /* multi-tap: last digit key + 1, 0 none */
     uint8_t   bn_tap;             /* multi-tap: index in the key letters  */
     long long bn_ts;              /* multi-tap: time of the last tap      */
     bool      bn_call;            /* the editor holds the callsign (APRS), not the boot name */
+    bool      bn_msgto;           /* the editor holds the recipient of the APRS reports */
+    uint8_t   rpt_step;           /* report wizard: 1 signal, 2 bearing   */
+    uint16_t  rpt_dir;            /* bearing being typed                  */
+    uint8_t   rpt_ndig;           /* digits typed so far (0: preset kept) */
+    uint8_t   dir_sel;            /* selected callsign directory entry    */
+    bool      bn_dircall;         /* the editor holds a directory callsign */
+    bool      bn_freemsg;         /* the editor holds a free message text */
     bool      bn_chan;            /* the editor holds the name of the memory channel to save */
     /* decoder modes */
     uint8_t   dec_kind;           /* enum decoderKind of the open mode    */
@@ -366,6 +376,11 @@ void v6_drawSqlMes(ui_state_t *ui);
 void v6_drawAmbe(ui_state_t *ui);
 void v6_drawDmrRx(ui_state_t *ui);
 void v6_drawCrumbs(void);
+void v6_drawAdrasec(ui_state_t *ui);
+bool v6_reportKey(ui_state_t *ui, kbd_msg_t msg);
+void v6_drawReportWiz(ui_state_t *ui);
+bool v6_msgDirKey(ui_state_t *ui, kbd_msg_t msg);
+void v6_drawMsgDir(ui_state_t *ui);
 /* Boot name editor (Display -> BootNm): draw, keys; false when it closed */
 void v6_drawBootName(ui_state_t *ui);
 bool v6_bootNameKey(ui_state_t *ui, kbd_msg_t msg);

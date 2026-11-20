@@ -334,19 +334,31 @@ void state_resetSettingsAndVfo()
     vfoOtherFromShown();
 }
 
-#if defined(CONFIG_GPS)
 /*
- * Position of the radio for the decoders (protocols/DECODERS/declog.h): only
- * with a real fix, not the last position kept after the fix is lost.
+ * Position of the radio for the decoders (protocols/DECODERS/declog.h): a
+ * real GPS fix when there is one (not the last position kept after the fix
+ * is lost), else the Lat/Lon entered in the APRS menu -- so the distance
+ * and bearing exist on a radio without GPS too (user, 2026-11-20).
  */
 bool declog_herePos(int32_t *lat_e5, int32_t *lon_e5)
 {
-    if(!state.settings.gps_enabled) return false;
-    uint8_t q = state.gps_data.fix_quality;
-    if((q == FIX_QUALITY_NO_FIX) || (q == FIX_QUALITY_ESTIMATED)) return false;
-    if((state.gps_data.latitude == 0) && (state.gps_data.longitude == 0)) return false;
-    *lat_e5 = state.gps_data.latitude / 10;         /* 1e-6 degrees there */
-    *lon_e5 = state.gps_data.longitude / 10;
+#if defined(CONFIG_GPS)
+    if(state.settings.gps_enabled)
+    {
+        uint8_t q = state.gps_data.fix_quality;
+        if((q != FIX_QUALITY_NO_FIX) && (q != FIX_QUALITY_ESTIMATED) &&
+           ((state.gps_data.latitude != 0) || (state.gps_data.longitude != 0)))
+        {
+            *lat_e5 = state.gps_data.latitude / 10;     /* 1e-6 degrees there */
+            *lon_e5 = state.gps_data.longitude / 10;
+            return true;
+        }
+    }
+#endif
+    int32_t latCm, lonCm;
+    if(!aprs_cfgPos(&state.settings, &latCm, &lonCm)) return false;
+    if((latCm == 0) && (lonCm == 0)) return false;
+    *lat_e5 = latCm * 50 / 3;                       /* 0.01 arcmin -> 1e-5 deg */
+    *lon_e5 = lonCm * 50 / 3;
     return true;
 }
-#endif

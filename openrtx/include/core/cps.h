@@ -237,7 +237,8 @@ typedef struct
     uint8_t bandwidth      : 2,    //< Bandwidth
             rx_only        : 1,    //< 1 means RX-only channel
             discri         : 1,    //< FM: discriminator audio, flat RX (W/N "DISC")
-            _unused        : 4;    //< Padding to 8 bits
+            am             : 1,    //< FM: AM reception (air band), RX only
+            _unused        : 3;    //< Padding to 8 bits
 
     uint32_t power;                //< Tx power, in mW
 

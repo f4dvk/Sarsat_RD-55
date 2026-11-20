@@ -16,6 +16,7 @@
 #include "core/afspec.h"
 #include "rtx/fmcap.h"
 #include "rtx/aprstx.h"
+#include "rtx/aprsmsg.h"
 #include "protocols/DECODERS/aprs_tx.h"
 #include "protocols/DECODERS/aprs_digi.h"
 #include "core/state.h"
@@ -211,6 +212,7 @@ static void radio_txAudioSource(void) { }
 static uint8_t          aprsQFrame[330];
 static volatile uint16_t aprsQLen   = 0;
 static bool             aprsQOnAir  = false;
+static uint8_t          aprsQSrc    = 0;       // 0 digi/KISS, 1 ack, 2 report
 static aprs_digi_t      aprsDigiSt;
 static kiss_rx_t        aprsKissRx;
 static uint8_t          aprsDigiMode = 0;       // copies of the rtx status for the tap
@@ -245,7 +247,7 @@ static void aprsFrameTap(const uint8_t *ax25, int len)
         int n = aprs_digi_process(&aprsDigiSt, aprsDigiMode, state.settings.callsign,
                                   aprs_cfgSsid(&state.settings), ax25, len,
                                   (uint32_t) getTick(), aprsQFrame, sizeof(aprsQFrame));
-        if(n > 0) aprsQLen = (uint16_t) n;
+        if(n > 0) { aprsQLen = (uint16_t) n; aprsQSrc = 0; }
     }
 }
 
@@ -269,6 +271,49 @@ extern "C" void aprstx_carrier(uint32_t mW)
 extern "C" bool aprstx_calOn(void)
 {
     return aprsCalAir;
+}
+
+/* identity and position of the report messages (rtx/aprsmsg.h): the same
+ * resolution as the beacon, GPS fix first on the RD-55, manual Lat/Lon else */
+extern "C" const char *aprsmsg_cfgCall(void)
+{
+    return state.settings.callsign;
+}
+
+extern "C" uint8_t aprsmsg_cfgSsid(void)
+{
+    return aprs_cfgSsid(&state.settings);
+}
+
+extern "C" bool aprsmsg_cfgPos(int32_t *lat_e5, int32_t *lon_e5)
+{
+    int32_t latCm, lonCm;
+    bool ok = aprs_cfgPos(&state.settings, &latCm, &lonCm);
+    if(ok)
+    {
+        *lat_e5 = latCm * 50 / 3;           // 0.01 arcmin -> 1e-5 degree
+        *lon_e5 = lonCm * 50 / 3;
+    }
+#ifdef PLATFORM_RD55
+    if(state.settings.gps_enabled &&
+       (state.gps_data.fix_quality != FIX_QUALITY_NO_FIX) &&
+       (state.gps_data.fix_quality != FIX_QUALITY_ESTIMATED))
+    {
+        int32_t la = state.gps_data.latitude, lo = state.gps_data.longitude;
+        if((la != 0) || (lo != 0))
+        {
+            *lat_e5 = la / 10;              // 1e-6 -> 1e-5 degree
+            *lon_e5 = lo / 10;
+            ok      = true;
+        }
+    }
+#endif
+    return ok;
+}
+
+extern "C" uint8_t aprsmsg_cfgPath(void)
+{
+    return (state.settings.aprs_cfg >> 4) & 0x03;
 }
 
 extern "C" void aprstx_request(void)
@@ -929,6 +974,12 @@ void OpMode_FM::endAprsTx(rtxStatus_t *const status, uint8_t result)
     // a queued frame keeps the state of the beacon untouched
     if(aprsQOnAir)
     {
+        if(aprsQSrc == 1)
+        {
+            if(result == APRSTX_SENT) aprsmsg_ackDone();
+            else                      aprsmsg_ackDrop(getTick());
+        }
+        aprsQSrc   = 0;
         aprsQOnAir = false;
         aprsQLen   = 0;
         result     = aprsTxState;
@@ -1250,15 +1301,44 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
                 {
                     memcpy(aprsQFrame, aprsKissRx.buf, (size_t) n);
                     aprsQLen = (uint16_t) n;
+                    aprsQSrc = 0;
                 }
             }
         }
+        // Report machine and auto-acks (rtx/aprsmsg.h): their frames borrow
+        // the queue slot, so they go out on the APRS channel with the same
+        // channel-clear wait as a digipeated frame. A transmission counts as
+        // done when queued: a busy-channel give-up burns that try, the two
+        // retries (30 s apart) cover it, as on the RP2040.
+        aprsmsg_timeSlice(now);
+        if((aprsQLen == 0) && (status->opStatus == RX))
+        {
+            int n = aprsmsg_ackFrame(now, aprsQFrame, sizeof(aprsQFrame));
+            if(n > 0) aprsQSrc = 1;
+            else if(aprsmsg_txDue(now))
+            {
+                n = aprsmsg_frame(aprsQFrame, sizeof(aprsQFrame));
+                if(n > 0) { aprsmsg_sent(now); aprsQSrc = 2; }
+            }
+            if(n > 0) aprsQLen = (uint16_t) n;
+        }
+
         bool queued = (aprsQLen != 0) && !aprsQOnAir;
 
         if((aprsTxReq || due || queued) && (status->opStatus == RX) && !ptt)
         {
             bool manual = aprsTxReq && !queued;
             bool busy   = rfSqlOpen && (status->sqlLevel != 0);
+            /* with the squelch setting at 0 the test above is blind: the
+             * background APRS decoder's carrier detector sees the channel
+             * anyway -- an ack transmitted into a digipeater's repeat was
+             * lost (user, 2026-11-20) */
+            {
+                bool run = false, decBusy = false;
+                uint32_t pk2 = 0, bad2 = 0;
+                dec_aprs_stats(&run, &decBusy, &pk2, &bad2);
+                if(run && decBusy) busy = true;
+            }
 #ifdef PLATFORM_RD55
             // The frame goes out on the APRS channel: when the radio listens
             // somewhere else, that channel is looked at instead (twice a
@@ -1279,6 +1359,8 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
             {
                 if(manual) aprsTxState = APRSTX_NOTX;
                 aprsTxReq = false;
+                if((aprsQLen != 0) && (aprsQSrc == 1)) aprsmsg_ackDrop(now);
+                aprsQSrc  = 0;
                 aprsQLen  = 0;
                 if(beaconMin) beaconNext = now + period;
 #ifdef PLATFORM_RD55
@@ -1293,7 +1375,11 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
                     if(manual) aprsTxState = APRSTX_BUSY;
                     aprsWaitT0 = 0;
                     if(queued)
+                    {
+                        if(aprsQSrc == 1) aprsmsg_ackDrop(now);
+                        aprsQSrc = 0;
                         aprsQLen = 0;               // given up, the beacon keeps its turn
+                    }
                     else
                     {
                         aprsTxReq = false;
@@ -1319,6 +1405,8 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
 #endif
                 }
                 if(startAprsTx(status)) return;
+                if((aprsQLen != 0) && (aprsQSrc == 1)) aprsmsg_ackDrop(now);
+                aprsQSrc = 0;
                 aprsQLen = 0;                       // could not start: not kept
             }
         }

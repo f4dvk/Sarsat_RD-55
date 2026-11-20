@@ -30,6 +30,7 @@
 #include "rtx/rtx.h"
 #include "rtx/decoders.h"
 #include "rtx/aprstx.h"
+#include "rtx/aprsmsg.h"
 #ifdef PLATFORM_RD55
 #include "rtx/sstvsend.h"
 #include "protocols/DECODERS/sstv_tx.h"
@@ -280,10 +281,14 @@ enum v6Item
     V_SSTVTX,                                     /* SSTV picture: the mode, sent when confirmed (RD-55) */
     V_SSTVIMG,                                    /* SSTV picture: its copy in the external flash (RD-55) */
     V_BTPROBE,                                    /* Bluetooth module bridged to the K plug (RD-55) */
-    V_BT,                                         /* Bluetooth link: picture transfer (RD-55) */
+    V_BT,                                         /* Bluetooth link, permanent: pictures + APRS messages (RD-55) */
     V_SSTVVIEW,                                   /* SSTV picture shown on the screen (RD-55) */
     V_SSTVRX,                                     /* SSTV sub-menu: the receive mode (RD-55) */
     V_SSTVBAND,                                   /* SSTV picture: callsign band on top or not (RD-55) */
+    V_APMSGTO,                                    /* recipient of the APRS reports (rtx/aprsmsg.h) */
+    V_APMSG,                                      /* callsign directory + free messages */
+    V_RPTSIG, V_RPTDIR,                           /* 121 MHz report: signal 0-9 (0 = KO), bearing */
+    V_RPTSEND, V_RPTBCN,                          /* send the 121 report / the last 406 beacon */
 };
 
 /* TX power trim (Service -> PwrL / PwrM / PwrH): the band is the one of the
@@ -359,6 +364,9 @@ static const v6item_t catChannels[] =
     {"TxCTCS", V_TXCTCS}, {"TxDCS",  V_TXDCS},
     {"TxODir", V_TXODIR}, {"TxOffs", V_TXOFFS},
     {"W/N",    V_WN},
+#ifdef PLATFORM_RD55
+    {"Mode",   V_CHMODE},         /* FM / DISC / AM (air band)            */
+#endif
 #ifndef CONFIG_NO_DMR
     {"Mode",   V_CHMODE},
     {"DMR ID", V_DMRID},  {"DMR TG", V_DMRTG},
@@ -413,7 +421,6 @@ static const v6item_t catSstv[]    =
 {
     {"RX", V_SSTVRX},       {"Send", V_SSTVTX},     {"View", V_SSTVVIEW},
     {"Band", V_SSTVBAND},   {"Call", V_APCALL},     {"Image", V_SSTVIMG},
-    {"BT", V_BT},
 };
 #endif
 /* APRS sub-menu, opened by Modes -> APRS (not in the category grid): the
@@ -430,6 +437,10 @@ static const v6item_t catAprs[]    =
     /* GPS: with a fix the beacon carries its position, Lat / Lon otherwise */
     {"GPS", V_GPS},         {"GPSInf", V_GPSINF},   {"Text", V_APTXT},
 #endif
+    /* reports to the PCT, after the Sarsat UV-K1-5 RP2040: "Report" opens
+     * the wizard (signal 0-9, then the bearing) */
+    {"MsgTo", V_APMSGTO},   {"Report", V_RPTSEND},  {"SendSAR", V_RPTBCN},
+    {"Message", V_APMSG},
 };
 static const v6item_t catService[] =
 {
@@ -451,6 +462,8 @@ static const v6item_t catService[] =
 #endif
     {"Reset", V_RESET}, {"About", V_ABOUT},
 #ifdef PLATFORM_RD55
+    /* permanent Bluetooth link (pictures and APRS messages from the app) */
+    {"BT", V_BT},
     {"BTprobe", V_BTPROBE},
 #endif
 };
@@ -535,7 +548,11 @@ static color_t itemColor(uint8_t id)
         case V_MARGX:    return th_rgb(  0, 200, 255);
         case V_MARGY:    return th_rgb(120, 160, 255);
         case V_RESET:    return th_rgb(255,  50,  70);
-        case V_APCALL: case V_APSSID: return th_rgb(255,  64, 200);
+        case V_APCALL: case V_APSSID: case V_APMSGTO: return th_rgb(255,  64, 200);
+        case V_RPTSIG: case V_RPTDIR: return th_rgb(255, 176,   0);
+        case V_RPTSEND:  return th_rgb(255,  80,  60);
+        case V_APMSG:    return th_rgb(  0, 224, 255);
+        case V_RPTBCN:   return th_modeColor(DEC_SARSAT);
         case V_APLAT:  case V_APLON:  return th_rgb( 60, 255, 150);
         case V_APSYM:    return th_rgb(  0, 224, 255);
         case V_APPATH:   return th_rgb(180, 130, 255);
@@ -645,7 +662,11 @@ static void itemIcon(uint8_t id, const uint32_t **a, const uint32_t **b)
         case V_FLOCK:    *a = icon_flock_a;    *b = icon_flock_b;    break;
         case V_SQLMES:   *a = icon_sqlmes_a;   *b = icon_sqlmes_b;   break;
         case V_AMBE:     *a = icon_mic_a;      *b = icon_mic_b;      break;
-        case V_APCALL: case V_APSSID: *a = icon_sysinf_a; *b = icon_sysinf_b; break;
+        case V_APCALL: case V_APSSID: case V_APMSGTO: *a = icon_sysinf_a; *b = icon_sysinf_b; break;
+        case V_RPTSIG:   *a = icon_mic_a;      *b = icon_mic_b;      break;
+        case V_RPTDIR:   *a = icon_frcali_a;   *b = icon_frcali_b;   break;
+        case V_RPTSEND: case V_RPTBCN: *a = icon_power_a; *b = icon_power_b; break;
+        case V_APMSG:    *a = icon_voice_a;    *b = icon_voice_b;    break;
         case V_APLAT:  case V_APLON:  *a = icon_step_a;   *b = icon_step_b;   break;
         case V_APSYM:    *a = icon_banks_a;    *b = icon_banks_b;    break;
         case V_APPATH:   *a = icon_rxdcs_a;    *b = icon_rxdcs_b;    break;
@@ -672,6 +693,7 @@ static bool isAction(uint8_t id)
         case V_CHLIST: case V_BANKS: case V_SYSINF: case V_TIME:
         case V_RESET: case V_ABOUT: case V_POTREG: case V_SQLMES: case V_BOOTNM:
         case V_AMBE: case V_APCALL: case V_APSEND:
+        case V_APMSGTO: case V_RPTSEND: case V_RPTBCN: case V_APMSG:
         case V_CHSAVE: case V_CHDEL: case V_CHAPRS: case V_SSTVIMG: case V_SSTVVIEW: case V_SSTVRX:
         case V_M_SARSAT: case V_M_APRS: case V_M_POCSAG: case V_APRSRX: case V_M_MARINE:
         case V_M_SONDE: case V_M_SSTV: case V_M_ISM: case V_M_DMR:
@@ -737,8 +759,12 @@ static int32_t itemGet(uint8_t id)
             if(state.channel.tx_frequency < state.channel.rx_frequency) return 2;
             return 0;
         case V_TXOFFS: return vfoMode() ? (int32_t) state.settings.vfo_offset : offsetNow();
+#ifdef PLATFORM_RD55              /* DISC and AM live in the Mode setting */
+        case V_WN:     return (state.channel.bandwidth == BW_12_5) ? 1 : 0;
+#else
         case V_WN:     return ((state.channel.bandwidth == BW_12_5) ? 1 : 0) +
                               ((state.channel.discri && (state.channel.mode == OPMODE_FM)) ? 2 : 0);
+#endif
         case V_SQL:    return state.settings.sqlLevel;
         case V_GAINRX: return 15 - ((state.settings.audio_atten > 15) ? 15 : state.settings.audio_atten);
         case V_MICG:   return state.settings.mic_gain;
@@ -766,7 +792,12 @@ static int32_t itemGet(uint8_t id)
         case V_DMRTS:  return chanDmr() ? ((state.channel.dmr.dmr_timeslot == 2) ? 1 : 0)
                                         : dmr_cfgTs(&state.settings) - 1;
         case V_DMRCALL:return state.settings.dmr_call ? 1 : 0;
+#ifdef PLATFORM_RD55
+        case V_CHMODE: return state.channel.am ? 2
+                            : (state.channel.discri ? 1 : 0);
+#else
         case V_CHMODE: return (state.channel.mode == OPMODE_DMR) ? 1 : 0;
+#endif
         case V_DMRMODE:return chanDmr() ? dmr_chanMode(&state.channel) : dmr_cfgMode(&state.settings);
         case V_DMRRXTS:
             if(chanDmr())
@@ -779,6 +810,8 @@ static int32_t itemGet(uint8_t id)
         case V_MARGX:  return state.settings.scr_mx;
         case V_MARGY:  return state.settings.scr_my;
         case V_APSSID: return aprs_cfgSsid(&state.settings);
+        case V_RPTSIG: return aprsmsg_sig();
+        case V_RPTDIR: return aprsmsg_dir();
         case V_APDIGI: return (((state.settings.aprs_cfg >> 6) & 0x03) < APRS_DIGI_COUNT)
                               ? ((state.settings.aprs_cfg >> 6) & 0x03) : 0;
         case V_APKISS: return state.aprs_kiss ? 1 : 0;
@@ -889,8 +922,10 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             break;
         case V_WN:
             state.channel.bandwidth = (v & 1) ? BW_12_5 : BW_25;
+#ifndef PLATFORM_RD55            /* on the RD-55 DISC and AM live in Mode */
             if(state.channel.mode == OPMODE_FM)      /* DISC: FM only */
                 state.channel.discri = (v & 2) ? 1 : 0;
+#endif
             *sync_rtx = true;
             break;
         case V_SQL:
@@ -998,6 +1033,16 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             *sync_rtx = true;
             break;
         case V_CHMODE:
+#ifdef PLATFORM_RD55
+            /* the mode picks the reception: FM voice, flat discriminator
+             * audio (DISC), or the AM detector (air band, RX only) */
+            if(state.channel.mode != OPMODE_FM)
+                break;
+            state.channel.discri = (v == 1) ? 1 : 0;
+            state.channel.am     = (v == 2) ? 1 : 0;
+            *sync_rtx = true;
+            break;
+#else
             /* FM or DMR on the same frequencies. The VFO keeps its FM tones
              * (its DMR setup is the DMR menu one); a codeplug channel gets
              * the DMR menu colour code and slot, no contact (DMR menu TG). */
@@ -1024,6 +1069,7 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             }
             *sync_rtx = true;
             break;
+#endif
         case V_FLOCK:
             state.settings.tx_lock = (uint8_t) v;
             *sync_rtx = true;
@@ -1049,6 +1095,12 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             break;
         case V_APSSID:
             aprs_cfgSetSsid(&state.settings, (uint8_t) v);
+            break;
+        case V_RPTSIG:
+            aprsmsg_setSig((uint8_t) v);
+            break;
+        case V_RPTDIR:
+            aprsmsg_setDir((uint16_t) v);
             break;
         case V_PWRL: case V_PWRM: case V_PWRH:
             state.settings.pwr_trim[pwrSlot(id)] = (int8_t) v;
@@ -1123,7 +1175,11 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
         case V_TXODIR: *hi = 2; break;
         case V_TXOFFS: *hi = 99990000; *step = (int32_t) freq_steps[state.step_index];
                        *wrap = false; break;
+#ifdef PLATFORM_RD55
+        case V_WN:     *hi = 1; break;    /* width only: DISC, AM in Mode */
+#else
         case V_WN:     *hi = (state.channel.mode == OPMODE_FM) ? 3 : 1; break;   /* DISC: FM only */
+#endif
         case V_SQL:    *hi = 9; *wrap = false; break;   /* v6 range */
         case V_KF1S: case V_KF1L: case V_KMOS:
         case V_KMOL: case V_KF2S: case V_KF2L:
@@ -1157,12 +1213,18 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
         case V_DMRCC:  *hi = 15; break;
         case V_DMRTS:  *hi = 1; break;
         case V_DMRCALL:*hi = 1; break;
+#ifdef PLATFORM_RD55
+        case V_CHMODE: *hi = 2; break;    /* FM, DISC, AM */
+#else
         case V_CHMODE: *hi = 1; break;
+#endif
         case V_DMRMODE:*hi = 3; break;
         case V_DMRRXTS:*hi = 1; break;
         case V_MARGX:  *hi = GFX_MARGIN_MAX; *wrap = false; break;
         case V_MARGY:  *hi = 4; *wrap = false; break;    /* the layouts lose 8 rows at most */
         case V_APSSID: *hi = 15; break;
+        case V_RPTSIG: *hi = 9; break;
+        case V_RPTDIR: *hi = 359; break;
         case V_APDIGI: *hi = APRS_DIGI_COUNT - 1; break;
         case V_APKISS: *hi = 1; break;
 #ifdef PLATFORM_RD55
@@ -1255,8 +1317,12 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
             break;
         case V_WN:
         {
+#ifdef PLATFORM_RD55
+            snprintf(buf, len, "%s", (v & 1) ? "NARROW" : "WIDE");
+#else
             static const char *const wn[4] = {"WIDE", "NARROW", "DISC W", "DISC N"};
             snprintf(buf, len, "%s", wn[v & 3]);
+#endif
         }
             break;
         case V_SQL: case V_GAINRX: case V_DECGAIN:
@@ -1326,7 +1392,11 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
             snprintf(buf, len, "%s", v ? "Private" : "Group");
             break;
         case V_CHMODE:
+#ifdef PLATFORM_RD55
+            snprintf(buf, len, "%s", (v == 2) ? "AM" : (v == 1) ? "DISC" : "FM");
+#else
             snprintf(buf, len, "%s", v ? "DMR" : "FM");
+#endif
             break;
         case V_DMRMODE:
         {
@@ -1389,6 +1459,41 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
             break;
         case V_APSSID:
             snprintf(buf, len, "-%ld", (long) v);
+            break;
+        case V_APMSGTO:
+            if(aprsmsg_to()[0] == '\0') snprintf(buf, len, "----");
+            else snprintf(buf, len, "%.9s", aprsmsg_to());
+            break;
+        case V_RPTSIG:
+            if(v == 0) snprintf(buf, len, "0 KO");
+            else       snprintf(buf, len, "%ld", (long) v);
+            break;
+        case V_RPTDIR:
+            if(aprsmsg_sig() == 0) snprintf(buf, len, "KO");
+            else                   snprintf(buf, len, "%ld", (long) v);
+            break;
+        case V_APMSG:
+            if((aprsmsg_state() == APRSMSG_IDLE) || (aprsmsg_kind() != APRSMSG_K_FREE))
+                snprintf(buf, len, "---");
+            else if(aprsmsg_state() == APRSMSG_ACK)
+                snprintf(buf, len, "#%02u ACK", aprsmsg_seq());
+            else if(aprsmsg_state() == APRSMSG_FAIL)
+                snprintf(buf, len, "#%02u no ack", aprsmsg_seq());
+            else
+                snprintf(buf, len, "#%02u %u/3", aprsmsg_seq(), aprsmsg_tries());
+            break;
+        case V_RPTSEND:
+        case V_RPTBCN:
+            if((aprsmsg_state() == APRSMSG_IDLE) ||
+               (aprsmsg_kind() != ((id == V_RPTBCN) ? APRSMSG_K_BEACON : APRSMSG_K_REPORT)))
+                snprintf(buf, len, (id == V_RPTBCN) ?
+                         (aprsmsg_beaconValid() ? "ready" : "none") : "---");
+            else if(aprsmsg_state() == APRSMSG_ACK)
+                snprintf(buf, len, "#%02u ACK", aprsmsg_seq());
+            else if(aprsmsg_state() == APRSMSG_FAIL)
+                snprintf(buf, len, "#%02u no ack", aprsmsg_seq());
+            else
+                snprintf(buf, len, "#%02u %u/3", aprsmsg_seq(), aprsmsg_tries());
             break;
         case V_PWRL: case V_PWRM: case V_PWRH:
             snprintf(buf, len, "%+ld", (long) v);
@@ -1616,6 +1721,9 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
             ui->bn_call = false;
             ui->bn_chan = true;
             ui->bn_text = false;
+            ui->bn_msgto = false;
+            ui->bn_dircall = false;
+            ui->bn_freemsg = false;
             state.ui_screen = MENU_BOOTNAME;
             break;
         case V_CHDEL:
@@ -1645,6 +1753,9 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
             ui->bn_call = false;
             ui->bn_chan = false;
             ui->bn_text = false;
+            ui->bn_msgto = false;
+            ui->bn_dircall = false;
+            ui->bn_freemsg = false;
             state.ui_screen = MENU_BOOTNAME;
             break;
 #ifdef PLATFORM_RD55
@@ -1657,6 +1768,9 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
             ui->bn_call = false;
             ui->bn_chan = false;
             ui->bn_text = true;
+            ui->bn_msgto = false;
+            ui->bn_dircall = false;
+            ui->bn_freemsg = false;
             state.ui_screen = MENU_BOOTNAME;
             break;
 #endif
@@ -1670,11 +1784,46 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
             ui->bn_call = true;
             ui->bn_chan = false;
             ui->bn_text = false;
+            ui->bn_msgto = false;
+            ui->bn_dircall = false;
+            ui->bn_freemsg = false;
             state.ui_screen = MENU_BOOTNAME;
             break;
         case V_APSEND:
             /* one beacon now, the hint line follows it */
             if(state.channel.mode == OPMODE_FM) aprstx_request();
+            break;
+        case V_APMSGTO:
+            /* the recipient of the reports in the boot name editor, 9 chars */
+            snprintf(ui->bn_buf, sizeof(ui->bn_buf), "%.9s", aprsmsg_to());
+            ui->bn_cur = (uint8_t) strlen(ui->bn_buf);
+            if(ui->bn_cur >= APRSMSG_TO_LEN) ui->bn_cur = APRSMSG_TO_LEN - 1;
+            ui->bn_key   = 0;
+            ui->bn_call  = false;
+            ui->bn_chan  = false;
+            ui->bn_text  = false;
+            ui->bn_msgto = true;
+            ui->bn_dircall = false;
+            ui->bn_freemsg = false;
+            state.ui_screen = MENU_BOOTNAME;
+            break;
+        case V_RPTSEND:
+            /* the "Send report" wizard, as on the UV-K1: signal first,
+             * 0 sends at once (Dir: KO), else the bearing is asked */
+            if((state.channel.mode == OPMODE_FM) && aprsmsg_canSend())
+            {
+                ui->rpt_step = 1;
+                ui->rpt_dir  = aprsmsg_dir();
+                ui->rpt_ndig = 0;
+                state.ui_screen = MENU_RPTWIZ;
+            }
+            break;
+        case V_RPTBCN:
+            if(state.channel.mode == OPMODE_FM) aprsmsg_startBeacon();
+            break;
+        case V_APMSG:
+            ui->dir_sel = 0;
+            state.ui_screen = MENU_MSGDIR;
             break;
         case V_M_SARSAT: _ui_openMode(DEC_SARSAT, sync_rtx); break;
         case V_M_APRS:
@@ -2263,6 +2412,21 @@ void v6_menuDraw(ui_state_t *ui)
     else if(sid == V_APCALL)
         snprintf(pos, sizeof(pos), "%.6s-%u  MENU: edit", state.settings.callsign,
                  aprs_cfgSsid(&state.settings));
+    else if(sid == V_APMSGTO)
+        snprintf(pos, sizeof(pos), "report recipient  MENU: edit");
+    else if(sid == V_RPTSIG)
+        snprintf(pos, sizeof(pos), "121 MHz signal, 0 = not heard");
+    else if(sid == V_RPTDIR)
+        snprintf(pos, sizeof(pos), "bearing of the 121 MHz beacon");
+    else if(sid == V_RPTSEND)
+        snprintf(pos, sizeof(pos), !aprsmsg_canSend() ? "needs Call and MsgTo" :
+                 "MENU: signal, bearing, send");
+    else if(sid == V_APMSG)
+        snprintf(pos, sizeof(pos), "free message to a callsign");
+    else if(sid == V_RPTBCN)
+        snprintf(pos, sizeof(pos), !aprsmsg_canSend() ? "needs Call and MsgTo" :
+                 (aprsmsg_beaconValid() ? "406: %.15s" : "no 406 beacon decoded yet"),
+                 aprsmsg_beaconId());
     else if(isPosItem(sid) && ui->v6_edit)
         snprintf(pos, sizeof(pos), (sid == V_APLAT) ? "0-9 DDMM.hh  ^v N/S" : "0-9 DDDMM.hh  ^v E/W");
     else if(sid == V_APPATH)
@@ -2637,6 +2801,266 @@ void v6_drawCrumbs(void)
     th_hint(NULL, "photo, key: FM");
 }
 
+/* ------------------------------------------------------------------------
+ * PCT_Report "ADRASEC" position request (rtx/aprsmsg.h): sticky coordinate
+ * screen, decimal and degrees / minutes / seconds, the distance and bearing
+ * from here when the radio knows its own position. EXIT alone closes it.
+ * --------------------------------------------------------------------- */
+
+/* 1e-5 degrees -> "D MM SS.s H" */
+static void adrDms(char *o, size_t cap, int32_t e5, char pos, char neg)
+{
+    long v   = (e5 < 0) ? -(long) e5 : (long) e5;
+    int  d   = (int) (v / 100000);
+    long r   = v % 100000;
+    long mx  = r * 60;                         /* arcmin * 1e5 */
+    int  m   = (int) (mx / 100000);
+    long sx  = (mx % 100000) * 60;             /* arcsec * 1e5 */
+    int  s10 = (int) (sx / 10000);             /* arcsec * 10  */
+    snprintf(o, cap, "%d %02d %02d.%d %c", d, m, s10 / 10, s10 % 10,
+             (e5 < 0) ? neg : pos);
+}
+
+static void adrDec(char *o, size_t cap, int32_t e5)
+{
+    long v = (e5 < 0) ? -(long) e5 : (long) e5;
+    snprintf(o, cap, "%s%ld.%05ld", (e5 < 0) ? "-" : "", v / 100000, v % 100000);
+}
+
+void v6_drawAdrasec(ui_state_t *ui)
+{
+    (void) ui;
+    gfx_clearScreen();
+    th_setColor(th_rgb(255, 80, 60));
+    th_statusBar("PCT", false);
+
+    aprsmsg_adr_t a;
+    if(!aprsmsg_adrGet(&a))
+    {
+        th_textC(SCREEN_W / 2, 60, FONT_SIZE_6PT, th_dim, "no request");
+        th_hint(NULL, "EXIT");
+        return;
+    }
+
+    char s[28];
+    int16_t y = TH_STATUS_H + 12;
+    if(a.hasDist)
+        snprintf(s, sizeof(s), "ADRASEC %lu.%lukm %03u",
+                 (unsigned long) (a.dist_m / 1000),
+                 (unsigned long) ((a.dist_m % 1000) / 100), a.brg);
+    else
+        snprintf(s, sizeof(s), "ADRASEC de %.9s", a.src);
+    th_textC(SCREEN_W / 2, y, FONT_SIZE_8PT, th_amber, s);
+
+    th_panel_(4, (int16_t) (y + 6), SCREEN_W - 8, 72, th_panel, th_edge, true);
+    y += 19;
+    adrDms(s, sizeof(s), a.lat_e5, 'N', 'S');
+    th_textC(SCREEN_W / 2, y, FONT_SIZE_8PT, th_text, s);
+    y += 13;
+    adrDec(s, sizeof(s), a.lat_e5);
+    th_textC(SCREEN_W / 2, y, FONT_SIZE_6PT, th_dim, s);
+    y += 18;
+    adrDms(s, sizeof(s), a.lon_e5, 'E', 'W');
+    th_textC(SCREEN_W / 2, y, FONT_SIZE_8PT, th_text, s);
+    y += 13;
+    adrDec(s, sizeof(s), a.lon_e5);
+    th_textC(SCREEN_W / 2, y, FONT_SIZE_6PT, th_dim, s);
+
+    snprintf(s, sizeof(s), "de %.9s   EXIT", a.src);
+    th_hint(NULL, s);
+}
+
+/* ------------------------------------------------------------------------
+ * Callsign directory + free messages (Modes -> APRS -> Message): eight
+ * stored callsigns; MENU on one opens the text editor and the message goes
+ * out with the ack machine of the reports. # edits the callsign of the
+ * slot (MENU on an empty slot does too), * clears it, EXIT leaves.
+ * --------------------------------------------------------------------- */
+
+static void msgDirEditCall(ui_state_t *ui)
+{
+    snprintf(ui->bn_buf, sizeof(ui->bn_buf), "%.9s", aprsmsg_dirEntry(ui->dir_sel));
+    ui->bn_cur = (uint8_t) strlen(ui->bn_buf);
+    if(ui->bn_cur >= APRSMSG_TO_LEN) ui->bn_cur = APRSMSG_TO_LEN - 1;
+    ui->bn_key     = 0;
+    ui->bn_call    = false;
+    ui->bn_chan    = false;
+    ui->bn_text    = false;
+    ui->bn_msgto   = false;
+    ui->bn_dircall = true;
+    ui->bn_freemsg = false;
+    state.ui_screen = MENU_BOOTNAME;
+}
+
+bool v6_msgDirKey(ui_state_t *ui, kbd_msg_t msg)
+{
+    if(msg.keys == 0) return true;
+    if(msg.keys & KEY_ESC) return false;
+
+    if(msg.keys & (KEY_UP | KNOB_LEFT))
+        ui->dir_sel = (uint8_t) ((ui->dir_sel + APRSMSG_DIR_N - 1) % APRSMSG_DIR_N);
+    else if(msg.keys & (KEY_DOWN | KNOB_RIGHT))
+        ui->dir_sel = (uint8_t) ((ui->dir_sel + 1) % APRSMSG_DIR_N);
+    else if(msg.keys & KEY_HASH)
+        msgDirEditCall(ui);
+    else if(msg.keys & KEY_STAR)
+        aprsmsg_dirSet(ui->dir_sel, "");
+    else if(msg.keys & KEY_ENTER)
+    {
+        if(aprsmsg_dirEntry(ui->dir_sel)[0] <= ' ')
+        {
+            msgDirEditCall(ui);            /* empty slot: its callsign first */
+            return true;
+        }
+        /* write the message, prefilled with the last one sent */
+        snprintf(ui->bn_buf, sizeof(ui->bn_buf), "%.28s", aprsmsg_freeText());
+        ui->bn_cur = (uint8_t) strlen(ui->bn_buf);
+        if(ui->bn_cur >= APRSMSG_TXT_LEN) ui->bn_cur = APRSMSG_TXT_LEN - 1;
+        ui->bn_key     = 0;
+        ui->bn_call    = false;
+        ui->bn_chan    = false;
+        ui->bn_text    = false;
+        ui->bn_msgto   = false;
+        ui->bn_dircall = false;
+        ui->bn_freemsg = true;
+        state.ui_screen = MENU_BOOTNAME;
+    }
+    return true;
+}
+
+void v6_drawMsgDir(ui_state_t *ui)
+{
+    gfx_clearScreen();
+    th_setColor(th_rgb(0, 224, 255));
+    th_statusBar("MESSAGES", false);
+
+    char s[28];
+    int16_t y = TH_STATUS_H + 4;
+    th_panel_(2, y, SCREEN_W - 4, (int16_t) (APRSMSG_DIR_N * 11 + 6),
+              th_panel, th_edge, true);
+    y += 10;
+    for(uint8_t i = 0; i < APRSMSG_DIR_N; i++)
+    {
+        const char *c = aprsmsg_dirEntry(i);
+        bool sel = (i == ui->dir_sel);
+        if(sel)
+        {
+            point_t r = {4, (int16_t) (y - 8)};
+            gfx_drawRect(r, SCREEN_W - 8, 10, th_mix(th_bg, th_color(), 80), true);
+        }
+        snprintf(s, sizeof(s), "%u", (unsigned) (i + 1));
+        th_textL(8, y, FONT_SIZE_6PT, th_dim, s);
+        th_textL(22, y, FONT_SIZE_6PT,
+                 (c[0] > ' ') ? (sel ? th_text : th_dim) : th_dim,
+                 (c[0] > ' ') ? c : "---");
+        y = (int16_t) (y + 11);
+    }
+
+    /* state of the message on the air, with its recipient */
+    if((aprsmsg_state() != APRSMSG_IDLE) && (aprsmsg_kind() == APRSMSG_K_FREE))
+    {
+        const char *st = (aprsmsg_state() == APRSMSG_ACK) ? "ACK" :
+                         (aprsmsg_state() == APRSMSG_FAIL) ? "no ack" : "";
+        if(st[0] != '\0')
+            snprintf(s, sizeof(s), "#%02u %s %.9s", aprsmsg_seq(), st, aprsmsg_curTo());
+        else
+            snprintf(s, sizeof(s), "#%02u %u/3 %.9s", aprsmsg_seq(),
+                     aprsmsg_tries(), aprsmsg_curTo());
+        th_textL(4, (int16_t) (y + 4), FONT_SIZE_6PT, th_amber, s);
+    }
+
+    th_hint("MENU:msg #:call *:raz", "EXIT");
+}
+
+/* ------------------------------------------------------------------------
+ * "Send report" wizard (Modes -> APRS -> Report), as on the UV-K1: one
+ * digit for the 121.5 MHz signal (0 = beacon not heard, the message goes
+ * out at once with "Dir: KO"), then the bearing 0-359 (digits, or UP/DOWN
+ * around the preset), MENU sends, EXIT cancels.
+ * --------------------------------------------------------------------- */
+
+bool v6_reportKey(ui_state_t *ui, kbd_msg_t msg)
+{
+    if(msg.keys == 0) return true;
+    if(msg.keys & KEY_ESC) return false;
+
+    if(ui->rpt_step == 1)
+    {
+        if(input_isNumberPressed(msg) && !msg.long_press)
+        {
+            uint8_t d = input_getPressedNumber(msg);
+            aprsmsg_setSig(d);
+            if(d == 0)
+            {
+                aprsmsg_start121();          /* not heard: no bearing asked */
+                return false;
+            }
+            ui->rpt_step = 2;
+            ui->rpt_ndig = 0;
+        }
+        return true;
+    }
+
+    /* step 2: the bearing */
+    if(input_isNumberPressed(msg) && !msg.long_press)
+    {
+        uint8_t d = input_getPressedNumber(msg);
+        uint16_t v = (ui->rpt_ndig == 0) ? d
+                   : (uint16_t) (ui->rpt_dir * 10 + d);
+        if(v > 359) v = d;                   /* a fourth digit starts over  */
+        ui->rpt_dir = v;
+        if(ui->rpt_ndig < 3) ui->rpt_ndig++;
+    }
+    else if(msg.keys & (KEY_UP | KNOB_LEFT))
+        ui->rpt_dir = (uint16_t) ((ui->rpt_dir + 1) % 360);
+    else if(msg.keys & (KEY_DOWN | KNOB_RIGHT))
+        ui->rpt_dir = (uint16_t) ((ui->rpt_dir + 359) % 360);
+    else if(msg.keys & KEY_STAR)
+    {
+        ui->rpt_dir  = 0;
+        ui->rpt_ndig = 0;
+    }
+    else if(msg.keys & KEY_ENTER)
+    {
+        aprsmsg_setDir(ui->rpt_dir);
+        aprsmsg_start121();
+        return false;
+    }
+    return true;
+}
+
+void v6_drawReportWiz(ui_state_t *ui)
+{
+    gfx_clearScreen();
+    th_setColor(th_rgb(255, 80, 60));
+    th_statusBar("REPORT 121", false);
+
+    char s[28];
+    int16_t y = TH_STATUS_H + 14;
+    th_panel_(4, (int16_t) (y - 4), SCREEN_W - 8, 58, th_panel, th_edge, true);
+
+    if(ui->rpt_step == 1)
+    {
+        th_textC(SCREEN_W / 2, (int16_t) (y + 10), FONT_SIZE_8PT, th_text,
+                 "Signal 0-9 ?");
+        th_textC(SCREEN_W / 2, (int16_t) (y + 26), FONT_SIZE_6PT, th_dim,
+                 "0 = pas entendue");
+        th_textC(SCREEN_W / 2, (int16_t) (y + 38), FONT_SIZE_6PT, th_dim,
+                 "(le report part aussitot)");
+        snprintf(s, sizeof(s), "vers %.9s", aprsmsg_to());
+        th_hint(s, "EXIT");
+        return;
+    }
+
+    snprintf(s, sizeof(s), "S: %u   Dir ?", aprsmsg_sig());
+    th_textC(SCREEN_W / 2, (int16_t) (y + 10), FONT_SIZE_8PT, th_text, s);
+    snprintf(s, sizeof(s), "%03u", ui->rpt_dir);
+    th_textC(SCREEN_W / 2, (int16_t) (y + 28), FONT_SIZE_9PT, th_amber, s);
+    th_textC(SCREEN_W / 2, (int16_t) (y + 42), FONT_SIZE_6PT, th_dim,
+             "0-9  ^v  *: 000");
+    th_hint("MENU: envoyer", "EXIT");
+}
+
 #ifndef CONFIG_NO_DMR
 void v6_drawDmrRx(ui_state_t *ui)
 {
@@ -2960,6 +3384,8 @@ static uint8_t bnMax(const ui_state_t *ui)
 #ifdef PLATFORM_RD55
     if(ui->bn_text) return RD55_APRS_TEXT_LEN;
 #endif
+    if(ui->bn_msgto || ui->bn_dircall) return APRSMSG_TO_LEN;
+    if(ui->bn_freemsg) return APRSMSG_TXT_EDIT;
     return ui->bn_call ? CALL_LEN : BOOTNAME_LEN;
 }
 
@@ -3001,6 +3427,53 @@ bool v6_bootNameKey(ui_state_t *ui, kbd_msg_t msg)
         return false;
     }
 #endif
+    if((msg.keys & KEY_ENTER) && ui->bn_dircall)
+    {
+        /* a directory callsign: letters, digits and the SSID dash */
+        char c[APRSMSG_TO_LEN + 1];
+        size_t k = 0;
+        for(size_t i = 0; (ui->bn_buf[i] != '\0') && (k < APRSMSG_TO_LEN); i++)
+        {
+            char ch = ui->bn_buf[i];
+            if(((ch >= 'A') && (ch <= 'Z')) || ((ch >= '0') && (ch <= '9')) ||
+               (ch == '-'))
+                c[k++] = ch;
+        }
+        c[k] = '\0';
+        aprsmsg_dirSet(ui->dir_sel, c);    /* saved with the settings (NVM) */
+        ui->bn_dircall = false;
+        return false;
+    }
+    if((msg.keys & KEY_ENTER) && ui->bn_freemsg)
+    {
+        /* free message: sent as typed, without the spaces around it */
+        size_t m = strlen(ui->bn_buf), s0 = 0;
+        while((m > 0) && (ui->bn_buf[m - 1] == ' ')) m--;
+        while((s0 < m) && (ui->bn_buf[s0] == ' ')) s0++;
+        ui->bn_buf[m] = '\0';
+        if(m > s0) aprsmsg_startFree(ui->dir_sel, ui->bn_buf + s0);
+        ui->bn_freemsg = false;
+        return false;
+    }
+    if((msg.keys & KEY_ENTER) && ui->bn_msgto)
+    {
+        /* recipient: letters, digits and the SSID dash, the rest dropped */
+        char c[APRSMSG_TO_LEN + 1];
+        size_t k = 0;
+        for(size_t i = 0; (ui->bn_buf[i] != '\0') && (k < APRSMSG_TO_LEN); i++)
+        {
+            char ch = ui->bn_buf[i];
+            if(((ch >= 'A') && (ch <= 'Z')) || ((ch >= '0') && (ch <= '9')) ||
+               (ch == '-'))
+                c[k++] = ch;
+        }
+        c[k] = '\0';
+        aprsmsg_setTo(c);           /* saved by the settings thread (NVM)  */
+        ui->bn_msgto = false;
+            ui->bn_dircall = false;
+            ui->bn_freemsg = false;
+        return false;
+    }
     if((msg.keys & KEY_ENTER) && ui->bn_call)
     {
         /* callsign: letters and digits only, the rest is dropped */
@@ -3031,7 +3504,7 @@ bool v6_bootNameKey(ui_state_t *ui, kbd_msg_t msg)
     if(input_isNumberPressed(msg) && !msg.long_press)
     {
         uint8_t k = input_getPressedNumber(msg);
-        const char *set = ui->bn_text ? bnKeysText[k] : bnKeys[k];
+        const char *set = (ui->bn_text || ui->bn_freemsg) ? bnKeysText[k] : bnKeys[k];
         bool again = (ui->bn_key == k + 1) && ((now - ui->bn_ts) < 1000);
         if(again)
             ui->bn_tap = (uint8_t) ((ui->bn_tap + 1) % strlen(set));
@@ -3053,7 +3526,7 @@ bool v6_bootNameKey(ui_state_t *ui, kbd_msg_t msg)
     {
         int dir = (msg.keys & (KEY_UP | KNOB_LEFT)) ? 1 : -1;
         char c = (ui->bn_cur < n) ? ui->bn_buf[ui->bn_cur] : ' ';
-        const char *all = ui->bn_text ? bnAllText : bnAll;
+        const char *all = (ui->bn_text || ui->bn_freemsg) ? bnAllText : bnAll;
         const char *p = strchr(all, c);
         int i = p ? (int) (p - all) : 0;
         int na = (int) strlen(all);
@@ -3082,7 +3555,11 @@ void v6_drawBootName(ui_state_t *ui)
 {
     gfx_clearScreen();
     th_setColor(th_catColor(3));
-    th_statusBar(ui->bn_text ? "TEXT" : (ui->bn_chan ? "CHANNEL" : (ui->bn_call ? "CALL" : "NAME")), false);
+    th_statusBar(ui->bn_dircall ? "CALLSIGN"
+                 : (ui->bn_freemsg ? "MESSAGE"
+                 : (ui->bn_msgto ? "MSG TO"
+                 : (ui->bn_text ? "TEXT"
+                 : (ui->bn_chan ? "CHANNEL" : (ui->bn_call ? "CALL" : "NAME"))))), false);
 
     int16_t y = TH_STATUS_H + 6;
     th_panel_(4, y, SCREEN_W - 8, 46, th_panel, th_color(), true);
@@ -3092,8 +3569,11 @@ void v6_drawBootName(ui_state_t *ui)
     else
     {
         th_textC(SCREEN_W / 2, y + 22, FONT_SIZE_6PT, th_dim,
-                 ui->bn_text ? "empty: no text"
-                 : (ui->bn_chan ? "empty: frequency" : (ui->bn_call ? "empty: no APRS TX" : "empty: MULTIRX")));
+                 ui->bn_dircall ? "empty: slot cleared"
+                 : (ui->bn_freemsg ? "empty: nothing sent"
+                 : (ui->bn_msgto ? "empty: no reports"
+                 : (ui->bn_text ? "empty: no text"
+                 : (ui->bn_chan ? "empty: frequency" : (ui->bn_call ? "empty: no APRS TX" : "empty: MULTIRX"))))));
         if(blink)
         {
             point_t p = {SCREEN_W / 2 - 6, (int16_t) (y + 34)};

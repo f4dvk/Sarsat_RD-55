@@ -235,7 +235,8 @@ static void drawTop(const char *tab, bool locked)
     int16_t x = (int16_t) (aa_glow(AA_TXT, 7, 10, bc0, mix(c_bg, bc0, 90), tab, 0) + 6);
 
     /* mode and bandwidth */
-    const char *mode = last_state.channel.discri ? "DISC" : "FM";   /* W/N DISC: flat audio */
+    const char *mode = last_state.channel.am     ? "AM"
+                     : last_state.channel.discri ? "DISC" : "FM";
     if(last_state.channel.mode == OPMODE_DECODER) mode = "DEC";
 #ifndef CONFIG_NO_DMR
     else if(last_state.channel.mode == OPMODE_DMR)
@@ -1022,6 +1023,16 @@ static void drawAprsPopup(ui_state_t *ui)
     }
     th_hgrad((int16_t) (x + 4), (int16_t) (y + 27), (int16_t) (w - 8), 1, ic, c_bg);
 
+    /* compass rose on the right: bearing of the station and its distance
+     * from here (GPS fix, or the Lat/Lon of the APRS menu) */
+    int16_t lw = (int16_t) (w - 12);
+    if(e.hasGeo)
+    {
+        th_compass((int16_t) (x + w - 27), (int16_t) (y + 55), 17,
+                   e.brg, e.dist_m, c_cyan);
+        lw = (int16_t) (w - 62);
+    }
+
     /* details */
     int16_t ly = (int16_t) (y + 39);
     for(uint8_t i = 1; (i < e.nlines) && (ly <= y + h - 12); i++, ly += 11)
@@ -1029,7 +1040,7 @@ static void drawAprsPopup(ui_state_t *ui)
         char t[DECLOG_CHARS + 4];
         snprintf(t, sizeof(t), "%s", e.line[i]);
         size_t n = strlen(t);
-        while((n > 1) && (aa_width(AA_TXT, t) > (uint16_t) (w - 12)))
+        while((n > 1) && (aa_width(AA_TXT, t) > (uint16_t) lw))
             t[--n] = '\0';
         aa_text(AA_TXT, (int16_t) (x + 6), ly, popColor(e.color[i]), t);
     }

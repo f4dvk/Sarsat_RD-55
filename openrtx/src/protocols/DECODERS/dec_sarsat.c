@@ -14,6 +14,7 @@
 #include "protocols/DECODERS/decoder.h"
 #include "protocols/SARSAT/sarsat_engine.h"
 #include "rtx/sarsat_rx.h"
+#include "rtx/aprsmsg.h"
 
 static pthread_mutex_t  reportMutex = PTHREAD_MUTEX_INITIALIZER;
 static sarsat_report_t  report;
@@ -57,6 +58,14 @@ static void publish(enum sarsat_event ev)
         report.isTest      = r->info.is_test_message;
         report.protocol    = (uint8_t) r->info.protocol;
         report.country     = r->info.country_code;
+
+        /* kept for the "SendSAR" APRS report (rtx/aprsmsg.h) */
+        bool hasPos = r->info.has_position && !r->info.position_default;
+        aprsmsg_noteBeacon(r->hex_id,
+                           (int32_t) (r->info.lat * 100000.0),
+                           (int32_t) (r->info.lon * 100000.0),
+                           r->info.country_code, hasPos,
+                           r->info.is_test_message != 0);
     }
     pthread_mutex_unlock(&reportMutex);
 }

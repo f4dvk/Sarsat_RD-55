@@ -17,7 +17,8 @@ static pthread_mutex_t adcMutex = PTHREAD_MUTEX_INITIALIZER;
 static hwInfo_t hwInfo =
 {
     .vhf_maxFreq = 174,
-    .vhf_minFreq = 136,
+    .vhf_minFreq = 108,    /* air band in AM; under the 136-174 front filter
+                            * the sensitivity drops but stays usable */
     .vhf_band    = 1,
     .uhf_maxFreq = 480,
     .uhf_minFreq = 400,

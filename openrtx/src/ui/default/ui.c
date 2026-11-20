@@ -54,6 +54,7 @@
 #include "ui/ui_default.h"
 #include "rtx/rtx.h"
 #include "rtx/aprstx.h"
+#include "rtx/aprsmsg.h"
 #ifdef PLATFORM_RD55
 #include "rtx/sstvsend.h"
 #endif
@@ -1282,7 +1283,7 @@ void ui_drawBootName(int16_t yBase, const char *name, int8_t cursor, bool blink)
 
     if((cursor >= 0) && blink)
     {
-        char pre[25];
+        char pre[32];
         size_t n = strlen(name);
         size_t c = ((size_t) cursor < n) ? (size_t) cursor : n;
         if(c > sizeof(pre) - 1) c = sizeof(pre) - 1;
@@ -1583,6 +1584,23 @@ static bool _ui_modeActivity(void)
 
 static void _ui_aprsTick(long long now)
 {
+    /* PCT_Report "ADRASEC" position request: the sticky coordinate screen
+     * opens on reception whatever the popup setting, wakes the screen, and
+     * only EXIT closes it (after the RP2040) */
+    if(aprsmsg_adrPending() && (state.ui_screen != MENU_ADRASEC) && !standby)
+    {
+        aprsmsg_adrOpened();
+        if((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM))
+            ui_state.last_main_state = state.ui_screen;
+        state.ui_screen = MENU_ADRASEC;
+        redraw_needed   = true;
+    }
+    if(aprsmsg_adrPending() && standby)
+    {
+        _ui_exitStandby(now);
+        /* opened on the next tick, once the screen is awake */
+    }
+
     if((ui_state.aprs_pop_until != 0) && (now >= ui_state.aprs_pop_until))
     {
         ui_state.aprs_pop_until = 0;
@@ -2182,8 +2200,30 @@ void ui_updateFSM(bool *sync_rtx)
                 break;
             // Boot name editor (Display -> BootNm)
             case MENU_BOOTNAME:
+            {
+                bool toDir = ui_state.bn_dircall || ui_state.bn_freemsg;
                 if(!v6_bootNameKey(&ui_state, msg))
+                    state.ui_screen = toDir ? MENU_MSGDIR : MENU_TOP;
+                break;
+            }
+            // callsign directory and free messages (Modes -> APRS -> Message)
+            case MENU_MSGDIR:
+                if(!v6_msgDirKey(&ui_state, msg))
                     state.ui_screen = MENU_TOP;
+                break;
+            // "Send report" wizard: signal then bearing, see v6_reportKey
+            case MENU_RPTWIZ:
+                if(!v6_reportKey(&ui_state, msg))
+                    state.ui_screen = MENU_TOP;
+                break;
+            // PCT_Report position request: sticky, EXIT alone closes it
+            case MENU_ADRASEC:
+                if(msg.keys & KEY_ESC)
+                {
+                    uint8_t back = ui_state.last_main_state;
+                    state.ui_screen = ((back == MAIN_VFO) || (back == MAIN_MEM))
+                                    ? back : MAIN_VFO;
+                }
                 break;
 #ifndef CONFIG_NO_DMR
             // DMR reception test (Modes -> DMR RX)
@@ -3829,6 +3869,15 @@ bool ui_updateGUI()
             break;
         case MENU_SQLMES:
             v6_drawSqlMes(&ui_state);
+            break;
+        case MENU_ADRASEC:
+            v6_drawAdrasec(&ui_state);
+            break;
+        case MENU_RPTWIZ:
+            v6_drawReportWiz(&ui_state);
+            break;
+        case MENU_MSGDIR:
+            v6_drawMsgDir(&ui_state);
             break;
 #ifndef CONFIG_NO_DMR
         case MENU_AMBE:

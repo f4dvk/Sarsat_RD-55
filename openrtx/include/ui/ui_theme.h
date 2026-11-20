@@ -63,6 +63,8 @@ void    th_setColor(color_t c);
 void    th_resetColor(void);
 void th_brackets(int16_t x0, int16_t y0, int16_t x1, int16_t y1, int16_t arm,
                  color_t c);
+void th_compass(int16_t cx, int16_t cy, uint8_t r, uint16_t brg,
+                uint32_t dist_m, color_t accent);
 color_t th_color(void);
 
 /* Colours of the six menu categories and of the six modes */

@@ -404,6 +404,17 @@ static void drawDetail(ui_state_t *ui)
         drawLine(7, ly, e->color[i], e->line[i]);
     }
 
+    /* compass rose, over its own backdrop in the lower right corner:
+     * bearing and distance of the station from here (the text line these
+     * numbers used to make is gone) */
+    if(e->hasGeo)
+    {
+        int16_t cx = SCREEN_W - 29, cy = (int16_t) (BODY_BOT - 27);
+        point_t bg = {(int16_t) (cx - 24), (int16_t) (cy - 25)};
+        gfx_drawRect(bg, 48, 50, th_panel, true);
+        th_compass(cx, cy, 16, e->brg, e->dist_m, th_color());
+    }
+
     char l[36], age[8];
     fmtAge((uint32_t) getTick() - e->tick, age, sizeof(age));
     if(e->rssi != 0)

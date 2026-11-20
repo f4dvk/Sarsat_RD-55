@@ -44,8 +44,6 @@ static uint8_t           ring[RING];
 static volatile uint16_t ringIn    = 0;         /* written by the interrupt */
 static uint16_t          ringOut   = 0;
 static volatile uint16_t ringLost  = 0;         /* bytes that found it full */
-static uint32_t          onSince   = 0;         /* time the link was switched on */
-#define BT_IDLE_MS 300000u      /* link off after that long without a frame */
 
 /* The vector table is C++: its entry is the mangled name (see gps_RD55.c) */
 void USART3_IRQHandler(void) __asm__("_Z17USART3_IRQHandlerv");
@@ -134,13 +132,14 @@ void rd55bt_write(const uint8_t *data, size_t len)
 
 void rd55bt_task(void)
 {
-    // The radio always starts with the link off, whatever was saved (user,
-    // 2026-11-18): nobody wants the module on, and connectable, unasked.
+    // The BT setting is permanent (Service -> BT, user 2026-11-20): a radio
+    // saved with the link on comes back with it on, so the phone application
+    // can reach the APRS messages at any time. (Before, the link started off
+    // whatever was saved and cut itself after a transfer or 5 min idle.)
     static bool started = false;
     if(!started)
     {
         started = true;
-        state.settings.bt_enabled = 0;
         // the stored picture is checked now, not when the SSTV menu opens
         sstvimg_prime();
     }
@@ -153,7 +152,6 @@ void rd55bt_task(void)
         {
             ringIn = 0;
             ringOut = 0;
-            onSince = (uint32_t) getTick();
             portOn(BT_BAUD);
             linkOn = true;
             NVIC_EnableIRQ(USART3_IRQn);
@@ -178,22 +176,16 @@ void rd55bt_task(void)
     }
     uint32_t now = (uint32_t) getTick();
     btlink_rx(buf, n, now);
+    (void) btlink_takeDone();       /* permanent link: a stored picture no
+                                     * longer switches it off, nor idleness */
 
     /*
-     * The link switches itself off: once a picture is stored (a little later,
-     * its acknowledgement has to leave), or when nothing spoke to the radio
-     * for five minutes. Bluetooth is only needed for the time of a transfer.
+     * APRS messages for the phone application: the state of the report /
+     * message machine is pushed on every change (the application missing
+     * them queries it again on reconnection), and a received message
+     * addressed to this radio goes out as it arrives.
      */
-    static uint32_t offAt = 0;
-    if(btlink_takeDone()) offAt = now + 1500u;
-    uint32_t last = btlink_lastFrame();
-    if((last == 0) || ((int32_t) (last - onSince) < 0)) last = onSince;
-    bool idle = ((uint32_t) (now - last) > BT_IDLE_MS) && !btlink_progress(NULL, NULL);
-    if(((offAt != 0) && ((int32_t) (now - offAt) >= 0)) || idle)
-    {
-        offAt = 0;
-        state.settings.bt_enabled = 0;
-    }
+    btlink_pushAprs();
 }
 
 void rd55bt_probe(uint32_t baud)

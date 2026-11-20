@@ -71,6 +71,64 @@ int aprstx_buildBeacon(const aprs_beacon_t *b, uint8_t *out, int cap)
     return len;
 }
 
+/* the via list of each APRS_PATH_x, as in aprstx_buildBeacon() */
+static const char *const uiDigis[APRS_PATH_COUNT][2] =
+{
+    {NULL, NULL}, {"WIDE1", NULL}, {"WIDE1", "WIDE2"}, {"WIDE2", NULL}
+};
+
+int aprstx_buildUiPath(const char *call, uint8_t ssid, const char *info,
+                       uint8_t path, uint8_t *out, int cap)
+{
+    if(!aprstx_callOk(call) || (ssid > 15)) return 0;
+    int n = (int) strlen(info);
+    if(n == 0) return 0;
+
+    if(path >= APRS_PATH_COUNT) path = APRS_PATH_W1;
+    int nd  = (uiDigis[path][0] != NULL) + (uiDigis[path][1] != NULL);
+    int len = 7 * (2 + nd) + 2 + n;
+    if(len > cap) return 0;
+
+    uint8_t *p = out;
+    putAddr(p, "APZDM1", 0, false);            p += 7;
+    putAddr(p, call, ssid, nd == 0);           p += 7;
+    for(int i = 0; i < nd; i++)
+    {
+        putAddr(p, uiDigis[path][i], 1, i == nd - 1);
+        p += 7;
+    }
+    *p++ = 0x03;
+    *p++ = 0xF0;
+    memcpy(p, info, (size_t) n);
+    return len;
+}
+
+int aprstx_buildUi(const char *call, uint8_t ssid, const char *info,
+                   uint8_t wide2, uint8_t *out, int cap)
+{
+    if(!aprstx_callOk(call) || (ssid > 15) || (wide2 > 7)) return 0;
+    int n = (int) strlen(info);
+    if(n == 0) return 0;
+
+    int nd  = 1 + (wide2 != 0);                /* WIDE1-1[, WIDE2-w]         */
+    int len = 7 * (2 + nd) + 2 + n;
+    if(len > cap) return 0;
+
+    uint8_t *p = out;
+    putAddr(p, "APZDM1", 0, false);            p += 7;
+    putAddr(p, call, ssid, false);             p += 7;
+    putAddr(p, "WIDE1", 1, wide2 == 0);        p += 7;
+    if(wide2 != 0)
+    {
+        putAddr(p, "WIDE2", wide2, true);
+        p += 7;
+    }
+    *p++ = 0x03;
+    *p++ = 0xF0;
+    memcpy(p, info, (size_t) n);
+    return len;
+}
+
 /* ----------------------------------------------------------------- AFSK -- */
 
 static const int16_t sine64[64] =

@@ -21,6 +21,7 @@
 #include "protocols/DECODERS/declog.h"
 #include "protocols/DECODERS/aprs_rx.h"
 #include "protocols/DECODERS/aprs_parse.h"
+#include "rtx/aprsmsg.h"
 #include "interfaces/delays.h"
 
 static aprs_rx_t *rx  = NULL;      /* audio as received   */
@@ -189,6 +190,10 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
         return;
     }
 
+    /* message machine: ack of our report, auto-ack, ADRASEC request */
+    uint8_t forUs = APRSMSG_RX_OTHER;
+    if(in.kind == APRS_KIND_MESSAGE) forUs = aprsmsg_rxMessage(&in);
+
     declog_add(&e, DL_TITLE, "%-10s %s", in.src, kindName(in.kind));
     e.symTable = in.sym_table;      /* station symbol, drawn by the UI */
     e.symCode  = in.sym_code;
@@ -205,6 +210,16 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
         declog_add(&e, DL_INFO, "%s %s", (in.kind == APRS_KIND_MESSAGE) ? "to" : "name",
                    in.name);
 
+    /* a message for this radio says so, and that its ack leaves; one for
+     * another station (or SSID) says why nothing will happen */
+    if(forUs == APRSMSG_RX_ACKED)
+        declog_add(&e, DL_WARN, "for this radio, ack%s sent", in.msg_no);
+    else if(forUs == APRSMSG_RX_FORUS)
+        declog_add(&e, DL_WARN, "for this radio");
+    else if((in.kind == APRS_KIND_MESSAGE) && (strncmp(in.text, "ack", 3) != 0))
+        declog_add(&e, DL_DIM, "not for %.6s-%u: no ack",
+                   aprsmsg_cfgCall(), aprsmsg_cfgSsid());
+
     if(in.has_pos)
     {
         char la[16], lo[16];
@@ -212,23 +227,18 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
         declog_fmtDeg(lo, sizeof(lo), in.lon_e5);
         declog_add(&e, DL_POS, "%s %s", la, lo);
 
-        /* distance and bearing from the radio, when its GPS has a fix */
+        /* distance and bearing from the radio (GPS fix, or the Lat/Lon of
+         * the APRS menu): numbers on the entry, the UI draws its compass
+         * rose from them (the text line it replaces is gone) */
         int32_t  hla, hlo;
         uint32_t dm;
         uint16_t brg;
         if(declog_herePos(&hla, &hlo) &&
            aprs_geo(hla, hlo, in.lat_e5, in.lon_e5, &dm, &brg))
         {
-            static const char *const pts[8] = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" };
-            const char *pt = pts[((brg * 2u + 45u) / 90u) % 8u];
-            if(dm < 1000)
-                declog_add(&e, DL_POS, "%lu m  brg %03u %s", (unsigned long) dm, brg, pt);
-            else if(dm < 100000)
-                declog_add(&e, DL_POS, "%lu.%lu km  brg %03u %s", (unsigned long) (dm / 1000),
-                           (unsigned long) ((dm % 1000) / 100), brg, pt);
-            else
-                declog_add(&e, DL_POS, "%lu km  brg %03u %s", (unsigned long) ((dm + 500) / 1000),
-                           brg, pt);
+            e.hasGeo = 1;
+            e.dist_m = dm;
+            e.brg    = brg;
         }
     }
     if(in.has_course || in.has_alt)

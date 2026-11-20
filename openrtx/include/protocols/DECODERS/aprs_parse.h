@@ -41,7 +41,8 @@ typedef struct {
     int32_t  alt_m;
 
     char     name[10];       /* object / item name, or message addressee      */
-    char     text[64];       /* comment / status / message body               */
+    char     text[68];       /* comment / status / message body (a message
+                                carries up to 67 chars, APRS101)              */
 
     char     msg_no[8];      /* APRS message number after '{' ("" if none)     */
     bool     is_adrasec;     /* message body begins "ADRASEC" (PCT_Report      */

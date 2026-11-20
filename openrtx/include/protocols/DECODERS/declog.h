@@ -39,6 +39,9 @@ typedef struct
     uint8_t  sub;                  /* decoder sub-type (APRS: APRS_KIND_*) */
     int16_t  rssi;                 /* receiver level at the decode, dBm (0 = unknown), set by declog_push() */
     uint8_t  nlines;
+    uint8_t  hasGeo;                  /* dist_m / brg below are set        */
+    uint16_t brg;                     /* bearing from here, degrees true   */
+    uint32_t dist_m;                  /* distance from here                */
     uint8_t  color[DECLOG_LINES];
     char     line[DECLOG_LINES][DECLOG_CHARS];
 }
