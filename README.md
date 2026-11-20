@@ -24,7 +24,7 @@
 > est abandonné après quelques lignes, et une image d'un autre mode qui
 > commence pendant une réception prend la place de celle en cours.
 > - Photo : JPEG de base (non progressif) jusqu'à 640×496, émis en pleine
->   définition en PD120 et réduit de moitié dans les autres modes ; 180 Ko au
+>   définition en PD120 et réduit de moitié dans les autres modes ; 124 Ko au
 >   plus. Décodeur : `platform/drivers/SSTV/jpgd.c`.
 > - Envoi depuis un PC : `python3 tools/rd55_btsend.py photo.jpg` (paquet
 >   Python `bleak`). Le protocole est décrit dans
@@ -60,7 +60,7 @@
 > - Test sur PC du stockage en flash externe (modèle de flash SPI, coupures
 >   d'alimentation simulées) : `tests/rd55_nvm`.
 > - La flash externe n'est écrite que dans la fenêtre 0x1C0000–0x1CFFFF
->   (réglages, canaux) et dans la zone image 0x1D0000–0x1FDFFF, prise seulement
+>   (réglages, canaux) et dans la zone image 0x1D0000–0x1EFFFF (le firmware d'origine garde son image de démarrage à partir de 0x1F0000), prise seulement
 >   si elle est vierge ; 0x190000–0x1BFFFF reste libre ; l'étalonnage d'usine
 >   (0xC000–0xC4FF) est seulement lu.
 

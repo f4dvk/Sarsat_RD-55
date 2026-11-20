@@ -134,8 +134,8 @@ void rd55bt_write(const uint8_t *data, size_t len)
 
 void rd55bt_task(void)
 {
-    // The radio always starts with the link off, whatever was saved: the
-    // module shares its pin with the PTT, and nobody wants it on unasked.
+    // The radio always starts with the link off, whatever was saved (user,
+    // 2026-11-18): nobody wants the module on, and connectable, unasked.
     static bool started = false;
     if(!started)
     {

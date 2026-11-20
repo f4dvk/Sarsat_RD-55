@@ -41,14 +41,14 @@ bool rd55_nvmReady(void);
 int rd55_flashRead(uint32_t address, void *data, size_t len);
 
 /*
- * Picture area: 180 KB of the unused part of the flash for one picture of the
+ * Picture area: 124 KB of the unused part of the flash for one picture of the
  * SSTV transmission (drivers/SSTV/sstv_image_RD55.c). Offsets are from the
  * start of the area. The first rd55_imgBegin() takes the area, which it only
  * does when the area is still blank; -EACCES when it holds something else.
  * rd55_imgBegin(len) erases the room for a picture of len bytes, rd55_imgWrite()
  * then fills it (inside len only, read back). 0 when done.
  */
-#define RD55_IMG_SIZE 0x2D000u
+#define RD55_IMG_SIZE 0x1F000u
 int rd55_imgRead(uint32_t off, void *data, size_t len);
 int rd55_imgBegin(uint32_t len);
 int rd55_imgWrite(uint32_t off, const void *data, size_t len);

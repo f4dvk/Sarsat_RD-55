@@ -35,6 +35,10 @@
  * bounds and their own rule: the area is taken once, when every byte of it is
  * still 0x00 or 0xFF, by writing a marker in its last sector; from then on it
  * belongs to this firmware. An area holding anything else is never touched.
+ * The area stops at 0x1F0000: the stock firmware keeps its power-on picture
+ * (160 x 128, RGB565) at 0x1F0000 - 0x1F9FFF and shows its own when that is
+ * all 0x00 or 0xFF. Up to rd55-v1.2.0 the area went on to 0x1FE000, with the
+ * marker at 0x1FD000: imgLeaveOld() gives that part back, erased.
  * 0x190000 - 0x1BFFFF stays free (GPS track, Bluetooth).
  */
 
@@ -70,11 +74,15 @@ _Static_assert((RW_START % SECTOR) == 0 && (RW_END % SECTOR) == 0, "window not s
 
 /* The picture area: data, then one sector for the marker */
 #define IMG_START    0x1D0000u
-#define IMG_END      0x1FE000u
+#define IMG_END      0x1F0000u
 #define IMG_MARK     (IMG_END - SECTOR)
+/* the area of the firmwares up to rd55-v1.2.0, and its marker */
+#define IMG_OLD_END  0x1FE000u
+#define IMG_OLD_MARK (IMG_OLD_END - SECTOR)
 
 _Static_assert(IMG_START >= RW_END,      "picture area overlaps the settings window");
-_Static_assert(IMG_END   <= 0x1FE000u,   "picture area overlaps stock data");
+_Static_assert(IMG_END   <= 0x1F0000u,   "picture area overlaps the stock power-on picture");
+_Static_assert(IMG_OLD_END == 0x1FE000u, "old picture area");
 _Static_assert((IMG_START % SECTOR) == 0 && (IMG_END % SECTOR) == 0, "picture area not sector aligned");
 _Static_assert(RD55_IMG_SIZE == (IMG_MARK - IMG_START), "RD55_IMG_SIZE");
 
@@ -527,11 +535,44 @@ static bool inImg(uint32_t off, size_t len)
     return (len != 0) && (len <= RD55_IMG_SIZE) && (off <= (RD55_IMG_SIZE - len));
 }
 
-static bool imgClaimed(void)
+static bool markAt(uint32_t address)
 {
     uint8_t m[sizeof(imgMark)];
-    if(nvm_devRead(&rawFlash, IMG_MARK, m, sizeof(m)) < 0) return false;
+    if(nvm_devRead(&rawFlash, address, m, sizeof(m)) < 0) return false;
     return memcmp(m, imgMark, sizeof(m)) == 0;
+}
+
+static bool imgClaimed(void)
+{
+    return markAt(IMG_MARK);
+}
+
+static int imgMark_write(void)
+{
+    if(nvm_devErase(&rawFlash, IMG_MARK, SECTOR) < 0) return -EIO;
+    if(nvm_devWrite(&rawFlash, IMG_MARK, imgMark, sizeof(imgMark)) < 0) return -EIO;
+    return imgClaimed() ? 0 : -EIO;
+}
+
+/*
+ * A radio that ran a firmware up to rd55-v1.2.0 has the marker of the old,
+ * longer area at 0x1FD000: that area was this firmware's. The new marker is
+ * written first, then the part given back (0x1F0000 - 0x1FDFFF, where the
+ * stock firmware has its power-on picture) is erased, the old marker last:
+ * a power cut leaves the old marker, and this is done again. Nothing is
+ * erased without that marker.
+ */
+static int imgLeaveOld(void)
+{
+    if(!markAt(IMG_OLD_MARK)) return 0;
+    if(!imgClaimed())
+    {
+        int ret = imgMark_write();
+        if(ret < 0) return ret;
+    }
+    for(uint32_t a = IMG_END; a < IMG_OLD_END; a += SECTOR)
+        if(nvm_devErase(&rawFlash, a, SECTOR) < 0) return -EIO;
+    return markAt(IMG_OLD_MARK) ? -EIO : 0;
 }
 
 /* Takes the area: only when nothing but 0x00 or 0xFF is in it */
@@ -545,9 +586,7 @@ static int imgClaim(void)
             if((buf[i] != 0x00) && (buf[i] != 0xFF)) return -EACCES;
     }
 
-    if(nvm_devErase(&rawFlash, IMG_MARK, SECTOR) < 0) return -EIO;
-    if(nvm_devWrite(&rawFlash, IMG_MARK, imgMark, sizeof(imgMark)) < 0) return -EIO;
-    return imgClaimed() ? 0 : -EIO;
+    return imgMark_write();
 }
 
 int rd55_imgRead(uint32_t off, void *data, size_t len)
@@ -560,6 +599,9 @@ int rd55_imgBegin(uint32_t len)
 {
     imgOpen = 0;
     if(!flashOk || !inImg(0, len)) return -EACCES;
+
+    int old = imgLeaveOld();
+    if(old < 0) return old;
 
     if(!imgClaimed())
     {

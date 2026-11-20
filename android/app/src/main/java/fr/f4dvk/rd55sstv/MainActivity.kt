@@ -175,7 +175,7 @@ private fun Screen(model: MainViewModel) {
             }
             Slider(value = s.quality.toFloat(), onValueChange = { model.setQuality(it.toInt()) },
                 valueRange = 30f..90f, steps = 11, enabled = !s.step.busy)
-            Text("Une qualité plus basse raccourcit le transfert ; le poste accepte 180 Ko au plus.",
+            Text("Une qualité plus basse raccourcit le transfert ; le poste accepte 124 Ko au plus.",
                 color = Color(0xFF7F8FA6), fontSize = 12.sp)
         }
 

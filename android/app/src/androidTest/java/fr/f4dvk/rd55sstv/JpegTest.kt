@@ -37,7 +37,7 @@ class JpegTest {
         for (def in Definition.entries) for (q in intArrayOf(30, 60, 90)) {
             val img = Picture.render(src, def, 1.5f, 0.3f, -0.2f)
             val data = Picture.jpeg(img, q)
-            assertTrue(data.size in 500..184304)
+            assertTrue(data.size in 500..126960)
             File(dir, "${def.width}x${def.height}_q$q.jpg").writeBytes(data)
         }
     }

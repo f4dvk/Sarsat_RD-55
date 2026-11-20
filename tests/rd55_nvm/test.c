@@ -16,7 +16,8 @@
 #define W1 0x1D0000
 #define EE1 0x1C4000
 #define I0 0x1D0000         /* picture area */
-#define I1 0x1FE000
+#define I1 imgEnd           /* 0x1F0000; 0x1FE000 for the radio that had the old, longer area */
+static uint32_t imgEnd = 0x1F0000;
 #define OUTSIDE(a) ((((a) < W0) || ((a) >= W1)) && (!imgAllowed || ((a) < I0) || ((a) >= I1)))
 static int imgAllowed = 0;  /* the picture tests: writes in the picture area are expected */
 static uint8_t mem[FSZ], orig[FSZ];
@@ -162,10 +163,40 @@ static void imageTests(void)
     nvm_terminate(); nvm_init();
     CHECK(rd55_imgBegin(100) == 0, "N zone deja prise: reutilisable apres redemarrage");
 
+    /* radio that ran a firmware up to rd55-v1.2.0: old marker at 0x1FD000,
+     * a long picture reaching the power-on picture of the stock firmware */
+    memcpy(mem, orig, FSZ);
+    for(uint32_t a = 0x1D0000; a < 0x1FD000; a++) mem[a] = (uint8_t) (a * 7 + 1);
+    memcpy(mem + 0x1FD000, "RD55IMG1", 8);
+    static uint8_t before[FSZ]; memcpy(before, mem, FSZ);
+    nvm_terminate(); nvm_init();
+    imgEnd = 0x1FE000;
+    CHECK(rd55_imgBegin(100) == 0 && rd55_imgWrite(0, pic, 100) == 0, "N ancienne zone: reprise, image ecrite");
+    int ff = 1;
+    for(uint32_t a = 0x1F0000; a < 0x1FE000; a++) if(mem[a] != 0xFF) ff = 0;
+    CHECK(ff, "N ancienne zone: 0x1F0000-0x1FDFFF rendue effacee (image de demarrage d'origine)");
+    CHECK(!memcmp(mem + 0x1EF000, "RD55IMG1", 8), "N ancienne zone: nouveau marqueur en 0x1EF000");
+    CHECK(!memcmp(mem, before, W0) && !memcmp(mem + 0x1FE000, before + 0x1FE000, FSZ - 0x1FE000) && nout == 0,
+          "N ancienne zone: rien d'autre modifie hors des zones du firmware");
+    imgEnd = 0x1F0000;
+    memcpy(before, mem, FSZ);
+    nvm_terminate(); nvm_init();
+    CHECK(rd55_imgBegin(100) == 0 && rd55_imgWrite(0, pic, 100) == 0 && nout == 0 &&
+          !memcmp(mem + 0x1F0000, before + 0x1F0000, FSZ - 0x1F0000),
+          "N ancienne zone: plus rien au-dela de 0x1F0000 ensuite");
+
+    /* without the old marker, the same bytes above 0x1F0000 are never erased */
+    memcpy(mem, orig, FSZ);
+    for(uint32_t a = 0x1F0000; a < 0x1FA000; a++) mem[a] = (uint8_t) (a * 5 + 3);     /* a stock power-on picture */
+    memcpy(before, mem, FSZ);
+    nvm_terminate(); nvm_init();
+    CHECK(rd55_imgBegin(100) == 0 && !memcmp(mem + 0x1F0000, before + 0x1F0000, FSZ - 0x1F0000) && nout == 0,
+          "N image de demarrage d'origine presente: intacte");
+
     /* area holding foreign data: never touched */
     memcpy(mem, orig, FSZ);
     for(int i = 0; i < 300; i++) mem[I0 + 0x9000 + i] = (uint8_t) (i * 11 + 3);
-    static uint8_t snap[I1 - I0]; memcpy(snap, mem + I0, sizeof(snap));
+    static uint8_t snap[0x1FE000 - I0]; memcpy(snap, mem + I0, sizeof(snap));
     nvm_terminate(); nvm_init();
     p0 = nprog; e0 = nerase;
     CHECK(rd55_imgBegin(sizeof(pic)) < 0 && rd55_imgWrite(0, pic, 64) < 0, "N zone occupee par des donnees inconnues: refusee");

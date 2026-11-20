@@ -18,7 +18,7 @@ import org.junit.Test
  * fin. Il peut perdre des trames ou des reponses, et couper ses reponses.
  */
 private class FakeRadio(
-    val room: Int = 184304,
+    val room: Int = 126960,
     val dropFrameEvery: Int = 0,
     val dropReplyEvery: Int = 0,
     val refuse: Int = Proto.OK,
@@ -105,7 +105,7 @@ class TransferTest {
         val radio = FakeRadio()
         val t = Transfer(radio)
         val info = t.hello()
-        assertEquals(192, info.maxData); assertEquals(184304, info.room)
+        assertEquals(192, info.maxData); assertEquals(126960, info.room)
         var last = 0
         t.send(pic, Proto.FORMAT_JPEG, info) { assertTrue(it > last); last = it }
         assertArrayEquals(pic, radio.stored)
