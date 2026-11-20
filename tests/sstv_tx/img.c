@@ -10,6 +10,22 @@
 #include "../../platform/drivers/SSTV/jpgd.c"
 #include "../../platform/drivers/SSTV/sstv_image_RD55.c"
 #include "../../platform/drivers/BT/btlink_RD55.c"
+#include "../../openrtx/src/rtx/aprsmsg.c"
+#include "../../openrtx/src/protocols/DECODERS/aprs_tx.c"
+
+/* the bench has no radio position and computes no bearings */
+bool declog_herePos(int32_t *lat_e5, int32_t *lon_e5)
+{
+    (void) lat_e5; (void) lon_e5;
+    return false;
+}
+
+bool aprs_geo(int32_t a, int32_t b, int32_t c, int32_t d,
+              uint32_t *dist_m, uint16_t *brg)
+{
+    (void) a; (void) b; (void) c; (void) d; (void) dist_m; (void) brg;
+    return false;
+}
 
 /* what the radio answers on the Bluetooth link, and the state of the transmitter */
 static uint8_t ans[64]; static size_t ansLen = 0; static int ansN = 0;

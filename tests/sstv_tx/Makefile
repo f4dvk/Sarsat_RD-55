@@ -8,7 +8,7 @@ all: gen img
 gen: gen.c ../../openrtx/src/protocols/DECODERS/sstv_tx.c
 	$(CC) $(CFLAGS) -o $@ gen.c
 
-img: img.c ../../platform/drivers/SSTV/jpgd.c ../../platform/drivers/SSTV/sstv_image_RD55.c ../../platform/drivers/BT/btlink_RD55.c ../../platform/targets/RD-55/sstv_logo.h
+img: img.c ../../platform/drivers/SSTV/jpgd.c ../../platform/drivers/SSTV/sstv_image_RD55.c ../../platform/drivers/BT/btlink_RD55.c ../../openrtx/src/rtx/aprsmsg.c ../../platform/targets/RD-55/sstv_logo.h
 	$(CC) $(CFLAGS) -Istub -I../../platform -I../../platform/drivers/SSTV -I../../platform/drivers/BT -I../../platform/targets/RD-55 -o $@ img.c
 
 test: all
