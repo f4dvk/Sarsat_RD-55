@@ -23,11 +23,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "protocols/DECODERS/decoder.h"
 #include "protocols/DECODERS/declog.h"
 #include "protocols/DECODERS/ookpulse.h"
+#include "protocols/DECODERS/fskburst.h"
 #include "protocols/DECODERS/ismscan.h"
 #include "protocols/DECODERS/rtl433.h"
+#ifdef PLATFORM_RD55
+#include "core/state.h"
+void rd55_consoleLine(const char *line);    /* platform.c, polled USART1 */
+#endif
 
 #define ISM_MAX_ROWS  16
 #define ISM_MAX_BITS  96
@@ -66,8 +72,10 @@ typedef struct
 ism_work_t;
 
 static ook_t      *ook  = NULL;
+static fsk_t      *fsk  = NULL;
 static ism_work_t *work = NULL;
 static dec_dc_t    dc;
+static float       ookLp, ookK;     /* 3 kHz low-pass of the OOK branch */
 static uint32_t    blocks, packets, nOk, nRej;
 static uint32_t    rateHz, nSamples;
 static uint32_t    prevAt;              /* sample count at the kept packet */
@@ -436,13 +444,14 @@ static void finishCard(declog_entry_t *e, const vote_t *v, const pkCtx_t *cx,
     hexBits(v->bits, v->len, hex, sizeof(hex));
     declog_add(e, DL_POS, "%s", hex);
 
-    /* integrity check of the protocol, short: the line is 25 glyphs */
+    /* modulation first (user request 2026-11-20, like the "FSK ..." line),
+     * then the timing; integrity check short: the line is 25 glyphs */
     const char *m = !strcmp(mic, "CHECKSUM") ? "SUM" : !strcmp(mic, "PARITY") ? "PAR" : mic;
     if(cx->pwm)
-        declog_add(e, DL_DIM, "pulse %lu/%luus x%d%s%.4s", (unsigned long) cx->pLo,
+        declog_add(e, DL_DIM, "PWM %lu/%luus x%d%s%.4s", (unsigned long) cx->pLo,
                    (unsigned long) cx->pHi, v->used, m[0] ? " " : "", m);
     else
-        declog_add(e, DL_DIM, "gap %lu/%luus x%d%s%.4s", (unsigned long) cx->gLo,
+        declog_add(e, DL_DIM, "PPM %lu/%luus x%d%s%.4s", (unsigned long) cx->gLo,
                    (unsigned long) cx->gHi, v->used, m[0] ? " " : "", m);
     if(v->disagree)
         declog_add(e, DL_WARN, "%d bit(s) corrected", v->disagree);
@@ -682,17 +691,115 @@ static void onPacket(const ook_packet_t *pk, void *user)
     finishCard(&e, fb, &cx, "", true);
 }
 
+/* a 2-FSK burst decoded: Bresser / LaCrosse / ... (rtl433_decodeFsk) */
+static void onFskBurst(const fsk_packet_t *pk, void *user)
+{
+    (void) user;
+    packets++;
+#ifdef PLATFORM_RD55
+    /* field capture: with "Gain dec" at 0 every burst's twin traces go to
+     * the console, for offline tuning of the FSK slicer on real sensors.
+     * One burst every 5 s at most: a dump is ~8 KB and the polled write
+     * at 115200 bauds stalls the rtx thread for its duration. */
+    static uint32_t lastDump = 0;
+    if((state.settings.sarsat_gain == 0) &&
+       ((nSamples - lastDump) > rateHz * 5u))
+    {
+        lastDump = nSamples;
+        char line[136];
+        sniprintf(line, sizeof(line), "FSKDUMP n %d us %lu",
+                  pk->n, (unsigned long) pk->us);
+        rd55_consoleLine(line);
+        for(int i = 0; i < pk->n; i += 16)
+        {
+            int k = sniprintf(line, sizeof(line), "FD ");
+            for(int j = i; (j < pk->n) && (j < i + 16); j++)
+                k += sniprintf(line + k, sizeof(line) - (size_t) k,
+                               "%04x%04x", pk->trace[j], pk->hiss[j]);
+            rd55_consoleLine(line);
+        }
+    }
+#endif
+#ifdef ISM_DEBUG
+    printf("[fsk] burst %lu us, trace %d\n", (unsigned long) pk->us, pk->n);
+    {
+        FILE *tf = fopen("/tmp/fsktrace.bin", "ab");
+        if(tf != NULL)
+        {
+            uint32_t hdr[2] = { (uint32_t) pk->n, (uint32_t) pk->us };
+            fwrite(hdr, sizeof(hdr), 1, tf);
+            fwrite(pk->trace, sizeof(uint16_t), (size_t) pk->n, tf);
+            fwrite(pk->hiss, sizeof(uint16_t), (size_t) pk->n, tf);
+            fclose(tf);
+        }
+    }
+#endif
+    /* quick plausibility gate: during a real frame the tone collapses the
+     * hiss, so the envelope trace is two-level with a deep low side. The
+     * open-squelch noise that works the burst gate is single-level: it
+     * stops here, silently -- it is not a rejected frame and it was
+     * flooding the "rej" count of the status line (user, 2026-11-20). */
+    uint32_t sum = 0;
+    for(int i = 0; i < pk->n; i++) sum += pk->hiss[i];
+    uint32_t mean = sum / (uint32_t) pk->n;
+    uint32_t lo = 0, hi = 0, nlo = 0, nhi = 0;
+    for(int i = 0; i < pk->n; i++)
+    {
+        if(pk->hiss[i] < mean) { lo += pk->hiss[i]; nlo++; }
+        else                   { hi += pk->hiss[i]; nhi++; }
+    }
+    if((nlo < (uint32_t) pk->n / 8) || (nhi < (uint32_t) pk->n / 8))
+        return;
+    uint32_t mlo = lo / nlo, mhi = hi / nhi;
+    if(mlo * 5 >= mhi * 3)              /* low side above 60 %: no collapse */
+        return;
+
+    /* the decode runs in the rtx thread: at most four tries per second,
+     * the radio stays responsive whatever the noise does to the gate */
+    static uint32_t lastTry = 0;
+    if((nSamples - lastTry) < (rateHz / 4))
+        return;
+    lastTry = nSamples;
+
+    declog_entry_t e;
+    char mic[12] = "";
+    if(!rtl433_decodeFsk(pk, &e, mic, sizeof(mic)))
+    {
+        nRej++;
+        return;
+    }
+    if(mic[0])
+        declog_add(&e, DL_DIM, "FSK %lums %.6s", (unsigned long) (pk->us / 1000u), mic);
+    else
+        declog_add(&e, DL_DIM, "FSK %lums", (unsigned long) (pk->us / 1000u));
+    uint32_t f = ismscan_dwellFreq();
+    if(f != 0)
+        declog_add(&e, DL_DIM, "%lu.%03lu MHz", (unsigned long) (f / 1000000u),
+                   (unsigned long) ((f % 1000000u) / 1000u));
+    ismscan_validFrame();
+    declog_push(&e);
+    nOk++;
+}
+
 static bool start(uint32_t rate)
 {
     ook  = (ook_t *) dec_alloc(sizeof(ook_t));
+    fsk  = (fsk_t *) dec_alloc(sizeof(fsk_t));
     work = (ism_work_t *) dec_alloc(sizeof(ism_work_t));
-    if((ook == NULL) || (work == NULL))
+    if((ook == NULL) || (fsk == NULL) || (work == NULL))
     {
         dec_free(ook);  ook  = NULL;
+        dec_free(fsk);  fsk  = NULL;
         dec_free(work); work = NULL;
         return false;
     }
     ook_init(ook, (float) rate, onPacket, NULL);
+    fsk_init(fsk, (float) rate, onFskBurst, NULL);
+    /* the OOK detector was tuned behind the receiver's 3 kHz low-pass
+     * (0x2B = 0x0500); the ISM mode now bypasses that filter for the FSK
+     * hiss metric (0x0700), so the OOK branch gets the same cut here */
+    ookLp = 0.0f;
+    ookK  = 1.0f - expf(-2.0f * 3.14159265f * 3000.0f / (float) rate);
     memset(&dc, 0, sizeof(dc));
     blocks = packets = nOk = nRej = 0;
     rateHz = rate;
@@ -708,7 +815,11 @@ static void feed(const int16_t *adc, size_t n)
     for(size_t i = 0; i < n; i++)
     {
         nSamples++;
-        ook_sample(ook, (float) dec_sample(&dc, adc[i]));
+        ookLp += ((float) dec_sample(&dc, adc[i]) - ookLp) * ookK;
+        ook_sample(ook, ookLp);
+        /* raw counts: the DC offset of the tone in the IF must survive the
+         * frame, dec_sample's DC tracker would absorb it */
+        fsk_sample(fsk, (float) adc[i]);
     }
 
     if((++blocks % 10) == 0)
@@ -723,8 +834,11 @@ static void feed(const int16_t *adc, size_t n)
 static void stop(void)
 {
     if(ook != NULL) ook_flush(ook);
+    if(fsk != NULL) fsk_flush(fsk);
     dec_free(ook);  ook  = NULL;
+    dec_free(fsk);  fsk  = NULL;
     dec_free(work); work = NULL;
 }
 
-const decoder_t dec_ism = { "ISM", 32000, start, feed, stop };
+/* 48 kHz: the FSK sensors at 55-58 us/bit (LaCrosse IT+) need the margin */
+const decoder_t dec_ism = { "ISM", 48000, start, feed, stop };

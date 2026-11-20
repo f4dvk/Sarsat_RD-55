@@ -42,6 +42,7 @@ extern void v6_drawCrumbs(void);
 /* Mutex for concurrent access to RTX state variable */
 pthread_mutex_t rtx_mutex;
 
+#ifndef CONFIG_NO_DMR
 /**
  * \internal DMR settings in use: a codeplug DMR channel gives its colour
  * code, timeslot and contact (destination and call type); the VFO, the DMR
@@ -96,6 +97,7 @@ static void dmrResolve(void)
     state.dmr_dst  = dst;
     state.dmr_priv = priv;
 }
+#endif /* CONFIG_NO_DMR */
 
 /**
  * \internal Thread managing user input and UI
@@ -154,12 +156,18 @@ void *ui_threadFunc(void *arg)
         {
             crumb(CR_UI, 5);
             pthread_mutex_lock(&state_mutex);
+#ifndef CONFIG_NO_DMR
             dmrResolve();
+#endif
             pthread_mutex_unlock(&state_mutex);
 
             crumb(CR_UI, 6);
             pthread_mutex_lock(&rtx_mutex);
+#ifndef CONFIG_NO_DMR
             rtx_cfg.opMode      = state.dmr_test ? OPMODE_DMR : state.channel.mode;
+#else
+            rtx_cfg.opMode      = state.channel.mode;
+#endif
             rtx_cfg.bandwidth   = state.channel.bandwidth;
             rtx_cfg.rxFrequency = state.channel.rx_frequency;
             rtx_cfg.txFrequency = state.channel.tx_frequency;

@@ -77,8 +77,10 @@
 #include "protocols/DECODERS/declog.h"
 #include "protocols/DECODERS/ismscan.h"
 #include "protocols/DECODERS/sstv_view.h"
+#ifndef CONFIG_NO_DMR
 #include "protocols/DMR/ambe.h"
 #include "protocols/DMR/dmr_rx.h"
+#endif
 #include "ui/ui_theme.h"
 #include "ui/ui_font.h"
 #include "ui/ui_splash.h"
@@ -1353,6 +1355,8 @@ static const char *_ui_model(void)
 {
 #if defined(PLATFORM_MDUV3x0)
     return "RT3S";
+#elif defined(PLATFORM_RD55)
+    return "RD-55 Pro";
 #else
     return "DM-1701";
 #endif
@@ -2181,6 +2185,7 @@ void ui_updateFSM(bool *sync_rtx)
                 if(!v6_bootNameKey(&ui_state, msg))
                     state.ui_screen = MENU_TOP;
                 break;
+#ifndef CONFIG_NO_DMR
             // DMR reception test (Modes -> DMR RX)
             case MENU_DMRRX:
                 if(msg.keys == 0) break;
@@ -2276,6 +2281,7 @@ void ui_updateFSM(bool *sync_rtx)
                 else if(msg.keys & (KEY_DOWN | KNOB_RIGHT))
                     ambe_parrotGain(-1);
                 break;
+#endif /* CONFIG_NO_DMR */
             // Squelch measurement (Service -> SqlMes)
             case MENU_SQLMES:
                 if(msg.keys == 0) break;
@@ -3824,12 +3830,14 @@ bool ui_updateGUI()
         case MENU_SQLMES:
             v6_drawSqlMes(&ui_state);
             break;
+#ifndef CONFIG_NO_DMR
         case MENU_AMBE:
             v6_drawAmbe(&ui_state);
             break;
         case MENU_DMRRX:
             v6_drawDmrRx(&ui_state);
             break;
+#endif
         case SARSAT_NOUHF:
             _ui_drawSarsatNoUhf();
             break;

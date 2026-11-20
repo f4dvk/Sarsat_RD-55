@@ -33,6 +33,9 @@ enum AdcChannel
 /* No floating point unit: integer audio spectrum */
 #define CONFIG_AFSPEC_FIXED
 
+/* No HR_C6000: no DMR engine, no AMBE codec, no DMR menus */
+#define CONFIG_NO_DMR
+
 /* Debug: squelch, key, capture, storage and transmit readings on the K plug
  * console (115200). Off in normal builds; the kernel still reports faults
  * and heap overflows there. */

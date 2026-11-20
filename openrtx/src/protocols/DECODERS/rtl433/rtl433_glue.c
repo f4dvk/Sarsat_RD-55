@@ -15,8 +15,11 @@
  * accept most random frames (no check) are not built in.
  */
 #include <stdarg.h>
+#include <math.h>
 #include "decoder.h"
 #include "protocols/DECODERS/rtl433.h"
+#include "protocols/DECODERS/decoder.h"       /* dec_hash() for the FSK key */
+#include "protocols/DECODERS/dec_mem.h"       /* work memory from the arena */
 
 extern r_device const infactory, auriol_ahfl, auriol_4ld5661, solight_te44, bresser_3ch,
        rubicson, gt_wt_03, eurochron_efth800, tfa_30_3221, tfa_drop_303233, oregon_scientific_sl109h,
@@ -24,6 +27,10 @@ extern r_device const infactory, auriol_ahfl, auriol_4ld5661, solight_te44, bres
        tfa_twin_plus_303049, kw9015b, eurochron, tfa_pool_thermometer, rubicson_48659,
        lacrosse_tx141x, nexus, prologue, thermopro_tx2, companion_wtr001, auriol_hg02832,
        auriol_aft77b2, lacrossetx, kedsum, missil_ml0757, esperanza_ews;
+
+/* FSK PCM devices (NRZ bitstream, the decoder finds its own preamble) */
+extern r_device const bresser_5in1, bresser_6in1, bresser_7in1,
+       lacrosse_tx34, lacrosse_tx35;
 
 typedef struct
 {
@@ -101,11 +108,15 @@ typedef struct
 }
 rfField_t;
 
-/* work memory, allocated for one frame only (rtl433_decode()) */
+/* work memory, allocated for one frame or one FSK burst only; conf holds
+ * the per-bit margin to the midline of the FSK slicer (the Chase repair
+ * flips the weakest). A slice makes at most one bit per trace step, so
+ * FSK_TRACE_MAX entries are enough. */
 typedef struct
 {
     bitbuffer_t bb;
     rfField_t   fld[RF_FIELDS];
+    uint16_t    conf[FSK_TRACE_MAX];
 }
 rfWork_t;
 
@@ -484,16 +495,22 @@ static bool runOne(int i, const uint8_t *bytes, int n, int reps)
     return (ret > 0) && (nOut > 0) && (nFld > 0);
 }
 
+/*
+ * Work memory from the decoder arena, not malloc: on the RD-55 a failing
+ * malloc reboots (heap overflow report), while dec_alloc just returns NULL
+ * and the burst is dropped. Freed before the callback returns, so the
+ * arena stack stays in order.
+ */
 static bool allocBuf(void)
 {
-    if(wk == NULL) wk = (rfWork_t *) malloc(sizeof(rfWork_t));
+    if(wk == NULL) wk = (rfWork_t *) dec_alloc(sizeof(rfWork_t));
     fld = (wk != NULL) ? wk->fld : NULL;
     return wk != NULL;
 }
 
 static void freeBuf(void)
 {
-    free(wk);
+    dec_free(wk);
     wk   = NULL;
     fld  = NULL;
     nFld = 0;
@@ -532,8 +549,240 @@ bool rtl433_decode(const uint8_t *bits, int n, bool pwm, uint32_t lo, uint32_t h
     return ok;
 }
 
+/* ---- FSK: NRZ bitstream devices ---- */
+
+/*
+ * The frame arrives as one burst of discriminator runs; each device's bit
+ * width quantises them into a single bitbuffer row holding the preamble and
+ * the payload (the decoders search their sync word in the row). Strongest
+ * integrity check first. minBits keeps obviously short bursts away.
+ */
+typedef struct
+{
+    r_device const *dev;
+    uint16_t        minBits;
+#ifdef RTL433_TEST
+    const char     *sym;
+#endif
+}
+rtlFsk_t;
+
+#ifdef RTL433_TEST
+#define FSKDEV(d, b) { &d, b, #d }
+#else
+#define FSKDEV(d, b) { &d, b }
+#endif
+
+static const rtlFsk_t fskDevs[] =
+{
+    FSKDEV(bresser_7in1,  160),      /* 124 us/bit, digest + checksum  */
+    FSKDEV(bresser_6in1,  140),      /* 124 us/bit, digest + checksum  */
+    FSKDEV(bresser_5in1,  200),      /* 124 us/bit, inverted copy + sum */
+    FSKDEV(lacrosse_tx35,  50),      /* 55 us/bit, CRC-8               */
+    FSKDEV(lacrosse_tx34,  50),      /* 58 us/bit, CRC-8               */
+};
+#define N_FSK ((int) (sizeof(fskDevs) / sizeof(fskDevs[0])))
+
+/* per-bit decision statistics shared by the slices of one burst */
+typedef struct
+{
+    float midR, sdR;        /* raw trace: between-level midline, spread   */
+    float midH, sdH;        /* hiss trace: same                           */
+    float sgn;              /* +1 when the tone side is raw-high          */
+}
+fskStat_t;
+
+/*
+ * Integrate-and-dump slicing of the two traces: the mean over each bit
+ * window against the midline, quiet = the tone = 1 (pol inverts). The bit
+ * windows tile the trace, so the sums are made walking it once; no prefix
+ * sums, their 16 KB did not fit the RD-55 arena.
+ */
+static int fskSlice(const fsk_packet_t *pk, const fskStat_t *st, float w,
+                    float phase, int pol, bitbuffer_t *bb, uint16_t *conf)
+{
+    bitbuffer_clear(bb);
+    int bits = 0;
+    float pos = phase;
+    while(((int)(pos + w) <= pk->n) && (bits < FSK_TRACE_MAX) &&
+          (bits < BITBUF_MAX_ROW_BITS - 8))
+    {
+        int a = (int) pos, b = (int)(pos + w);
+        uint32_t sR = 0, sH = 0;
+        for(int j = a; j < b; j++)
+        {
+            sR += pk->trace[j];
+            sH += pk->hiss[j];
+        }
+        float den = (float)(b - a);
+        float mR = (float) sR / den;
+        float mH = (float) sH / den;
+        /* combined score: the tone's DC offset and the hiss collapse are
+         * independent witnesses; both count, scaled by their spreads */
+        float z = st->sgn * (mR - st->midR) / st->sdR +
+                  (st->midH - mH) / st->sdH;
+        int bit = (z > 0.0f) ? 1 : 0;
+        float c = z < 0.0f ? -z : z;
+        conf[bits] = (c >= 255.0f) ? 65535 : (uint16_t)(c * 256.0f);
+        bitbuffer_add_bit(bb, (uint8_t)(bit ^ pol));
+        bits++;
+        pos += w;
+    }
+    return bits;
+}
+
+static void flipBit(bitbuffer_t *bb, int i)
+{
+    bb->bb[0][i / 8] ^= (uint8_t)(0x80 >> (i % 8));
+}
+
+/* one decode attempt on the current bit buffer */
+static bool tryDev(r_device const *rdev)
+{
+    r_device dev = *rdev;
+    dev.verbose = 0;
+    nFld = 0;
+    nOut = 0;
+    outOpen = true;
+    int ret = dev.decode_fn(&dev, &wk->bb);
+    outOpen = false;
+    return (ret > 0) && (nOut > 0) && (nFld > 0) && plausible();
+}
+
+#define FSK_CHASE 8     /* weakest bits retried on a failed checksum */
+
+bool rtl433_decodeFsk(const fsk_packet_t *pk,
+                      declog_entry_t *e, char *mic, size_t micLen)
+{
+    int n = pk->n;
+    if((n < 64) || (n > FSK_TRACE_MAX) || !allocBuf()) return false;
+
+    /* one 2-means pass on each trace: level means and spreads. The hiss
+     * trace splits tone (quiet) from the other tone (hiss); the raw trace
+     * splits the tone's DC level from the centred noise. */
+    fskStat_t st;
+    uint32_t  totR = 0, totH = 0;
+    for(int i = 0; i < n; i++)
+    {
+        totR += pk->trace[i];
+        totH += pk->hiss[i];
+    }
+    float meanR = (float) totR / (float) n;
+    float meanH = (float) totH / (float) n;
+    double sR[2] = {0, 0}, qR[2] = {0, 0}, sH[2] = {0, 0}, qH[2] = {0, 0};
+    int cR[2] = {0, 0}, cH[2] = {0, 0};
+    /* the hiss trace also says which raw side is the tone */
+    double rawHissLo = 0, rawHissHi = 0;
+    for(int i = 0; i < n; i++)
+    {
+        int ir = (pk->trace[i] >= meanR) ? 1 : 0;
+        int ih = (pk->hiss[i] >= meanH) ? 1 : 0;
+        sR[ir] += pk->trace[i]; qR[ir] += (double) pk->trace[i] * pk->trace[i]; cR[ir]++;
+        sH[ih] += pk->hiss[i];  qH[ih] += (double) pk->hiss[i] * pk->hiss[i];  cH[ih]++;
+        if(ih) rawHissHi += pk->trace[i]; else rawHissLo += pk->trace[i];
+    }
+    if((cR[0] < 8) || (cR[1] < 8) || (cH[0] < 8) || (cH[1] < 8))
+    { freeBuf(); return false; }
+    float mR0 = (float)(sR[0] / cR[0]), mR1 = (float)(sR[1] / cR[1]);
+    float mH0 = (float)(sH[0] / cH[0]), mH1 = (float)(sH[1] / cH[1]);
+    float vR = (float)((qR[0] / cR[0] - (double) mR0 * mR0 +
+                        qR[1] / cR[1] - (double) mR1 * mR1) * 0.5);
+    float vH = (float)((qH[0] / cH[0] - (double) mH0 * mH0 +
+                        qH[1] / cH[1] - (double) mH1 * mH1) * 0.5);
+    st.midR = (mR0 + mR1) * 0.5f;
+    st.midH = (mH0 + mH1) * 0.5f;
+    st.sdR  = sqrtf((vR > 1.0f) ? vR : 1.0f);
+    st.sdH  = sqrtf((vH > 1.0f) ? vH : 1.0f);
+    /* contrast: each discriminant must separate by at least ~1.5 spreads */
+    if(((mR1 - mR0) < st.sdR) && ((mH1 - mH0) < 2.0f * st.sdH))
+    { freeBuf(); return false; }
+    /* which raw side is the tone: the one seen while the hiss is low */
+    float rawQuiet = (float)(rawHissLo / (double) cH[0]);
+    st.sgn = (rawQuiet >= st.midR) ? 1.0f : -1.0f;
+
+    bool ok = false;
+    for(int i = 0; (i < N_FSK) && !ok; i++)
+    {
+        const rtlFsk_t *t = &fskDevs[i];
+        float w = t->dev->short_width / pk->us_per_step;
+        if(w < 1.0f) continue;
+        for(int ph = 0; (ph < 6) && !ok; ph++)
+        {
+        for(int pol = 0; (pol < 2) && !ok; pol++)
+        {
+            int bits = fskSlice(pk, &st, w, (float) ph * w / 6.0f, pol,
+                                &wk->bb, wk->conf);
+            if(bits < (int) t->minBits) continue;
+
+            bool hit = tryDev(t->dev);
+            if(!hit)
+            {
+                /* Chase pass: the FSK_CHASE least confident bits, flipped
+                 * one by one, often repair the one or two noise-stricken
+                 * bits of an otherwise clean frame */
+                int wkst[FSK_CHASE];
+                int nw = 0;
+                for(int b = 0; b < bits; b++)
+                {
+                    int j = nw;
+                    if(nw < FSK_CHASE) nw++;
+                    else if(wk->conf[b] >= wk->conf[wkst[FSK_CHASE - 1]])
+                        continue;
+                    else j = FSK_CHASE - 1;
+                    while((j > 0) && (wk->conf[b] < wk->conf[wkst[j - 1]]))
+                    {
+                        wkst[j] = wkst[j - 1];
+                        j--;
+                    }
+                    wkst[j] = b;
+                }
+                for(int a = 0; (a < nw) && !hit; a++)
+                {
+                    flipBit(&wk->bb, wkst[a]);
+                    hit = tryDev(t->dev);
+                    if(!hit) flipBit(&wk->bb, wkst[a]);
+                }
+            }
+            if(hit)
+            {
+                /* key on the decoded fields: stable across the timing
+                 * jitter of the slicer, so a repeated reading counts x2 */
+                uint32_t h = (uint32_t) i;
+                for(int k = 0; k < nFld; k++)
+                {
+                    h = dec_hash(fld[k].key, strlen(fld[k].key), h);
+                    h = dec_hash(&fld[k].vi, sizeof(fld[k].vi), h);
+                    h = dec_hash(&fld[k].vd, sizeof(fld[k].vd), h);
+                    h = dec_hash(fld[k].vs, strlen(fld[k].vs), h);
+                }
+                declog_init(e, h);
+                output(e, mic, micLen);
+                ok = true;
+            }
+        }
+        }
+    }
+    freeBuf();
+    return ok;
+}
+
 #ifdef RTL433_TEST
 #include <stdio.h>
+
+bool rtl433_testFsk(const fsk_packet_t *pk)
+{
+    declog_entry_t e;
+    memset(&e, 0, sizeof(e));
+    char mic[16] = "";
+    bool ok = rtl433_decodeFsk(pk, &e, mic, sizeof(mic));
+    if(ok)
+    {
+        for(int k = 0; k < e.nlines; k++) printf("  | %s\n", e.line[k]);
+        printf("  | mic %s\n", mic);
+    }
+    return ok;
+}
+
 
 int rtl433_count(void)
 {

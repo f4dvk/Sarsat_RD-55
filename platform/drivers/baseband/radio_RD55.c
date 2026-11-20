@@ -27,6 +27,7 @@
 #include "drivers/NVM/nvmem_RD55.h"
 #include "core/settings.h"
 #include "core/dcs.h"
+#include "rtx/decoders.h"
 
 #define GPIO_RX_LOW   0x08
 #define GPIO_RX_HIGH  0x10
@@ -53,6 +54,7 @@ static enum opstatus      radioStatus = OFF;
 static uint16_t           gpioOut     = 0;      // copy of register 0x33
 static bool               ready       = false;
 static enum opmode        opMode      = OPMODE_FM;
+static uint16_t           gainIdle    = 0x03BE; // front-end gain (reg 0x13) left by the stock init
 static pthread_mutex_t    busMutex    = PTHREAD_MUTEX_INITIALIZER;
 
 /*
@@ -199,6 +201,14 @@ void radio_init(const rtxStatus_t *rtxState)
     gpioOut     = 0;
     radioStatus = OFF;
     ready       = (readReg(0x00) == 0x4819);
+
+    /*
+     * Front-end gain (LNA and PGA), register 0x13: the init sequence leaves
+     * the chip's own value, remembered here so that the ISM scan can push
+     * the gain to the maximum above 630 MHz (the UHF band filter ends at
+     * 520 MHz, every dB counts at 868) and put it back below.
+     */
+    if(ready) gainIdle = readReg(0x13);
 }
 
 void radio_terminate()
@@ -225,10 +235,18 @@ static void setBandwidth()
      * high-pass and no de-emphasis (the 400 bps bi-phase beacon and the FSK
      * modes need the low frequencies); the low-pass stays, it is the
      * anti-alias filter of the ADC tap, as on the AT1846S targets.
+     *
+     * ISM only: the low-pass goes too (0x0700) — the FSK burst slicer reads
+     * the hiss above 5 kHz to see the 124 us bits; the capture runs at
+     * 48 kHz so nothing aliases. The other decoders keep 0x0500, validated
+     * on this radio (Sarsat, APRS, SSTV).
      */
-    bool flat = (opMode == OPMODE_DECODER) ||
-                ((opMode == OPMODE_FM) && (config->fmDiscri != 0));
-    writeReg(0x2B, flat ? 0x0500 : 0x0000);
+    uint16_t r2b = 0x0000;
+    if(opMode == OPMODE_DECODER)
+        r2b = (config->decoder == DEC_ISM) ? 0x0700 : 0x0500;
+    else if((opMode == OPMODE_FM) && (config->fmDiscri != 0))
+        r2b = 0x0500;
+    writeReg(0x2B, r2b);
 
     /*
      * Level of the audio output, which is also the ADC tap of the decoders:
@@ -288,6 +306,8 @@ void radio_enableRx()
             | ((freq < 400000000) ? GPIO_RX_LOW : GPIO_RX_HIGH);
     writeReg(0x33, gpioOut);
 
+    // back from an ISM dwell at 868: the front-end gain follows the VFO
+    writeReg(0x13, (freq > 630000000) ? 0x03FF : gainIdle);
     setFrequency(freq);
     setBandwidth();
 
@@ -599,6 +619,9 @@ void radio_tuneRx(freq_t freq)
     // Same band only: the receive chain stays as it is
     if((freq < 400000000) != (config->rxFrequency < 400000000)) return;
 
+    /* the ISM scan hops between the 433 and 868 segments: full front-end
+     * gain beyond the UHF band filter, the stock value below */
+    writeReg(0x13, (freq > 630000000) ? 0x03FF : gainIdle);
     setFrequency(freq);
     writeReg(0x30, 0x0200);
     writeReg(0x30, 0xBFF1);
@@ -693,15 +716,4 @@ uint8_t radio_getNoise()
 enum opstatus radio_getStatus()
 {
     return radioStatus;
-}
-
-/* DMR is not available on this radio. */
-void radio_dmrTxKeying(bool on)
-{
-    (void) on;
-}
-
-void radio_dmrTxProfile(bool tx)
-{
-    (void) tx;
 }

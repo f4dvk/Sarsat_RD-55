@@ -63,7 +63,7 @@ static color_t lineColor(uint8_t c)
         /* saturated: on the radio's LCD the pale shades all read as white */
         case DL_ALT:   return th_rgb( 70, 160, 255);     /* blue: cyan read like the green */
         case DL_MOVE:  return th_rgb(255, 176,   0);     /* amber  */
-        case DL_METEO: return th_rgb(255,  70, 170);     /* pink   */
+        case DL_METEO: return th_rgb(  0, 210, 255);     /* cyan (pink/mauve rejected, 2026-11-20) */
         case DL_TIME:  return th_rgb(205, 215, 230);     /* light grey: violet read as white */
         default:       return th_text;
     }
@@ -123,11 +123,16 @@ static void drawHeader(const modeDef_t *m)
 {
     th_statusBar(m->name, false);
 
+    /* HUD frame around the header (frequency, status, RSSI), in the mode
+     * colour, like the VFO frequency box (user request 2026-11-19) */
+    th_brackets(2, TH_STATUS_H + 1, SCREEN_W - 3, BODY_Y - 2, 6,
+                th_mix(th_bg, th_color(), 210));
+
     char f[16];
     if(hdrEntry != NULL) snprintf(f, sizeof(f), "%s", hdrEntry);
     else fmtFreq(hdrFreq ? hdrFreq : last_state.channel.rx_frequency, f, sizeof(f));
-    th_textL(4, HDR_BASE, FONT_SIZE_8PT, th_amber, f);
-    int16_t xe = (int16_t) (4 + gfx_getTextWidth(FONT_SIZE_8PT, f) + 3);
+    th_textL(7, HDR_BASE, FONT_SIZE_8PT, th_amber, f);
+    int16_t xe = (int16_t) (7 + gfx_getTextWidth(FONT_SIZE_8PT, f) + 3);
 
     /* carrier dot + RSSI with a 6 segment bar; with Marg H, "MHz" then the
      * dot give way to the RSSI */
@@ -155,12 +160,10 @@ static void drawHeader(const modeDef_t *m)
     int lit = (rssi + 127) / 10;
     if(lit < 0) lit = 0;
     if(lit > 6) lit = 6;
-    th_segBar(SCREEN_W - 35, HDR_BASE - 7, 32, 6, 6, (uint8_t) lit, true, th_color());
+    th_segBar(SCREEN_W - 36, HDR_BASE - 7, 29, 6, 6, (uint8_t) lit, true, th_color());
 
     /* live decoder status */
-    th_textL(4, STAT_BASE, FONT_SIZE_6PT, th_dim, snap.status);
-    point_t l = {4, BODY_Y - 2};
-    gfx_drawRect(l, SCREEN_W - 8, 1, th_edge, true);
+    th_textL(7, STAT_BASE, FONT_SIZE_6PT, th_dim, snap.status);
 }
 
 static void drawListening(void)
@@ -188,29 +191,26 @@ static void drawListening(void)
  */
 static void drawTitle(int16_t x, int16_t y, int16_t xMax, const declog_entry_t *e)
 {
-    color_t c = (e->color[0] == DL_WARN) ? lineColor(DL_WARN) : th_color();
+    /* commercial-set style (user photo, 2026-11-20): the origin of the frame
+     * centred in white on a uniform dark navy band, the same for every mode
+     * (the mode-tinted mauve and the left tab were rejected, 2026-11-20);
+     * a warning title gets a dark red band instead */
+    color_t c = (e->color[0] == DL_WARN) ? th_rgb(130, 24, 24) : th_rgb(18, 44, 96);
     int16_t x0 = (int16_t) (x - 3), x1 = (int16_t) (SCREEN_W - 5);
-    /* dark band, bright underline: white text on a band of the full mode
-     * colour was hard to read on the radio (photo of 2026-11-15) */
     point_t b = {x0, (int16_t) (y - 11)};
-    gfx_drawRect(b, (uint16_t) (x1 - x0 + 1), 14, th_mix(th_bg, c, 45), true);
-    point_t u = {x0, (int16_t) (y + 3)};
-    gfx_drawRect(u, (uint16_t) (x1 - x0 + 1), 2, c, true);
+    gfx_drawRect(b, (uint16_t) (x1 - x0 + 1), 14, c, true);
 
     fontSize_t f = FONT_SIZE_8PT;
     if((int16_t) (x + gfx_getTextWidth(FONT_SIZE_8PT, e->line[0])) > xMax) f = FONT_SIZE_6PT;
-    th_textL(x, y, f, th_rgb(255, 255, 255), e->line[0]);
+    th_textC((int16_t) ((x + xMax) / 2), y, f, th_rgb(255, 255, 255), e->line[0]);
 }
 
 /* a data line: a small marker in the colour of its category, then the text */
 static void drawLine(int16_t x, int16_t y, uint8_t color, const char *text)
 {
     color_t c = lineColor(color);
-    if((color != DL_TEXT) && (color != DL_INFO) && (color != DL_DIM))
-    {
-        point_t m = {(int16_t) (x - 3), (int16_t) (y - 7)};
-        gfx_drawRect(m, 2, 7, c, true);
-    }
+    /* no marker block at the start of the line (user request 2026-11-20):
+     * the category speaks through the colour of its values alone */
     if((color != DL_POS) && (color != DL_ALT) && (color != DL_MOVE) && (color != DL_METEO) &&
        (color != DL_TIME))
     {
@@ -243,6 +243,24 @@ static void drawLine(int16_t x, int16_t y, uint8_t color, const char *text)
     }
 
     bool isPos = (color == DL_POS) && (nt == 2) && tk[0].value && tk[1].value;
+
+    /* a single label/value pair becomes a table row, label at the left in
+     * grey and the value pushed to the right edge (commercial-set style,
+     * user photo of 2026-11-20) */
+    if(!isPos && (nt == 2) && !tk[0].value && tk[1].value)
+    {
+        char w[DECLOG_CHARS];
+        size_t n = tk[0].n;
+        if(n > sizeof(w) - 1) n = sizeof(w) - 1;
+        memcpy(w, tk[0].s, n); w[n] = '\0';
+        th_textL((int16_t) (x + 1), y, FONT_SIZE_6PT, th_dim, w);
+        n = tk[1].n;
+        if(n > sizeof(w) - 1) n = sizeof(w) - 1;
+        memcpy(w, tk[1].s, n); w[n] = '\0';
+        th_textR(SCREEN_W - 7, y, FONT_SIZE_6PT, c, w);
+        return;
+    }
+
     const int16_t avail = (int16_t) (SCREEN_W - 6 - x);
     const int16_t wSp = (int16_t) gfx_getTextWidth(FONT_SIZE_6PT, " ");
     const int16_t wCol = (int16_t) gfx_getTextWidth(FONT_SIZE_6PT, ":");
@@ -368,7 +386,23 @@ static void drawDetail(ui_state_t *ui)
     if(pitch > 15) pitch = 15;
     if(pitch < 9)  pitch = 9;
     for(int i = 1; i < nl; i++)
-        drawLine(7, (int16_t) (y + 19 + i * pitch), e->color[i], e->line[i]);
+    {
+        int16_t ly = (int16_t) (y + 19 + i * pitch);
+        if((i & 1) == 0)
+        {
+            /* alternate row shading, commercial-set table style */
+            int16_t rh = pitch;
+            if((int16_t) (ly - 8 + rh) > (int16_t) (BODY_BOT - 2))
+                rh = (int16_t) (BODY_BOT - 2 - (ly - 8));
+            if(rh > 0)
+            {
+                point_t r = {4, (int16_t) (ly - 8)};
+                gfx_drawRect(r, SCREEN_W - 8, (uint16_t) rh,
+                             th_mix(th_panel, th_text, 16), true);
+            }
+        }
+        drawLine(7, ly, e->color[i], e->line[i]);
+    }
 
     char l[36], age[8];
     fmtAge((uint32_t) getTick() - e->tick, age, sizeof(age));
@@ -465,22 +499,32 @@ static void drawSstv(ui_state_t *ui)
 }
 
 /*
- * ISM band scan: band scope of the 70 channels (peak hold dim, live level
- * bright), cursor on the channel tuned, magenta marks over the channels that
- * gave valid frames, sweep time or the channel the scan stopped on, the
- * last valid frame.
+ * ISM band scan: band scope of the 433 and 868 MHz segments side by side
+ * (peak hold dim, live level bright, one pixel per channel), cursor on the
+ * channel tuned, magenta marks over the channels that gave valid frames,
+ * sweep time or the channel the scan stopped on, the last valid frame.
  */
+#define ISM_SCOPE_X0 4
+
+static int16_t ismChX(int ch)
+{
+    if(ch < ISMSCAN_N433)
+        return (int16_t) (ISM_SCOPE_X0 + ch);
+    /* two blank columns as the break between the two bands */
+    return (int16_t) (ISM_SCOPE_X0 + ISMSCAN_N433 + 2 + (ch - ISMSCAN_N433));
+}
+
 static void drawIsmScan(ui_state_t *ui, const ismscan_t *sc)
 {
     (void) ui;
-    const int16_t x0 = 10, top = BODY_Y + 4, h = 30;     /* bars: top .. top+h */
+    const int16_t top = BODY_Y + 4, h = 30;              /* bars: top .. top+h */
     const int16_t base = top + h;
     static const color_t magenta = {255, 43, 214, 255};
 
     th_panel_(2, BODY_Y, SCREEN_W - 4, 52, th_panel, th_edge, true);
     for(int i = 0; i < ISMSCAN_N; i++)
     {
-        int16_t x = (int16_t) (x0 + i * 2);
+        int16_t x = ismChX(i);
         int pk = sc->peak[i], lv = sc->lvl[i];
         int hp = ((pk + 128) * h) / 80, hl = ((lv + 128) * h) / 80;
         if(hp < 0) hp = 0;
@@ -490,29 +534,35 @@ static void drawIsmScan(ui_state_t *ui, const ismscan_t *sc)
         if(hp > 0)
         {
             point_t p = {x, (int16_t) (base - hp)};
-            gfx_drawRect(p, 2, (uint16_t) hp, th_mix(th_bg, th_color(), 170), true);
+            gfx_drawRect(p, 1, (uint16_t) hp, th_mix(th_bg, th_color(), 170), true);
         }
         if(hl > 0)
         {
             point_t p = {x, (int16_t) (base - hl)};
-            gfx_drawRect(p, 2, (uint16_t) hl, th_meterColor((uint8_t) ((hl * 12) / h), 13), true);
+            gfx_drawRect(p, 1, (uint16_t) hl, th_meterColor((uint8_t) ((hl * 12) / h), 13), true);
         }
         if(sc->hits[i] > 0)
         {
             point_t p = {x, (int16_t) (top - 3)};
-            gfx_drawRect(p, 2, 2, magenta, true);
+            gfx_drawRect(p, 1, 2, magenta, true);
         }
     }
+    /* separation of the two bands */
+    point_t sep = {(int16_t) (ISM_SCOPE_X0 + ISMSCAN_N433 + 1), top};
+    gfx_drawRect(sep, 1, (uint16_t) h, th_edge, true);
     /* channel tuned */
-    point_t c = {(int16_t) (x0 + sc->cur * 2 - 1), (int16_t) (base + 1)};
-    gfx_drawRect(c, 4, 2, sc->dwell ? th_amber : th_text, true);
-    /* band edges and the usual 433.92 MHz channel */
-    int16_t x92 = (int16_t) (x0 + ((433920000u - ISMSCAN_F0) / ISMSCAN_STEP) * 2);
+    point_t c = {(int16_t) (ismChX(sc->cur) - 1), (int16_t) (base + 1)};
+    gfx_drawRect(c, 3, 2, sc->dwell ? th_amber : th_text, true);
+    /* the usual 433.92 MHz channel */
+    int16_t x92 = (int16_t) (ISM_SCOPE_X0 +
+                             (433920000u - ISMSCAN_F0) / ISMSCAN_STEP);
     point_t t = {x92, (int16_t) (base + 3)};
     gfx_drawRect(t, 1, 2, th_dim, true);
-    th_textL(4, base + 10, FONT_SIZE_5PT, th_dim, "433.05");
+    th_textL(4, base + 10, FONT_SIZE_5PT, th_dim, "433");
     th_textC((int16_t) (x92 + 1), base + 10, FONT_SIZE_5PT, th_dim, "433.92");
-    th_textR(SCREEN_W - 4, base + 10, FONT_SIZE_5PT, th_dim, "434.78");
+    th_textC((int16_t) (ismChX(ISMSCAN_N433) + 20), base + 10, FONT_SIZE_5PT,
+             th_dim, "868");
+    th_textR(SCREEN_W - 4, base + 10, FONT_SIZE_5PT, th_dim, "870");
 
     char s[32];
     int16_t y = BODY_Y + 62;

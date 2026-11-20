@@ -19,7 +19,11 @@ extern "C" {
 
 #define ISMSCAN_F0    433050000u     /* first channel, Hz              */
 #define ISMSCAN_STEP      25000u
-#define ISMSCAN_N            70      /* 433.050 .. 434.775 MHz         */
+#define ISMSCAN_N433         70      /* 433.050 .. 434.775 MHz         */
+#define ISMSCAN_F868  868000000u     /* SRD 868: weather sensors at
+                                        868.30/868.35/868.95, alarms 869.5 */
+#define ISMSCAN_N868         80      /* 868.000 .. 869.975 MHz         */
+#define ISMSCAN_N     (ISMSCAN_N433 + ISMSCAN_N868)
 
 typedef struct
 {
@@ -38,7 +42,9 @@ ismscan_t;
 
 static inline uint32_t ismscan_freq(uint8_t ch)
 {
-    return ISMSCAN_F0 + (uint32_t) ch * ISMSCAN_STEP;
+    if(ch < ISMSCAN_N433)
+        return ISMSCAN_F0 + (uint32_t) ch * ISMSCAN_STEP;
+    return ISMSCAN_F868 + (uint32_t) (ch - ISMSCAN_N433) * ISMSCAN_STEP;
 }
 
 /* UI side */

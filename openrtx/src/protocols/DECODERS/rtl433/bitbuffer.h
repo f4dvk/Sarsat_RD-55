@@ -18,7 +18,7 @@
 
 #include <stdint.h>
 
-#define BITBUF_COLS 16 // Number of bytes in a column
+#define BITBUF_COLS 40 // Number of bytes in a column (FSK frames with their preamble need > 128 bits)
 #define BITBUF_ROWS 14 // one spare row: bitbuffer_extract_bytes() reads a byte past the row
 #define BITBUF_MAX_ROW_BITS (BITBUF_ROWS * BITBUF_COLS * 8)
 

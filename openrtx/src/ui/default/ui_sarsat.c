@@ -44,6 +44,10 @@ static void drawTopBar(const sarsat_report_t *rep, bool flash, const char *title
         th_hgrad(0, 0, SCREEN_W, layout.top_h, th_mix(th_bg, mc, 110), th_mix(th_bg, mc, 30));
     th_hgrad(0, (int16_t) (layout.top_h - 1), SCREEN_W, 1, mc, th_mix(th_bg, mc, 60));
 
+    /* HUD corner brackets on the band, as on the other mode screens */
+    th_brackets(1, 0, SCREEN_W - 2, (int16_t) (layout.top_h - 1), 5,
+                flash ? color_black : th_mix(th_bg, mc, 230));
+
     point_t tp = {layout.horizontal_pad, layout.top_pos.y};
     gfx_print(tp, layout.top_font, TEXT_ALIGN_LEFT, fg, "%s", title);
 

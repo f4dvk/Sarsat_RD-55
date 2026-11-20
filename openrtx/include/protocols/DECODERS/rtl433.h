@@ -13,6 +13,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include "protocols/DECODERS/declog.h"
+#include "protocols/DECODERS/fskburst.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,6 +31,21 @@ extern "C" {
  */
 bool rtl433_decode(const uint8_t *bits, int n, bool pwm, uint32_t lo, uint32_t hi,
                    declog_entry_t *e, char *mic, size_t micLen);
+
+/*
+ * Try the FSK decoders on one burst (fskburst.h): the hiss envelope trace
+ * is integrated over each device's bit width, with a small phase search
+ * and both polarities (the mark frequency is not known). On success e has
+ * been declog_init()ed with a key made of the decoded fields and filled
+ * with the title and value lines; mic gets the integrity check name.
+ */
+bool rtl433_decodeFsk(const fsk_packet_t *pk,
+                      declog_entry_t *e, char *mic, size_t micLen);
+
+#ifdef RTL433_TEST
+/* host tests: the FSK path on one burst */
+bool rtl433_testFsk(const fsk_packet_t *pk);
+#endif
 
 #ifdef RTL433_TEST
 /* host tests: run one decoder (index in the table) on a frame, rtl_433 bit

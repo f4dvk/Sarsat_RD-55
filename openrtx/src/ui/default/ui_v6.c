@@ -41,8 +41,10 @@
 #include "protocols/DECODERS/aprs_digi.h"
 #include "core/voicePrompts.h"
 #include "ui/ui_icons_data.h"
+#ifndef CONFIG_NO_DMR
 #include "protocols/DMR/ambe.h"
 #include "protocols/DMR/dmr_rx.h"
+#endif
 #include "core/crumbs.h"
 
 extern const char *display_timer_values[];
@@ -356,10 +358,13 @@ static const v6item_t catChannels[] =
     {"RxCTCS", V_RXCTCS}, {"RxDCS",  V_RXDCS},
     {"TxCTCS", V_TXCTCS}, {"TxDCS",  V_TXDCS},
     {"TxODir", V_TXODIR}, {"TxOffs", V_TXOFFS},
-    {"W/N",    V_WN},     {"Mode",   V_CHMODE},
+    {"W/N",    V_WN},
+#ifndef CONFIG_NO_DMR
+    {"Mode",   V_CHMODE},
     {"DMR ID", V_DMRID},  {"DMR TG", V_DMRTG},
     {"DMR CC", V_DMRCC},  {"DMR TS", V_DMRTS},
     {"Call",   V_DMRCALL}, {"Access", V_DMRMODE},
+#endif
     {"ChList", V_CHLIST}, {"Banks",  V_BANKS},
 #ifdef PLATFORM_RD55
     {"Save",   V_CHSAVE}, {"Delete", V_CHDEL},    /* VFO to a memory channel, channel removed */
@@ -432,12 +437,19 @@ static const v6item_t catService[] =
 #ifdef CONFIG_RTC
     {"Time", V_TIME},
 #endif
-    {"FrCali", V_FRCALI}, {"DmrCal", V_DMRCAL}, {"AprCal", V_APCAL},
+    {"FrCali", V_FRCALI},
+#ifndef CONFIG_NO_DMR
+    {"DmrCal", V_DMRCAL},
+#endif
+    {"AprCal", V_APCAL},
     {"PwrL", V_PWRL}, {"PwrM", V_PWRM}, {"PwrH", V_PWRH}, {"Tone", V_TONEHZ},
     {"DbmVHF", V_DBMV}, {"DbmUHF", V_DBMU},
     {"BatCal", V_BATCAL}, {"Marg H", V_MARGX}, {"Marg V", V_MARGY},
     {"F Lock", V_FLOCK}, {"SqlMes", V_SQLMES},
-    {"AMBE", V_AMBE}, {"Reset", V_RESET}, {"About", V_ABOUT},
+#ifndef CONFIG_NO_DMR
+    {"AMBE", V_AMBE},
+#endif
+    {"Reset", V_RESET}, {"About", V_ABOUT},
 #ifdef PLATFORM_RD55
     {"BTprobe", V_BTPROBE},
 #endif
@@ -958,7 +970,9 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             else
             {
                 state.settings.dmr_cc = (uint8_t) ((v & 0x0F) + 1);
+#ifndef CONFIG_NO_DMR
                 dmrrx_setCc((uint8_t) v);
+#endif
             }
             *sync_rtx = true;
             break;
@@ -1363,10 +1377,12 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
         case V_SQLMES:
             snprintf(buf, len, "N%u", last_state.noise);
             break;
+#ifndef CONFIG_NO_DMR
         case V_AMBE:
             snprintf(buf, len, "%s", (ambe_status() == AMBE_OK) ? "OK" :
                                      (ambe_status() == AMBE_BAD) ? "BAD" : "none");
             break;
+#endif
         case V_APCALL:
             if(state.settings.callsign[0] == '\0') snprintf(buf, len, "----");
             else snprintf(buf, len, "%.6s", state.settings.callsign);
@@ -1618,7 +1634,9 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
         case V_RESET:  state.ui_screen = SETTINGS_RESET2DEFAULTS; break;
         case V_ABOUT:  state.ui_screen = MENU_ABOUT;   break;
         case V_SQLMES: state.ui_screen = MENU_SQLMES;  break;
+#ifndef CONFIG_NO_DMR
         case V_AMBE:   state.ui_screen = MENU_AMBE;    break;
+#endif
         case V_BOOTNM:
             ui_bootName(ui->bn_buf);
             ui->bn_cur = (uint8_t) strlen(ui->bn_buf);
@@ -1679,6 +1697,7 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
 #endif
         case V_M_ISM:    _ui_openMode(DEC_ISM,    sync_rtx); break;
         case V_M_MARINE: _ui_openMode(DEC_MARINE, sync_rtx); break;
+#ifndef CONFIG_NO_DMR
         case V_M_DMR:
             /* the VFO frequency received in DMR until EXIT */
             dmrrx_setCc(dmr_cfgCc(&state.settings));
@@ -1687,6 +1706,7 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
             *sync_rtx       = true;
             state.ui_screen = MENU_DMRRX;
             break;
+#endif
         default: break;
     }
 }
@@ -2146,9 +2166,11 @@ void v6_menuDraw(ui_state_t *ui)
     else if((sid == V_MARGX) || (sid == V_MARGY))
         snprintf(pos, sizeof(pos), "%d px blank %s", (int) (cur & 0x07),
                  (sid == V_MARGX) ? "left + right" : "top + bottom");
+#ifndef CONFIG_NO_DMR
     else if(sid == V_AMBE)
         snprintf(pos, sizeof(pos), (ambe_status() == AMBE_OK) ? "DMR codec: parrot test" :
                                    "DMR codec not flashed");
+#endif
     else if((sid >= V_KF1S) && (sid <= V_KP2L))
     {
         static const char *const what[KF_COUNT] =
@@ -2472,6 +2494,7 @@ void v6_drawSqlMes(ui_state_t *ui)
  * HR_C6000 reports, the last call, voice played through the AMBE+2 codec.
  * --------------------------------------------------------------------- */
 
+#ifndef CONFIG_NO_DMR
 /*
  * Plain DMR screen: frequency and RSSI, the transmission or the call being
  * received (caller, destination), colour code / slot, reception quality or
@@ -2567,6 +2590,7 @@ static void drawDmrPlain(const dmrRxInfo_t *d)
 
     th_hint(NULL, "PTT:TX  0:details  EXIT");
 }
+#endif /* CONFIG_NO_DMR */
 
 /* Record of a freeze (core/crumbs.h), shown at boot after a watchdog reset:
  * where each thread was, the interrupted PC and the interrupt state */
@@ -2613,6 +2637,7 @@ void v6_drawCrumbs(void)
     th_hint(NULL, "photo, key: FM");
 }
 
+#ifndef CONFIG_NO_DMR
 void v6_drawDmrRx(ui_state_t *ui)
 {
     char s[40];
@@ -2905,6 +2930,7 @@ void v6_drawAmbe(ui_state_t *ui)
 
     th_hint(NULL, "MENU 1:RAW 2:src 3:route ^v");
 }
+#endif /* CONFIG_NO_DMR */
 
 /* ------------------------------------------------------------------------
  * Boot name editor (Display -> BootNm): the name as on the boot screen,

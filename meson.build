@@ -96,6 +96,11 @@ openrtx_src = ['openrtx/src/core/state.c',
                'openrtx/src/protocols/DECODERS/rtl433/auriol_hg02832.c',
                'openrtx/src/protocols/DECODERS/rtl433/bitbuffer.c',
                'openrtx/src/protocols/DECODERS/rtl433/bresser_3ch.c',
+               'openrtx/src/protocols/DECODERS/rtl433/bresser_5in1.c',
+               'openrtx/src/protocols/DECODERS/rtl433/bresser_6in1.c',
+               'openrtx/src/protocols/DECODERS/rtl433/bresser_7in1.c',
+               'openrtx/src/protocols/DECODERS/rtl433/lacrosse_tx34.c',
+               'openrtx/src/protocols/DECODERS/rtl433/lacrosse_tx35.c',
                'openrtx/src/protocols/DECODERS/rtl433/companion_wtr001.c',
                'openrtx/src/protocols/DECODERS/rtl433/efth800.c',
                'openrtx/src/protocols/DECODERS/rtl433/esperanza_ews.c',
@@ -130,6 +135,7 @@ openrtx_src = ['openrtx/src/core/state.c',
                'openrtx/src/protocols/DECODERS/aprs_parse.c',
                'openrtx/src/protocols/DECODERS/pocsag.c',
                'openrtx/src/protocols/DECODERS/ookpulse.c',
+               'openrtx/src/protocols/DECODERS/fskburst.c',
                'openrtx/src/protocols/DECODERS/sonde_demod.c',
                'openrtx/src/protocols/DECODERS/sonde_sync.c',
                'openrtx/src/protocols/DECODERS/sonde_rs41.c',
@@ -786,7 +792,16 @@ rd55_src = ['platform/targets/RD-55/platform.c',
 rd55_inc = ['platform/targets/RD-55']
 rd55_def = {'PLATFORM_RD55': '', 'timegm': 'mktime'}
 
-rd55_src += openrtx_src_nom17 + air32f103_src + ui_src_default
+# No HR_C6000 on the RD-55: the DMR engine and the AMBE codec are dead
+# weight, their sources stay out (CONFIG_NO_DMR guards the UI references)
+openrtx_src_nodmr = []
+foreach f : openrtx_src_nom17
+  if not (f.contains('/DMR/') or f.contains('OpMode_DMR'))
+    openrtx_src_nodmr += f
+  endif
+endforeach
+
+rd55_src += openrtx_src_nodmr + air32f103_src + ui_src_default
 rd55_inc += openrtx_inc + air32f103_inc
 rd55_def += openrtx_def + air32f103_def
 

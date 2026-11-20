@@ -174,6 +174,27 @@ const struct gpsDevice *platform_initGps()
     return rd55gps_init();
 }
 
+/*
+ * One line on the K plug console, polled without masking the interrupts
+ * (the audio sampling goes on). Used by the ISM FSK field capture
+ * ("Gain dec" at 0): the FSKDUMP / FD burst traces, read back on the PC
+ * to tune the slicer on real sensors.
+ */
+void rd55_consoleLine(const char *line)
+{
+    for(const char *p = line; *p != '\0'; p++)
+    {
+        while((USART1->SR & (1 << 7)) == 0) ;
+        USART1->DR = (uint8_t) *p;
+    }
+    const char crlf[2] = {'\r', '\n'};
+    for(uint8_t i = 0; i < 2; i++)
+    {
+        while((USART1->SR & (1 << 7)) == 0) ;
+        USART1->DR = (uint8_t) crlf[i];
+    }
+}
+
 #ifdef RD55_TRACE
 /*
  * Debug trace on the K plug: a letter and hexadecimal values. Polled without

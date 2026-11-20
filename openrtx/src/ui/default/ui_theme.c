@@ -295,6 +295,28 @@ int16_t th_gchip(int16_t x, int16_t y, uint16_t h, fontSize_t font, color_t a,
 
 static void statusBar(const char *title, color_t chip, bool gradient, bool locked);
 
+/* HUD corner brackets, as around the VFO frequency box */
+void th_brackets(int16_t x0, int16_t y0, int16_t x1, int16_t y1, int16_t arm,
+                 color_t c)
+{
+    point_t p;
+    p.x = x0; p.y = y0;
+    gfx_drawRect(p, (uint16_t) arm, 1, c, true);
+    gfx_drawRect(p, 1, (uint16_t) arm, c, true);
+    p.x = (int16_t) (x1 - arm + 1); p.y = y0;
+    gfx_drawRect(p, (uint16_t) arm, 1, c, true);
+    p.x = x1;
+    gfx_drawRect(p, 1, (uint16_t) arm, c, true);
+    p.x = x0; p.y = y1;
+    gfx_drawRect(p, (uint16_t) arm, 1, c, true);
+    p.x = x0; p.y = (int16_t) (y1 - arm + 1);
+    gfx_drawRect(p, 1, (uint16_t) arm, c, true);
+    p.x = (int16_t) (x1 - arm + 1); p.y = y1;
+    gfx_drawRect(p, (uint16_t) arm, 1, c, true);
+    p.x = x1; p.y = (int16_t) (y1 - arm + 1);
+    gfx_drawRect(p, 1, (uint16_t) arm, c, true);
+}
+
 void th_statusBar(const char *title, bool locked)
 {
     statusBar(title, cur, false, locked);

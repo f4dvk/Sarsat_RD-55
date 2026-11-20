@@ -45,8 +45,10 @@
 #include "protocols/DECODERS/declog.h"
 #include "protocols/DECODERS/decoder.h"
 #include "core/afspec.h"
+#ifndef CONFIG_NO_DMR
 #include "protocols/DMR/dmr_rx.h"
 #include "protocols/DMR/ambe.h"
+#endif
 
 /* Layout (baselines unless noted) */
 /* rows taken by the blank margin (Service -> Marg V): the lower parts of
@@ -235,12 +237,14 @@ static void drawTop(const char *tab, bool locked)
     /* mode and bandwidth */
     const char *mode = last_state.channel.discri ? "DISC" : "FM";   /* W/N DISC: flat audio */
     if(last_state.channel.mode == OPMODE_DECODER) mode = "DEC";
+#ifndef CONFIG_NO_DMR
     else if(last_state.channel.mode == OPMODE_DMR)
     {
         /* DMR access mode: DMO plain "DMR" */
         static const char *const dm[4] = {"DMR", "DCDM", "SPLIT", "RPT"};
         mode = dm[last_state.dmr_mode & 0x03];
     }
+#endif
     x = (int16_t) (aa_text(AA_TXT, x, 10, c_white, mode) + 3);
     if(last_state.channel.mode == OPMODE_FM)
         x = (int16_t) (aa_text(AA_TINY, x, 10,
@@ -333,10 +337,14 @@ static void drawState(const char *override, color_t ovColor)
     }
 
     /* DMR: the caller (last one heard, dim) takes the split frequency place */
+#ifndef CONFIG_NO_DMR
     bool dmr = (override == NULL) && (last_state.channel.mode == OPMODE_DMR);
     dmrBrief_t db = {0};
     if(dmr) dmrrx_brief(&db);
     bool caller = dmr && !isTransmitting() && (db.srcId != 0);
+#else
+    bool caller = false;
+#endif
 
     /* split: the other frequency, dim */
     freq_t rx = last_state.channel.rx_frequency, tx = last_state.channel.tx_frequency;
@@ -387,6 +395,7 @@ static void drawState(const char *override, color_t ovColor)
         }
     }
 
+#ifndef CONFIG_NO_DMR
     if(caller)
     {
         char s[24];
@@ -398,6 +407,10 @@ static void drawState(const char *override, color_t ovColor)
         if(xe + 3 + (int16_t) aa_width(AA_TINY, s) < xr - 3)
             aa_text(AA_TINY, (int16_t) (xe + 3), STATE_Y, db.inCall ? c_white : c_label, s);
     }
+#else
+    (void) caller;
+    (void) xs;
+#endif
 }
 
 /* ------------------------------------------------------------------------
@@ -493,6 +506,7 @@ static int16_t readout(int16_t x, const char *label, const char *value, color_t 
     return x;
 }
 
+#ifndef CONFIG_NO_DMR
 /* DMR: what the PTT sends to (contact, talkgroup or private ID) on the
  * left, colour code and timeslot on the right */
 static void drawDmrData(void)
@@ -532,6 +546,7 @@ static void drawDmrData(void)
     while((n > 1) && (x + (int16_t) aa_width(AA_TXT, s) > xr)) s[--n] = '\0';
     aa_text(AA_TXT, x, DATA_Y, priv ? c_violet : c_green, s);
 }
+#endif /* CONFIG_NO_DMR */
 
 static void drawData(void)
 {
@@ -542,11 +557,13 @@ static void drawData(void)
         aa_text(AA_TXT, 4, DATA_Y, c_amber, "DECODER   F2: MODES");
         return;
     }
+#ifndef CONFIG_NO_DMR
     if(last_state.channel.mode == OPMODE_DMR)
     {
         drawDmrData();
         return;
     }
+#endif
 
     uint32_t step = freq_steps[last_state.step_index];
     uint32_t c = (step % 1000) / 10;
@@ -801,6 +818,7 @@ static void drawBottom(const char *hintL, const char *hintR)
         return;
     }
 
+#ifndef CONFIG_NO_DMR
     if(last_state.channel.mode == OPMODE_DMR)
     {
         /* own DMR ID, or why the PTT does not transmit */
@@ -841,6 +859,9 @@ static void drawBottom(const char *hintL, const char *hintR)
                     (db.rpt == 2) ? "RPT SYNC" : "RPT --");
     }
     else if(aprsListening())
+#else
+    if(aprsListening())
+#endif
     {
         declog_entry_t e;
         uint32_t total = 0;

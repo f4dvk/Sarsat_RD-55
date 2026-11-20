@@ -61,6 +61,8 @@ void th_glow(int16_t x, int16_t y, fontSize_t font, color_t halo, color_t c,
  */
 void    th_setColor(color_t c);
 void    th_resetColor(void);
+void th_brackets(int16_t x0, int16_t y0, int16_t x1, int16_t y1, int16_t arm,
+                 color_t c);
 color_t th_color(void);
 
 /* Colours of the six menu categories and of the six modes */
