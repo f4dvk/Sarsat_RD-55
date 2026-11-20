@@ -7,6 +7,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import fr.f4dvk.rd55sstv.link.BleTransport
+import fr.f4dvk.rd55sstv.link.Link
 import fr.f4dvk.rd55sstv.link.Proto
 import fr.f4dvk.rd55sstv.link.Transfer
 import fr.f4dvk.rd55sstv.link.TransferException
@@ -45,6 +46,53 @@ data class UiState(
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("rd55sstv", Context.MODE_PRIVATE)
+
+    /** Liaison permanente des messages APRS, au niveau de l'application. */
+    val messages get() = Link.session
+
+    init {
+        Link.init(app)
+        // un canal de notification pour les messages reçus par le poste
+        val nm = app.getSystemService(Context.NOTIFICATION_SERVICE)
+            as android.app.NotificationManager
+        nm.createNotificationChannel(
+            android.app.NotificationChannel("aprs", "Messages APRS",
+                android.app.NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "Messages APRS reçus par le poste"
+            })
+        messages.onMessage = { m ->
+            val open = android.app.PendingIntent.getActivity(app, 0,
+                app.packageManager.getLaunchIntentForPackage(app.packageName),
+                android.app.PendingIntent.FLAG_IMMUTABLE)
+            val n = android.app.Notification.Builder(app, "aprs")
+                .setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setContentTitle("APRS de ${m.src}")
+                .setContentText(m.text)
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .build()
+            runCatching { nm.notify((m.at % Int.MAX_VALUE).toInt(), n) }
+        }
+    }
+
+    /** Répertoire de l'application : les destinataires déjà utilisés. */
+    private val _contacts = MutableStateFlow(
+        prefs.getString("contacts", "")!!.split(',').filter { it.isNotBlank() })
+    val contacts: StateFlow<List<String>> = _contacts
+
+    fun rememberContact(call: String) {
+        val c = call.uppercase().trim()
+        if (c.isEmpty()) return
+        val l = (listOf(c) + _contacts.value.filter { it != c }).take(8)
+        _contacts.value = l
+        prefs.edit().putString("contacts", l.joinToString(",")).apply()
+    }
+
+    fun forgetContact(call: String) {
+        val l = _contacts.value.filter { it != call }
+        _contacts.value = l
+        prefs.edit().putString("contacts", l.joinToString(",")).apply()
+    }
     private val _state = MutableStateFlow(
         UiState(
             definition = Definition.entries[prefs.getInt("definition", 0).coerceIn(0, Definition.entries.size - 1)],
@@ -134,6 +182,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val data = jpeg ?: return
         if (_state.value.step.busy) return
         sendJob = viewModelScope.launch {
+            // le transfert veut la liaison pour lui : les messages reprennent après
+            messages.pause()
             val link = BleTransport(getApplication())
             try {
                 if (!link.bluetoothOn) throw TransferException("Le Bluetooth du téléphone est éteint.")
@@ -146,7 +196,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     link.seen == 0 ->
                         "Le téléphone ne voit aucun appareil Bluetooth : vérifiez l'autorisation « Appareils à proximité » de l'application."
                     else ->
-                        "Poste introuvable (${link.seen} autres appareils vus). Sur le poste : Modes → SSTV → BT → ON ; il se coupe seul après 5 minutes sans liaison. Fermez aussi toute autre application connectée au poste."
+                        "Poste introuvable (${link.seen} autres appareils vus). Sur le poste : Service → BT → ON. Fermez aussi toute autre application connectée au poste."
                 })
                 _state.update { it.copy(step = Step.Connecting) }
                 link.connect(device)
@@ -175,6 +225,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { it.copy(step = Step.Failed("Échec de l'envoi : ${e.javaClass.simpleName}.")) }
             } finally {
                 link.close()
+                messages.resume()
             }
         }
     }

@@ -18,6 +18,14 @@ object Proto {
     const val END = 4
     const val ABORT = 5
 
+    // messages APRS : le poste garde toute la machine (envois, relances,
+    // controle des ack) ; l'application n'est qu'une facade
+    const val MSGSTATE = 0x10
+    const val MSGSEND = 0x11
+    const val RPTSEND = 0x12
+    const val SARSEND = 0x13
+    const val MSGRX = 0x14
+
     const val FORMAT_LOGO = 0
     const val FORMAT_JPEG = 1
 
@@ -119,7 +127,7 @@ class ReplyParser {
             if ((buf[i].toInt() and 0xFF) != Proto.SOF) { i++; continue }
             if (buf.size - i < 4) break
             val n = buf[i + 3].toInt() and 0xFF
-            if (n > 16) { i++; continue }               // les reponses sont courtes
+            if (n > 96) { i++; continue }               // au plus un MSGRX complet
             if (buf.size - i < n + 6) break
             val crc = Proto.crc16(buf, i + 1, i + 4 + n)
             val got = ((buf[i + 4 + n].toInt() and 0xFF) shl 8) or (buf[i + 5 + n].toInt() and 0xFF)

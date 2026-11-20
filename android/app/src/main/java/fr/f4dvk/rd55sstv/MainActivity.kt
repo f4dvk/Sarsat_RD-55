@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -42,6 +43,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -69,7 +71,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary = Blue, secondary = Orange,
                 background = Navy, surface = Panel)) {
-                Surface(Modifier.fillMaxSize(), color = Navy) { Screen(model) }
+                Surface(Modifier.fillMaxSize(), color = Navy) { Tabs(model) }
             }
         }
     }
@@ -84,6 +86,85 @@ class MainActivity : ComponentActivity() {
         if (intent?.action != Intent.ACTION_SEND) return null
         return if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
         else @Suppress("DEPRECATION") intent.getParcelableExtra(Intent.EXTRA_STREAM)
+    }
+}
+
+/** Les trois volets : la photo SSTV, les messages APRS, les reports ADRASEC. */
+@Composable
+private fun Tabs(model: MainViewModel) {
+    var tab by androidx.compose.runtime.saveable.rememberSaveable {
+        androidx.compose.runtime.mutableIntStateOf(0)
+    }
+    // autorisations Bluetooth de la liaison des messages, puis l'action
+    var pending by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf<(() -> Unit)?>(null)
+    }
+    val wanted = (if (Build.VERSION.SDK_INT >= 31)
+        arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+    else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)) +
+        (if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.POST_NOTIFICATIONS)
+         else emptyArray())
+    val askMsg = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { got ->
+        // la notification est un confort : seul le Bluetooth est exigé
+        if (got.filterKeys { it != Manifest.permission.POST_NOTIFICATIONS }.values.all { it })
+            pending?.invoke()
+        pending = null
+    }
+
+    // la barre d'onglets sous la barre d'etat (heure, camera), pas derriere
+    val linkUi by model.messages.state.collectAsStateWithLifecycle()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    Column(Modifier.fillMaxSize().statusBarsPadding()) {
+        // bandeau : titre + bouton de connexion, hors des onglets
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Text("RD-55", fontSize = 18.sp, fontWeight = FontWeight.Bold,
+                color = Color.White, modifier = Modifier.weight(1f))
+            val connected = linkUi.link == fr.f4dvk.rd55sstv.link.LinkState.Connected
+            val busyLink = linkUi.link is fr.f4dvk.rd55sstv.link.LinkState.Searching ||
+                linkUi.link is fr.f4dvk.rd55sstv.link.LinkState.Lost
+            Button(
+                onClick = {
+                    if (model.messages.active) {
+                        model.messages.stop()
+                        fr.f4dvk.rd55sstv.link.LinkService.stop(context)
+                    } else {
+                        pending = {
+                            fr.f4dvk.rd55sstv.link.LinkService.start(context)
+                            model.messages.start()
+                        }
+                        askMsg.launch(wanted)
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = when {
+                        connected -> Color(0xFF1F7A43)
+                        busyLink -> Orange
+                        else -> Blue
+                    }),
+            ) {
+                Text(when {
+                    connected -> "Connecté"
+                    busyLink -> "Liaison…"
+                    else -> "Connexion"
+                }, fontWeight = FontWeight.Bold)
+            }
+        }
+        androidx.compose.material3.TabRow(selectedTabIndex = tab, containerColor = Navy) {
+            androidx.compose.material3.Tab(selected = tab == 0, onClick = { tab = 0 },
+                text = { Text("Photo SSTV") })
+            androidx.compose.material3.Tab(selected = tab == 1, onClick = { tab = 1 },
+                text = { Text("Messages") })
+            androidx.compose.material3.Tab(selected = tab == 2, onClick = { tab = 2 },
+                text = { Text("ADRASEC") })
+        }
+        Box(Modifier.weight(1f)) {
+            when (tab) {
+                0 -> Screen(model)
+                1 -> MessagesScreen(model)
+                else -> AdrasecScreen(model)
+            }
+        }
     }
 }
 
@@ -206,7 +287,7 @@ private fun Screen(model: MainViewModel) {
         }
 
         Spacer(Modifier.height(4.dp))
-        Text("Sur le poste : Modes → SSTV → BT → ON. Le Bluetooth du poste se coupe seul après le transfert. " +
+        Text("Sur le poste : Service → BT → ON (le Bluetooth reste allumé tant qu'il est sur ON). " +
             "L'image se voit ensuite avec View et s'émet avec Send.",
             color = Color(0xFF7F8FA6), fontSize = 12.sp, textAlign = TextAlign.Start)
     }
