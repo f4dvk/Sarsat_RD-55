@@ -153,7 +153,8 @@ openrtx_src = ['openrtx/src/core/state.c',
                'openrtx/src/protocols/M17/Demodulator.cpp',
                'openrtx/src/protocols/M17/FrameEncoder.cpp',
                'openrtx/src/protocols/M17/FrameDecoder.cpp',
-               'openrtx/src/protocols/M17/LinkSetupFrame.cpp']
+               'openrtx/src/protocols/M17/LinkSetupFrame.cpp',
+               'openrtx/src/core/diagflash.c']
 
 openrtx_inc = ['openrtx/include', 'platform']
 
@@ -794,10 +795,12 @@ rd55_inc = ['platform/targets/RD-55']
 rd55_def = {'PLATFORM_RD55': '', 'timegm': 'mktime'}
 
 # No HR_C6000 on the RD-55: the DMR engine and the AMBE codec are dead
-# weight, their sources stay out (CONFIG_NO_DMR guards the UI references)
+# weight, their sources stay out (CONFIG_NO_DMR guards the UI references).
+# The QR drawing is never reached on this radio either (gfx_drawQrCode*),
+# so its library is dropped too (graphics.c guards the calls on PLATFORM_RD55).
 openrtx_src_nodmr = []
 foreach f : openrtx_src_nom17
-  if not (f.contains('/DMR/') or f.contains('OpMode_DMR'))
+  if not (f.contains('/DMR/') or f.contains('OpMode_DMR') or f.contains('QRCode'))
     openrtx_src_nodmr += f
   endif
 endforeach

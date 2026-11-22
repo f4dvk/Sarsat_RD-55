@@ -8,6 +8,7 @@
 #include "interfaces/delays.h"
 #include "interfaces/radio.h"
 #include "rtx/OpMode_Decoder.hpp"
+#include "core/afspec.h"
 #include "rtx/decoders.h"
 #include "rtx/rtx.h"
 #include "protocols/DECODERS/declog.h"
@@ -168,6 +169,7 @@ void OpMode_Decoder::disable()
 void OpMode_Decoder::startCapture(uint8_t k)
 {
     stopCapture();
+    afspec_release();   /* the FM spectrum buffers: the decoder needs the RAM */
 
     kind = k;
     dec  = decoder_get(k);

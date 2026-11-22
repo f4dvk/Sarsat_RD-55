@@ -58,6 +58,13 @@ fun MessagesScreen(model: MainViewModel) {
     var to by rememberSaveable { mutableStateOf("") }
     var text by rememberSaveable { mutableStateOf("") }
 
+    // destinataire choisi sur la carte (bouton Message d'une station)
+    val asked by model.prefillTo.collectAsStateWithLifecycle()
+    if (asked.isNotEmpty()) {
+        to = asked.take(9)
+        model.prefillTo.value = ""
+    }
+
     Column(
         Modifier.fillMaxSize().systemBarsPadding().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),

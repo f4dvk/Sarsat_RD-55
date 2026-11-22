@@ -19,6 +19,7 @@
 #include "interfaces/delays.h"
 #include "core/crc.h"
 #include "core/crumbs.h"
+#include "protocols/DECODERS/declog.h"
 
 state_t state;
 pthread_mutex_t state_mutex;
@@ -263,6 +264,39 @@ static void state_autoSave()
     }
 }
 
+/* HISTO to the flash: 5 s after a new frame, then at most one write per
+ * 3 min while frames keep coming (the RD-55 backend stores one EEEP record
+ * per entry in the emulated-EEPROM journal, which wear-levels itself). */
+static void histAutoSave()
+{
+    static uint32_t  histSaved   = 0;
+    static long long histDirtyT  = -1;
+    static long long histWroteT  = -180000;
+
+    uint32_t stamp = declog_histStamp();
+    if(stamp == histSaved)
+    {
+        histDirtyT = -1;
+        return;
+    }
+
+    long long now = getTick();
+    if(histDirtyT < 0) histDirtyT = now;
+    if((now - histDirtyT) < 5000)     return;
+    if((now - histWroteT) < 180000)   return;
+
+    if(declog_histNvmSave() == 0)
+    {
+        histSaved  = stamp;
+        histDirtyT = -1;
+        histWroteT = now;
+    }
+    else
+    {
+        histDirtyT = now + 25000;       /* failed: retry in ~30 s */
+    }
+}
+
 void state_terminate()
 {
     // Never store a brightness of 0 to avoid booting with a black screen
@@ -273,6 +307,7 @@ void state_terminate()
     channel_t ch;
     savedChannel(&ch);
     nvm_writeSettingsAndVfos(&state.settings, &ch, &state.vfo_other);
+    declog_histNvmSave();
     pthread_mutex_destroy(&state_mutex);
 }
 
@@ -322,6 +357,7 @@ void state_task()
     pthread_mutex_unlock(&state_mutex);
 
     state_autoSave();
+    histAutoSave();
 
     ui_pushEvent(EVENT_STATUS, 0);
 }

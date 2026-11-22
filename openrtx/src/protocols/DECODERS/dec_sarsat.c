@@ -15,6 +15,7 @@
 #include "protocols/SARSAT/sarsat_engine.h"
 #include "rtx/sarsat_rx.h"
 #include "rtx/aprsmsg.h"
+#include "rtx/decoders.h"
 
 static pthread_mutex_t  reportMutex = PTHREAD_MUTEX_INITIALIZER;
 static sarsat_report_t  report;
@@ -31,6 +32,33 @@ void sarsat_getReport(sarsat_report_t *out)
 uint32_t sarsat_getSeq(void)
 {
     return report.seq;
+}
+
+/* Frame into the cross-mode history (HISTO): the SARSAT screen keeps its own
+ * report, so the entry is built here from the result lines. Key = hex ID
+ * hash: a beacon repeating every 50 s refreshes its entry. */
+static void histLog(const sarsat_result_t *r, int16_t lvl)
+{
+    uint32_t key = 2166136261u;             /* FNV-1a of the hex ID */
+    for(const char *c = r->hex_id; *c != '\0'; c++)
+        key = (key ^ (uint8_t) *c) * 16777619u;
+    if(key == 0) key = 1;
+
+    declog_entry_t e;
+    declog_init(&e, key);
+    e.rssi = lvl;
+    declog_add(&e, DL_TITLE, "ID %s", r->hex_id);
+    for(int i = 0; (i < r->n_lines) && (e.nlines < DECLOG_LINES); i++)
+    {
+        const char *l = r->lines[i];
+        if(strncmp(l, "ID ", 3) == 0) continue;          /* already line 0 */
+        uint8_t col = DL_TEXT;
+        if((strncmp(l, "Lat", 3) == 0) || (strncmp(l, "Lon", 3) == 0) ||
+           (strncmp(l, "Position", 8) == 0))
+            col = DL_POS;
+        declog_add(&e, col, "%s", l);
+    }
+    declog_histPush(DEC_SARSAT, &e);
 }
 
 static void publish(enum sarsat_event ev)
@@ -68,6 +96,9 @@ static void publish(enum sarsat_event ev)
                            r->info.is_test_message != 0);
     }
     pthread_mutex_unlock(&reportMutex);
+
+    if((ev == SARSAT_EV_DECODED) || (ev == SARSAT_EV_REPEAT))
+        histLog(&engine->result, lvl);      /* into the cross-mode HISTO */
 }
 
 static void stop(void)

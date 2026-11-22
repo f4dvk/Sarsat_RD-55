@@ -1400,10 +1400,13 @@ void ui_drawAbout(void)
     aa_glow(vf, (int16_t) ((W - vw) / 2), (int16_t) (102 - up), amber, th_rgb(90, 56, 0), ver, 0);
     _ui_drawHudLine((int16_t) (107 - up));
 
+    /* Build stamp, bumped by hand on every flash so the About screen tells
+     * which firmware is actually running (verifies the flash took). */
+    #define FW_STAMP "H"
     char line[40];
-    snprintf(line, sizeof(line), "%s  %s", _ui_model(), __DATE__);
-    _ui_drawCentred(AA_TINY, (int16_t) (115 - up), th_text, line);
-    _ui_drawCentred(AA_TINY, (int16_t) (123 - up), th_dim, "OpenRTX + rtl_433");
+    snprintf(line, sizeof(line), "%s  build %s  %s", _ui_model(), FW_STAMP, __TIME__);
+    _ui_drawCentred(AA_TINY, (int16_t) (115 - up), th_rgb(0, 255, 120), line);
+    _ui_drawCentred(AA_TINY, (int16_t) (123 - up), th_dim, __DATE__ " OpenRTX");
 }
 
 /*
@@ -2051,6 +2054,28 @@ void ui_updateFSM(bool *sync_rtx)
     redraw_needed = true;
     if(standby) redraw_needed = false;
 
+    /* Decoder cards, SARSAT and history: redrawing these text-heavy screens
+     * on every status tick (10/s) starves the AIR32 while a decoder also
+     * runs, and the keys wait behind the queued redraws (user 2026-11-22,
+     * reading POCSAG pages: ages ticking, keys lagging seconds). The status
+     * tick redraws them ~3x a second; a key or a new frame draws at once. */
+    if((event.type == EVENT_STATUS) &&
+       ((state.ui_screen == MAIN_DECODER) || (state.ui_screen == MENU_HISTORY) ||
+        (state.ui_screen == MAIN_SARSAT)))
+    {
+        static long long slowDrawT = 0;
+        static uint32_t  slowSeq   = 0;
+        uint32_t  seq  = declog_seq() + sarsat_getSeq();
+        long long nowT = getTick();
+        if((seq == slowSeq) && ((nowT - slowDrawT) < 300))
+            redraw_needed = false;
+        else if(redraw_needed)
+        {
+            slowDrawT = nowT;
+            slowSeq   = seq;
+        }
+    }
+
     // Power-on: the VFO shown comes back on its memory channel when it was
     // left on one (VFO / MR kept per VFO, like the UV-K5 v6)
     if(!mrRestored && (state.ui_screen == MAIN_VFO))
@@ -2177,16 +2202,27 @@ void ui_updateFSM(bool *sync_rtx)
             // Modes launcher (v6 F+7 list)
             case MODES_LAUNCHER:
                 if(msg.keys == 0) break;
+                /* cursor runs over the decoder modes plus a trailing history
+                 * cell (index DEC_COUNT) */
                 if(msg.keys & (KEY_UP | KNOB_LEFT))
-                    ui_state.dec_cursor = (ui_state.dec_cursor == 0) ? DEC_COUNT - 1
+                    ui_state.dec_cursor = (ui_state.dec_cursor == 0) ? DEC_COUNT
                                                                      : ui_state.dec_cursor - 1;
                 else if(msg.keys & (KEY_DOWN | KNOB_RIGHT))
-                    ui_state.dec_cursor = (ui_state.dec_cursor + 1 >= DEC_COUNT) ? 0
-                                                                                 : ui_state.dec_cursor + 1;
+                    ui_state.dec_cursor = (ui_state.dec_cursor >= DEC_COUNT) ? 0
+                                                                             : ui_state.dec_cursor + 1;
                 else if(msg.long_press)
                     break;
                 else if(msg.keys & KEY_ENTER)
-                    _ui_openMode(ui_state.dec_cursor, sync_rtx);
+                {
+                    if(ui_state.dec_cursor >= DEC_COUNT)
+                    {
+                        ui_state.hist_sel    = 0;
+                        ui_state.hist_detail = false;
+                        state.ui_screen      = MENU_HISTORY;
+                    }
+                    else
+                        _ui_openMode(ui_state.dec_cursor, sync_rtx);
+                }
                 else if(input_isNumberPressed(msg) && (input_getPressedNumber(msg) >= 1) &&
                         (input_getPressedNumber(msg) <= DEC_COUNT))
                     _ui_openMode(input_getPressedNumber(msg) - 1, sync_rtx);
@@ -2196,6 +2232,32 @@ void ui_updateFSM(bool *sync_rtx)
                         state.ui_screen = (state.decoder == DEC_SARSAT) ? MAIN_SARSAT : MAIN_DECODER;
                     else
                         state.ui_screen = ui_state.last_main_state;
+                }
+                break;
+            case MENU_HISTORY:
+                if(msg.keys == 0) break;
+                if(ui_state.hist_detail)
+                {
+                    /* in a card: scroll keeps paging the history, EXIT/ENTER
+                     * returns to the list */
+                    if(msg.keys & (KEY_UP | KNOB_LEFT))
+                    { if(ui_state.hist_sel > 0) ui_state.hist_sel--; }
+                    else if(msg.keys & (KEY_DOWN | KNOB_RIGHT))
+                    { if(ui_state.hist_sel + 1 < DECLOG_HIST) ui_state.hist_sel++; }
+                    else if(msg.keys & (KEY_ESC | KEY_ENTER))
+                        ui_state.hist_detail = false;
+                    break;
+                }
+                if(msg.keys & (KEY_UP | KNOB_LEFT))
+                { if(ui_state.hist_sel > 0) ui_state.hist_sel--; }
+                else if(msg.keys & (KEY_DOWN | KNOB_RIGHT))
+                { if(ui_state.hist_sel + 1 < DECLOG_HIST) ui_state.hist_sel++; }
+                else if(msg.keys & KEY_ENTER)
+                    ui_state.hist_detail = true;
+                else if(msg.keys & KEY_ESC)
+                {
+                    ui_state.dec_cursor = DEC_COUNT;     /* back onto the history cell */
+                    state.ui_screen     = MODES_LAUNCHER;
                 }
                 break;
             // Boot name editor (Display -> BootNm)
@@ -3863,6 +3925,9 @@ bool ui_updateGUI()
             break;
         case MAIN_DECODER:
             _ui_drawDecoder(&ui_state);
+            break;
+        case MENU_HISTORY:
+            _ui_drawHistory(&ui_state);
             break;
         case MENU_BOOTNAME:
             v6_drawBootName(&ui_state);

@@ -75,6 +75,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Destinataire demandé par la carte (bouton Message d'une station). */
+    val prefillTo = MutableStateFlow("")
+
     /** Répertoire de l'application : les destinataires déjà utilisés. */
     private val _contacts = MutableStateFlow(
         prefs.getString("contacts", "")!!.split(',').filter { it.isNotBlank() })
@@ -109,6 +112,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var jpeg: ByteArray? = null
     private var renderJob: Job? = null
     private var sendJob: Job? = null
+    private var activeTransfer: fr.f4dvk.rd55sstv.link.Transfer? = null
 
     fun open(uri: Uri) {
         viewModelScope.launch {
@@ -182,32 +186,47 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val data = jpeg ?: return
         if (_state.value.step.busy) return
         sendJob = viewModelScope.launch {
-            // le transfert veut la liaison pour lui : les messages reprennent après
-            messages.pause()
-            val link = BleTransport(getApplication())
+            // liaison messages déjà établie : la photo l'emprunte telle quelle
+            // (même connexion, MTU négocié) ; sinon, connexion dédiée
+            val borrowed = messages.borrowForTransfer()
+            val link = borrowed ?: BleTransport(getApplication())
             try {
-                if (!link.bluetoothOn) throw TransferException("Le Bluetooth du téléphone est éteint.")
-                _state.update { it.copy(step = Step.Searching) }
-                if (link.locationNeeded)
-                    throw TransferException("Activez la position du téléphone : sur cette version d'Android, la recherche Bluetooth ne voit rien sans elle.")
-                val device = link.find() ?: throw TransferException(when {
-                    link.scanError != 0 ->
-                        "La recherche Bluetooth a échoué (code ${link.scanError}). Coupez puis rallumez le Bluetooth du téléphone."
-                    link.seen == 0 ->
-                        "Le téléphone ne voit aucun appareil Bluetooth : vérifiez l'autorisation « Appareils à proximité » de l'application."
-                    else ->
-                        "Poste introuvable (${link.seen} autres appareils vus). Sur le poste : Service → BT → ON. Fermez aussi toute autre application connectée au poste."
-                })
-                _state.update { it.copy(step = Step.Connecting) }
-                link.connect(device)
+                if (borrowed == null) {
+                    messages.pause()
+                    if (!link.bluetoothOn) throw TransferException("Le Bluetooth du téléphone est éteint.")
+                    _state.update { it.copy(step = Step.Searching) }
+                    if (link.locationNeeded)
+                        throw TransferException("Activez la position du téléphone : sur cette version d'Android, la recherche Bluetooth ne voit rien sans elle.")
+                    val device = link.find() ?: throw TransferException(when {
+                        link.scanError != 0 ->
+                            "La recherche Bluetooth a échoué (code ${link.scanError}). Coupez puis rallumez le Bluetooth du téléphone."
+                        link.seen == 0 ->
+                            "Le téléphone ne voit aucun appareil Bluetooth : vérifiez l'autorisation « Appareils à proximité » de l'application."
+                        else ->
+                            "Poste introuvable (${link.seen} autres appareils vus). Sur le poste : Service → BT → ON. Fermez aussi toute autre application connectée au poste."
+                    })
+                    _state.update { it.copy(step = Step.Connecting) }
+                    link.connect(device)
+                } else {
+                    link.boost()      // intervalle court redemandé au téléphone
+                    _state.update { it.copy(step = Step.Connecting) }
+                }
                 val transfer = Transfer(link)
+                activeTransfer = transfer
                 val info = transfer.hello()
                 _state.update { it.copy(step = Step.Sending(0, data.size)) }
                 val t0 = System.nanoTime()
-                transfer.send(data, Proto.FORMAT_JPEG, info) { done ->
-                    val live = (done / ((System.nanoTime() - t0) / 1e9).coerceAtLeast(0.5)).toInt()
-                    _state.update { it.copy(step = Step.Sending(done, data.size, live)) }
+                // le téléphone relâche l'intervalle de connexion court : on le
+                // redemande tout au long du transfert, sinon le débit s'effondre
+                val booster = launch {
+                    while (true) { (link as? BleTransport)?.boost(); kotlinx.coroutines.delay(1_500) }
                 }
+                try {
+                    transfer.send(data, Proto.FORMAT_JPEG, info) { done ->
+                        val live = (done / ((System.nanoTime() - t0) / 1e9).coerceAtLeast(0.5)).toInt()
+                        _state.update { it.copy(step = Step.Sending(done, data.size, live)) }
+                    }
+                } finally { booster.cancel() }
                 val secs = (System.nanoTime() - t0) / 1e9
                 val rate = (data.size / secs).toInt().coerceAtLeast(100)
                 prefs.edit().putInt("rate", rate).apply()
@@ -217,6 +236,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             (data.size + 512) / 1024, secs, rate)))
                 }
             } catch (e: CancellationException) {
+                // prévenir le poste : sans ABORT il reste en « transfert actif »
+                // et cesse de pousser les stations vers la carte
+                runCatching { withContext(kotlinx.coroutines.NonCancellable) { activeTransfer?.abort() } }
                 _state.update { it.copy(step = Step.Failed("Envoi annulé. L'ancienne image du poste est perdue : renvoyez une photo, ou remettez le logo (Image).")) }
                 throw e
             } catch (e: TransferException) {
@@ -224,8 +246,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 _state.update { it.copy(step = Step.Failed("Échec de l'envoi : ${e.javaClass.simpleName}.")) }
             } finally {
-                link.close()
-                messages.resume()
+                activeTransfer = null
+                if (borrowed != null) messages.endBorrow()
+                else {
+                    link.close()
+                    messages.resume()
+                }
             }
         }
     }

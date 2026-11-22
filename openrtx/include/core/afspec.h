@@ -24,6 +24,10 @@ void afspec_feed(const int16_t *s, size_t n, uint32_t rate);
 /* rtx thread: capture stopped (TX, spectrum off) */
 void afspec_reset(void);
 
+/* Give the heap back (snap + FFT buffers, ~6 KB): called when a decoder mode
+ * starts; the buffers come back on the next FM block with the spectrum on. */
+void afspec_release(void);
+
 /* UI: bar levels and peak marks, 0..255 (-60..-6 dBFS); false when no audio
  * arrived for 0.5 s. hzPerBar: width of one bar. */
 bool afspec_get(uint8_t *bars, uint8_t *peaks, uint16_t *hzPerBar);

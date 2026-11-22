@@ -88,6 +88,11 @@ static struct
     volatile bool pending;
 } rxSlot;
 
+bool aprsmsg_peekRx(void)
+{
+    return rxSlot.pending;
+}
+
 bool aprsmsg_takeRx(char *src, char *no, char *text)
 {
     if(!rxSlot.pending) return false;
@@ -95,6 +100,63 @@ bool aprsmsg_takeRx(char *src, char *no, char *text)
     memcpy(no, rxSlot.no, sizeof(rxSlot.no));
     memcpy(text, rxSlot.text, sizeof(rxSlot.text));
     rxSlot.pending = false;
+    return true;
+}
+
+/* Every station frame heard, in a plain FIFO ring drained to the phone. A
+ * single-producer (rtx/decoder thread) / single-consumer (bt task) ring is
+ * race-free, unlike the keyed table with dirty flags it replaces: that table,
+ * scanned and flagged from both threads without a lock, lost most stations
+ * while the traffic FIFO beside it kept working (user, 2026-11-21). Every
+ * frame goes through (repeats included); the phone keys stations by callsign
+ * and keeps the latest, so the list shows one entry per station -- positions,
+ * telemetry and status alike. Oldest dropped when full. */
+#define STN_RING 14            /* deeper: each station's geometry is sent 3x    */
+static aprsmsg_stn_t    stnRing[STN_RING];
+static volatile uint8_t stnIn = 0, stnOut = 0;
+
+/* APRS traffic feed (chronological), drained to the phone */
+#define TRAF_RING 8
+#define TRAF_LEN  64            /* a line holds "src KIND <Mic-E status> text" */
+static char trafRing[TRAF_RING][TRAF_LEN];
+static volatile uint8_t trafIn = 0, trafOut = 0;
+
+void aprsmsg_noteTraffic(const char *line)
+{
+    uint8_t next = (uint8_t) ((trafIn + 1) % TRAF_RING);
+    if(next == trafOut) trafOut = (uint8_t) ((trafOut + 1) % TRAF_RING); /* drop oldest */
+    strncpy(trafRing[trafIn], line, TRAF_LEN - 1);
+    trafRing[trafIn][TRAF_LEN - 1] = '\0';
+    trafIn = next;
+}
+
+bool aprsmsg_takeTraffic(char *out, int cap)
+{
+    if(trafOut == trafIn) return false;
+    strncpy(out, trafRing[trafOut], (size_t) (cap - 1));
+    out[cap - 1] = '\0';
+    trafOut = (uint8_t) ((trafOut + 1) % TRAF_RING);
+    return true;
+}
+
+void aprsmsg_noteStation(const aprsmsg_stn_t *stn)
+{
+    uint8_t next = (uint8_t) ((stnIn + 1) % STN_RING);
+    if(next == stnOut) stnOut = (uint8_t) ((stnOut + 1) % STN_RING);  /* drop oldest */
+    stnRing[stnIn] = *stn;
+    stnIn = next;
+}
+
+bool aprsmsg_peekStation(void)
+{
+    return stnIn != stnOut;
+}
+
+bool aprsmsg_takeStation(aprsmsg_stn_t *out)
+{
+    if(stnIn == stnOut) return false;
+    *out = stnRing[stnOut];
+    stnOut = (uint8_t) ((stnOut + 1) % STN_RING);
     return true;
 }
 

@@ -26,7 +26,9 @@
 #pragma GCC optimize("O2")
 #endif
 
-#include "qrcode.h"
+#ifndef PLATFORM_RD55
+#include "qrcode.h"   /* QR drawing is unused on the RD-55: dropped to save flash */
+#endif
 
 #include "fonts/adafruit/gfxfont.h"
 #include "fonts/adafruit/TomThumb.h"
@@ -1245,6 +1247,7 @@ void gfx_plotData(point_t start, uint16_t width, uint16_t height,
     }
 }
 
+#ifndef PLATFORM_RD55
 void gfx_drawQrCodeString(color_t color, color_t background_color,
                           const char *data)
 {
@@ -1299,3 +1302,4 @@ void gfx_drawQrCodeBytes(color_t color, color_t background_color, uint8_t *data,
         }
     }
 }
+#endif /* !PLATFORM_RD55 */

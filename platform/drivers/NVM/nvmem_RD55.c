@@ -53,6 +53,7 @@
 #include "drivers/GPIO/gpio_air32f103.h"
 #include "drivers/NVM/W25Qx.h"
 #include "drivers/NVM/eeep.h"
+#include "protocols/DECODERS/declog.h"
 #include "rtx/aprsmsg.h"
 #include "hwconfig.h"
 #include "nvmem_RD55.h"
@@ -95,6 +96,8 @@ _Static_assert(RD55_IMG_SIZE == (IMG_MARK - IMG_START), "RD55_IMG_SIZE");
 #define REC_APRSTEXT 0x0005      /* text of the APRS beacon, RD55_APRS_TEXT_LEN + 1 bytes */
 #define REC_MSGTO    0x0006      /* recipient of the APRS reports, APRSMSG_TO_LEN + 1 bytes */
 #define REC_MSGDIR   0x0007      /* callsign directory, APRSMSG_DIR_N x (APRSMSG_TO_LEN + 1) */
+#define REC_HIST0    0x0008      /* cross-mode history item i (HISTO), REC_HIST0 + i */
+#define REC_HISTN    (REC_HIST0 + DECLOG_HIST)   /* { count, item size } */
 
 /* Sizes of the stored structures: records of another firmware version with a
  * different layout are ignored instead of being read into the wrong fields */
@@ -118,6 +121,11 @@ static const struct spiConfig spiFlashCfg =
     .clk       = { FLASH_CLK },
     .mosi      = { FLASH_SDO },     /* PB5, MCU to flash */
     .miso      = { FLASH_SDI },     /* PB4, flash to MCU */
+    /* 1 us half-period (~500 kHz). Reverted from 0 (full GPIO speed) after a
+     * boot loop on air (user, 2026-11-21): with no delay the bit-bang clocked
+     * the flash too fast, corrupting the codeplug reads the boot depends on.
+     * The GPIO slew on this board does not hold a clean edge at the few-MHz
+     * rate clkPeriod=0 produced -- keep the 1 us delay. */
     .clkPeriod = SCK_PERIOD_FROM_FREQ(1000000),
     .flags     = 0
 };
@@ -352,6 +360,51 @@ void nvm_init()
     msgToLoad();
     msgDirLoad();
     traceState(present, usable);
+}
+
+/* Cross-mode history (HISTO) across power cycles: one EEEP record per item
+ * (~240 B each, the journal wear-levels itself), a small header record with
+ * the count and the item size (a firmware with another layout skips them).
+ * One static buffer: the state-task stack is small, and the heap is tight. */
+_Static_assert(sizeof(declog_histItem_t) < 255, "histItem does not fit an EEEP record");
+
+struct histHdr { uint8_t n; uint8_t size; };
+static declog_histItem_t histItemBuf;
+
+void declog_histNvmLoad(void)
+{
+    if(!storageOk) return;
+
+    struct histHdr h;
+    if(nvm_read(1, 0, REC_HISTN, &h, sizeof(h)) < 0) return;
+    if((h.n > DECLOG_HIST) || (h.size != (uint8_t) sizeof(declog_histItem_t)))
+        return;
+
+    for(uint8_t i = 0; i < h.n; i++)
+    {
+        if(nvm_read(1, 0, REC_HIST0 + i, &histItemBuf, sizeof(histItemBuf)) < 0)
+            return;
+        declog_histLoadItem(histItemBuf.kind, &histItemBuf.e);
+    }
+}
+
+int declog_histNvmSave(void)
+{
+    if(!storageOk) return -1;
+
+    uint8_t n = declog_histCount();
+    if(n > DECLOG_HIST) n = DECLOG_HIST;
+    for(uint8_t i = 0; i < n; i++)
+    {
+        if(!declog_histAt(i, &histItemBuf)) { n = i; break; }
+        if(nvm_write(1, 0, REC_HIST0 + i, &histItemBuf, sizeof(histItemBuf)) < 0)
+            return -1;
+    }
+
+    /* header last: it validates the items already in place */
+    struct histHdr h = { n, (uint8_t) sizeof(declog_histItem_t) };
+    if(nvm_write(1, 0, REC_HISTN, &h, sizeof(h)) < 0) return -1;
+    return 0;
 }
 
 bool rd55_nvmReady(void)

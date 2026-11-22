@@ -10,6 +10,8 @@
 #include <math.h>
 #include <string.h>
 #include "core/afspec.h"
+#include <stdlib.h>
+#include <pthread.h>
 #include "hwconfig.h"
 #include "interfaces/delays.h"
 
@@ -19,7 +21,8 @@
 
 #define N       512
 #define BPB     3         /* FFT bins per bar */
-#define TOP_DB  (-6.0f)
+#define TOP_DB  (-9.0f)   /* 3 dB of display headroom: the loudest FM
+                            * frequencies no longer touch the top bar */
 #define SPAN_DB 54.0f
 
 /*
@@ -101,7 +104,12 @@ static void fft(fft_t *re, fft_t *im)
 /* rtx thread: only keeps the last N samples and publishes a copy; the FFT
  * runs in afspec_get(), in the UI thread, so that the spectrum never delays
  * the audio blocks that the APRS decoder of the same loop needs in time. */
-static int16_t           snap[2][N];
+/* FM only: the N-sized buffers (snap here, re / im in compute(): ~6 KB) live
+ * on the heap while the spectrum runs and are given back when a decoder mode
+ * starts (afspec_release): POCSAG + FLEX then have the RAM they need. */
+static int16_t           (*snap)[N] = NULL;        /* [2][N] */
+static fft_t             *reB = NULL, *imB = NULL;
+static pthread_mutex_t   afMtx = PTHREAD_MUTEX_INITIALIZER;
 static volatile uint8_t  pub = 0;
 static volatile uint32_t snapSeq = 0;
 static uint32_t          usedSeq = 0;
@@ -109,6 +117,14 @@ static volatile uint32_t snapRate = 13200;
 
 void afspec_feed(const int16_t *s, size_t n, uint32_t rate)
 {
+    if(snap == NULL)
+    {
+        /* first block since boot or since a decoder mode had the RAM */
+        int16_t (*sn)[N] = (int16_t (*)[N]) malloc(2 * sizeof(*sn));
+        if(sn == NULL) return;              /* heap busy: no spectrum */
+        memset(sn, 0, 2 * sizeof(*sn));
+        snap = sn;
+    }
     lastFeed = getTick();
     /* the last N samples go to the buffer that is not published, built from
      * the published one: no separate history */
@@ -133,7 +149,18 @@ static void compute(void)
     /* read in place: the feeder only writes the other buffer, and needs two
      * blocks (60 ms) to come back to this one */
     const int16_t *p = snap[pub];
-    static fft_t re[N], im[N];
+    if(reB == NULL)
+    {
+        reB = (fft_t *) malloc(N * sizeof(fft_t));
+        imB = (fft_t *) malloc(N * sizeof(fft_t));
+        if((reB == NULL) || (imB == NULL))
+        {
+            free(reB); free(imB);
+            reB = NULL; imB = NULL;
+            return;                         /* heap busy: bars stay as they are */
+        }
+    }
+    fft_t *re = reB, *im = imB;
     #ifdef CONFIG_AFSPEC_FIXED
     int32_t mean = 0;
     for(int i = 0; i < N; i++) mean += p[i];
@@ -168,7 +195,7 @@ static void compute(void)
         uint64_t pw = 0;
         for(int k = 1 + BPB * b; k <= BPB * (b + 1); k++)
             pw += (uint64_t) ((int64_t) re[k] * re[k]) + (uint64_t) ((int64_t) im[k] * im[k]);
-        int32_t v = (pw == 0) ? 0 : ((((log2q8(pw) - 36 * 256) * 3639) >> 16) + 283);
+        int32_t v = (pw == 0) ? 0 : ((((log2q8(pw) - 36 * 256) * 3639) >> 16) + 269);
         uint8_t lv = (v <= 0) ? 0 : (v >= 255) ? 255 : (uint8_t) v;
         #else
         float pw = 0.0f;
@@ -192,18 +219,33 @@ void afspec_reset(void)
 {
     memset(bars, 0, sizeof(bars));
     memset(peaks, 0, sizeof(peaks));
-    memset(snap, 0, sizeof(snap));
+    if(snap != NULL) memset(snap, 0, 2 * sizeof(*snap));
     lastFeed = 0;
+}
+
+void afspec_release(void)
+{
+    pthread_mutex_lock(&afMtx);
+    free(snap); snap = NULL;
+    free(reB);  reB  = NULL;
+    free(imB);  imB  = NULL;
+    memset(bars, 0, sizeof(bars));
+    memset(peaks, 0, sizeof(peaks));
+    lastFeed = 0;
+    pthread_mutex_unlock(&afMtx);
 }
 
 bool afspec_get(uint8_t *b, uint8_t *p, uint16_t *hzPerBar)
 {
-    bool live = (lastFeed != 0) && ((getTick() - lastFeed) < 500);
+    pthread_mutex_lock(&afMtx);
+    bool live = (snap != NULL) && (lastFeed != 0) &&
+                ((getTick() - lastFeed) < 500);
     if(live && (snapSeq != usedSeq))
     {
         usedSeq = snapSeq;
         compute();
     }
+    pthread_mutex_unlock(&afMtx);
     if(!live)
     {
         memset(b, 0, AFSPEC_BARS);

@@ -39,6 +39,11 @@ class BleTransport(private val context: Context) : Transport {
 
     override val incoming = Channel<ByteArray>(Channel.UNLIMITED)
 
+    /** Redemande l'intervalle de connexion court (les téléphones le relâchent). */
+    fun boost() {
+        runCatching { gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
+    }
+
     private var gatt: BluetoothGatt? = null
     private var char: BluetoothGattCharacteristic? = null
     private var chunk = 20

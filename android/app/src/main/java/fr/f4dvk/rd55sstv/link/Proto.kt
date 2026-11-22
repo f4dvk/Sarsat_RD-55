@@ -25,6 +25,13 @@ object Proto {
     const val RPTSEND = 0x12
     const val SARSEND = 0x13
     const val MSGRX = 0x14
+    const val STNRX = 0x15
+    // L'appli interroge le poste (POLL) ; le poste répond avec le prochain
+    // élément (état, station, message) ou un POLL vide. Les réponses sont
+    // livrées de façon fiable, contrairement aux notifications spontanées que
+    // le module jette au repos.
+    const val POLL = 0x16
+    const val TRAFFIC = 0x17   // une ligne de trafic APRS décodé (chronologique)
 
     const val FORMAT_LOGO = 0
     const val FORMAT_JPEG = 1
@@ -127,7 +134,7 @@ class ReplyParser {
             if ((buf[i].toInt() and 0xFF) != Proto.SOF) { i++; continue }
             if (buf.size - i < 4) break
             val n = buf[i + 3].toInt() and 0xFF
-            if (n > 96) { i++; continue }               // au plus un MSGRX complet
+            if (n > 104) { i++; continue }              // STNRX 61, MSGRX ≤ 85
             if (buf.size - i < n + 6) break
             val crc = Proto.crc16(buf, i + 1, i + 4 + n)
             val got = ((buf[i + 4 + n].toInt() and 0xFF) shl 8) or (buf[i + 5 + n].toInt() and 0xFF)

@@ -42,6 +42,9 @@ const modeDef_t *_ui_modeDef(uint8_t kind)
     return &modeDefs[(kind < DEC_COUNT) ? kind : 0];
 }
 
+/* launcher cells: the decoder modes plus a trailing "history" cell */
+#define LAUNCH_N   (DEC_COUNT + 1)
+
 /* one snapshot of the results, refreshed at each redraw */
 static declog_t snap;
 
@@ -77,6 +80,13 @@ static void fmtAge(uint32_t ms, char *buf, size_t len)
     else              snprintf(buf, len, "%luh", (unsigned long) (s / 3600));
 }
 
+/* age of a history item; restored from flash (tick 0): age unknown */
+static void histAge(const declog_histItem_t *it, char *buf, size_t len)
+{
+    if(it->e.tick == 0) snprintf(buf, len, "mem");
+    else                fmtAge((uint32_t) getTick() - it->e.tick, buf, len);
+}
+
 /* ------------------------------------------------------------------------
  * Launcher
  * --------------------------------------------------------------------- */
@@ -90,16 +100,27 @@ void _ui_drawLauncher(ui_state_t *ui)
                                                    icon_sonde_b, icon_sstv_b, icon_ism_b,
                                                    icon_radio_b };
     gfx_clearScreen();
-    th_setColor(th_modeColor(ui->dec_cursor));
+    bool onHist = (ui->dec_cursor >= DEC_COUNT);
+    th_setColor(onHist ? th_rgb(120, 180, 255) : th_modeColor(ui->dec_cursor));
     th_statusBar("MODES", false);
-    /* six cells per page */
+    /* six cells per page; a last cell (index DEC_COUNT) is the history */
     uint8_t page  = (uint8_t) (ui->dec_cursor / 6);
-    uint8_t pages = (uint8_t) ((DEC_COUNT + 5) / 6);
-    for(uint8_t k = (uint8_t) (page * 6); (k < DEC_COUNT) && (k < page * 6 + 6); k++)
-        th_iconCellC((uint8_t) (k - page * 6), k == ui->dec_cursor, ia[k], ib[k], modeDefs[k].name,
-                     th_modeColor(k));
+    uint8_t pages = (uint8_t) ((LAUNCH_N + 5) / 6);
+    for(uint8_t k = (uint8_t) (page * 6); (k < LAUNCH_N) && (k < page * 6 + 6); k++)
+    {
+        bool isHist = (k == DEC_COUNT);
+        th_iconCellC((uint8_t) (k - page * 6), k == ui->dec_cursor,
+                     isHist ? icon_chlist_a : ia[k], isHist ? icon_chlist_b : ib[k],
+                     isHist ? "HISTO" : modeDefs[k].name,
+                     isHist ? th_rgb(120, 180, 255) : th_modeColor(k));
+    }
     th_pageDots(page, pages);
 
+    if(onHist)
+    {
+        th_hint("dernieres trames", "10");
+        return;
+    }
     const modeDef_t *m = &modeDefs[ui->dec_cursor];
     char f[16];
     if(m->def) fmtFreq(m->def, f, sizeof(f));
@@ -307,12 +328,12 @@ static void drawLine(int16_t x, int16_t y, uint8_t color, const char *text)
     }
 }
 
-static void drawCard(ui_state_t *ui, const declog_entry_t *e, int16_t y, int16_t maxH,
-                     bool flash, int16_t *used)
+static void drawCard(ui_state_t *ui, const declog_entry_t *e, uint8_t kind, int16_t y,
+                     int16_t maxH, bool flash, int16_t *used)
 {
     int nl = e->nlines;
     /* APRS: station symbol at the top left, title and first line beside it */
-    bool icon = (snap.kind == DEC_APRS);
+    bool icon = (kind == DEC_APRS);
     /* title band (14 rows), 2 rows of air under its underline, the lines */
     int16_t h = 14 + (nl > 1 ? (nl - 1) * 10 : 0) + 5;
     if(icon && (h < 27)) h = 27;
@@ -345,7 +366,7 @@ static void drawList(ui_state_t *ui, bool flash)
     uint8_t sel = ui->dec_scroll;
 
     int16_t used = 0;
-    drawCard(ui, &snap.e[sel], BODY_Y, BODY_BOT - BODY_Y, flash && (sel == 0), &used);
+    drawCard(ui, &snap.e[sel], snap.kind, BODY_Y, BODY_BOT - BODY_Y, flash && (sel == 0), &used);
 
     /* the other entries, one line each */
     int16_t y = BODY_Y + used + 2;
@@ -367,13 +388,14 @@ static void drawList(ui_state_t *ui, bool flash)
                (snap.kind == DEC_MARINE) ? "*chan MENU 5" : "MENU 5:lvl");
 }
 
-static void drawDetail(ui_state_t *ui)
+/* Full-screen card for one entry, reused by the live detail view and by the
+ * cross-mode history. footL/footR are the two hint-bar texts. */
+static void drawEntryDetail(const declog_entry_t *e, uint8_t kind,
+                            const char *footL, const char *footR)
 {
-    uint8_t sel = (ui->dec_scroll < snap.n) ? ui->dec_scroll : 0;
-    const declog_entry_t *e = &snap.e[sel];
     int16_t y = TH_STATUS_H + 2;
     th_panel_(2, y, SCREEN_W - 4, BODY_BOT - y, th_panel, th_edge, true);
-    bool icon = (snap.kind == DEC_APRS);
+    bool icon = (kind == DEC_APRS);
     if(icon) ui_aprsIcon(6, (int16_t) (y + 3), e, NULL);
     int16_t tx = icon ? 30 : 7;
     if(e->nlines > 0)
@@ -415,13 +437,21 @@ static void drawDetail(ui_state_t *ui)
         th_compass(cx, cy, 16, e->brg, e->dist_m, th_color());
     }
 
+    th_hint(footL, footR);
+}
+
+static void drawDetail(ui_state_t *ui)
+{
+    uint8_t sel = (ui->dec_scroll < snap.n) ? ui->dec_scroll : 0;
+    const declog_entry_t *e = &snap.e[sel];
+
     char l[36], age[8];
     fmtAge((uint32_t) getTick() - e->tick, age, sizeof(age));
     if(e->rssi != 0)
         snprintf(l, sizeof(l), "%ddBm x%u %s", (int) e->rssi, e->count, age);
     else
         snprintf(l, sizeof(l), "#%lu  %s  x%u", (unsigned long) e->seq, age, e->count);
-    th_hint(l, "EXIT");
+    drawEntryDetail(e, snap.kind, l, "EXIT");
 }
 
 static void drawLevel(void)
@@ -601,6 +631,69 @@ static void drawIsmScan(ui_state_t *ui, const ismscan_t *sc)
         th_textR(SCREEN_W - 4, y, FONT_SIZE_6PT, magenta, s);
     }
     th_hint("*:stop, keep last", "MENU 5");
+}
+
+/* ------------------------------------------------------------------------
+ * Cross-mode history (the last frames, every decoder mixed)
+ * --------------------------------------------------------------------- */
+
+void _ui_drawHistory(ui_state_t *ui)
+{
+    uint8_t n = declog_histCount();
+
+    gfx_clearScreen();
+    th_setColor(th_rgb(120, 180, 255));
+    th_statusBar("HISTORIQUE", false);
+
+    if(n == 0)
+    {
+        th_textC(SCREEN_W / 2, SCREEN_H / 2, FONT_SIZE_8PT, th_dim, "aucune trame");
+        th_hint("", "EXIT");
+        return;
+    }
+    if(ui->hist_sel >= n) ui->hist_sel = (uint8_t) (n - 1);
+
+    declog_histItem_t it;        /* one entry at a time: no full-list snapshot */
+
+    /* full card of the selected frame */
+    if(ui->hist_detail)
+    {
+        if(!declog_histAt(ui->hist_sel, &it)) return;
+        char l[40], age[8];
+        histAge(&it, age, sizeof(age));
+        const char *mn = _ui_modeDef(it.kind)->name;
+        if(it.e.rssi != 0)
+            snprintf(l, sizeof(l), "%s %ddBm %s x%u", mn, (int) it.e.rssi, age, it.e.count);
+        else
+            snprintf(l, sizeof(l), "%s  %s  x%u", mn, age, it.e.count);
+        drawEntryDetail(&it.e, it.kind, l, "EXIT");
+        return;
+    }
+
+    /* list: mode tag (its colour) + the title line, the selection on a band */
+    int16_t y = BODY_Y + 6;
+    for(uint8_t i = 0; (i < n) && (y + 11 <= BODY_BOT); i++)
+    {
+        if(!declog_histAt(i, &it)) break;
+        bool sel = (i == ui->hist_sel);
+        if(sel)
+        {
+            point_t r = {2, (int16_t) (y - 9)};
+            gfx_drawRect(r, SCREEN_W - 4, 12, th_mix(th_panel, th_color(), 140), true);
+        }
+        color_t mc = (it.kind == DEC_APRS) ? th_rgb(40, 200, 90) : th_modeColor(it.kind);
+        th_textL(5, y, FONT_SIZE_6PT, mc, _ui_modeDef(it.kind)->name);
+        th_textL(52, y, FONT_SIZE_6PT, sel ? th_text : th_dim, it.e.line[0]);
+        y = (int16_t) (y + 12);
+    }
+
+    char foot[28], age[8];
+    if(declog_histAt(ui->hist_sel, &it))
+    {
+        histAge(&it, age, sizeof(age));
+        snprintf(foot, sizeof(foot), "%u/%u  %s", ui->hist_sel + 1, n, age);
+        th_hint(foot, "ENTER:voir");
+    }
 }
 
 void _ui_drawDecoder(ui_state_t *ui)

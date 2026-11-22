@@ -13,6 +13,99 @@
 static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
 static declog_t        log_;
 
+/* Cross-mode history: kept across declog_begin()/declog_end(), so it survives
+ * mode changes. Newest first; a repeat of a stored (kind,key) is refreshed in
+ * place and moved to the top. */
+static declog_histItem_t hist_[DECLOG_HIST];
+static uint8_t           histN_;
+static uint32_t          histStamp_;
+
+static void histPush(uint8_t kind, const declog_entry_t *e)
+{
+    int slot = -1;
+    if(e->key != 0)
+        for(int i = 0; i < histN_; i++)
+            if((hist_[i].kind == kind) && (hist_[i].e.key == e->key)) { slot = i; break; }
+
+    if(slot >= 0)
+    {
+        memmove(&hist_[1], &hist_[0], (size_t) slot * sizeof(hist_[0]));
+    }
+    else
+    {
+        int keep = (histN_ < DECLOG_HIST) ? histN_ : DECLOG_HIST - 1;
+        memmove(&hist_[1], &hist_[0], (size_t) keep * sizeof(hist_[0]));
+        if(histN_ < DECLOG_HIST) histN_++;
+    }
+    hist_[0].kind = kind;
+    hist_[0].e    = *e;
+    histStamp_++;
+}
+
+void declog_histPush(uint8_t kind, const declog_entry_t *e)
+{
+    pthread_mutex_lock(&mtx);
+    declog_entry_t tmp = *e;
+    tmp.tick  = (uint32_t) getTick();
+    tmp.count = 1;
+    if(e->key != 0)
+        for(int i = 0; i < histN_; i++)
+            if((hist_[i].kind == kind) && (hist_[i].e.key == e->key))
+            {
+                tmp.count = (uint16_t) (hist_[i].e.count + 1);
+                break;
+            }
+    histPush(kind, &tmp);
+    pthread_mutex_unlock(&mtx);
+}
+
+uint32_t declog_histStamp(void)
+{
+    pthread_mutex_lock(&mtx);
+    uint32_t s = histStamp_;
+    pthread_mutex_unlock(&mtx);
+    return s;
+}
+
+void declog_histLoadItem(uint8_t kind, const declog_entry_t *e)
+{
+    pthread_mutex_lock(&mtx);
+    if(histN_ < DECLOG_HIST)
+    {
+        hist_[histN_].kind   = kind;
+        hist_[histN_].e      = *e;
+        hist_[histN_].e.tick = 0;   /* stored frame: age unknown after boot */
+        histN_++;
+    }
+    pthread_mutex_unlock(&mtx);
+}
+
+__attribute__((weak)) void declog_histNvmLoad(void)
+{
+}
+
+__attribute__((weak)) int declog_histNvmSave(void)
+{
+    return 0;
+}
+
+uint8_t declog_histCount(void)
+{
+    pthread_mutex_lock(&mtx);
+    uint8_t n = histN_;
+    pthread_mutex_unlock(&mtx);
+    return n;
+}
+
+bool declog_histAt(uint8_t i, declog_histItem_t *out)
+{
+    pthread_mutex_lock(&mtx);
+    bool ok = (i < histN_);
+    if(ok) *out = hist_[i];
+    pthread_mutex_unlock(&mtx);
+    return ok;
+}
+
 __attribute__((weak)) bool declog_herePos(int32_t *lat_e5, int32_t *lon_e5)
 {
     (void) lat_e5; (void) lon_e5;
@@ -94,6 +187,10 @@ void declog_push(const declog_entry_t *e)
     log_.e[0].count = count;
     log_.e[0].rssi  = lvl;
     log_.total++;
+
+    /* same frame into the persistent cross-mode history (kept across mode
+     * changes), tagged with the decoder it came from */
+    histPush(log_.kind, &log_.e[0]);
     pthread_mutex_unlock(&mtx);
 }
 

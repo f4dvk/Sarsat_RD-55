@@ -47,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
@@ -89,6 +90,10 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@Composable
+private fun TabLabel(t: String) = Text(t, fontSize = 13.sp, maxLines = 1,
+    softWrap = false, overflow = androidx.compose.ui.text.style.TextOverflow.Visible)
+
 /** Les trois volets : la photo SSTV, les messages APRS, les reports ADRASEC. */
 @Composable
 private fun Tabs(model: MainViewModel) {
@@ -111,10 +116,10 @@ private fun Tabs(model: MainViewModel) {
         pending = null
     }
 
-    // la barre d'onglets sous la barre d'etat (heure, camera), pas derriere
+    // contenu entre la barre d'etat et les touches de navigation Android
     val linkUi by model.messages.state.collectAsStateWithLifecycle()
     val context = androidx.compose.ui.platform.LocalContext.current
-    Column(Modifier.fillMaxSize().statusBarsPadding()) {
+    Column(Modifier.fillMaxSize().systemBarsPadding()) {
         // bandeau : titre + bouton de connexion, hors des onglets
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically) {
@@ -150,19 +155,38 @@ private fun Tabs(model: MainViewModel) {
                 }, fontWeight = FontWeight.Bold)
             }
         }
-        androidx.compose.material3.TabRow(selectedTabIndex = tab, containerColor = Navy) {
+        androidx.compose.material3.ScrollableTabRow(selectedTabIndex = tab,
+            containerColor = Navy, edgePadding = 0.dp) {
             androidx.compose.material3.Tab(selected = tab == 0, onClick = { tab = 0 },
-                text = { Text("Photo SSTV") })
+                text = { TabLabel("Photo") })
             androidx.compose.material3.Tab(selected = tab == 1, onClick = { tab = 1 },
-                text = { Text("Messages") })
+                text = { TabLabel("Messages") })
             androidx.compose.material3.Tab(selected = tab == 2, onClick = { tab = 2 },
-                text = { Text("ADRASEC") })
+                text = { TabLabel("ADRASEC") })
+            androidx.compose.material3.Tab(selected = tab == 3, onClick = { tab = 3 },
+                text = { TabLabel("Carte") })
+            androidx.compose.material3.Tab(selected = tab == 4, onClick = { tab = 4 },
+                text = { TabLabel("Stations") })
+            androidx.compose.material3.Tab(selected = tab == 5, onClick = { tab = 5 },
+                text = { TabLabel("Trafic") })
+            androidx.compose.material3.Tab(selected = tab == 6, onClick = { tab = 6 },
+                text = { TabLabel("Journal") })
         }
-        Box(Modifier.weight(1f)) {
+        // clipToBounds : la carte (vue Android) ne doit jamais peindre
+        // par-dessus les onglets
+        Box(Modifier.weight(1f).clipToBounds()) {
+            val toMessage: (String) -> Unit = { call ->
+                model.prefillTo.value = call
+                tab = 1
+            }
             when (tab) {
                 0 -> Screen(model)
                 1 -> MessagesScreen(model)
-                else -> AdrasecScreen(model)
+                2 -> AdrasecScreen(model)
+                3 -> MapScreen(model, toMessage)
+                4 -> StationsScreen(model, toMessage)
+                5 -> TrafficScreen(model)
+                else -> LogScreen(model)
             }
         }
     }

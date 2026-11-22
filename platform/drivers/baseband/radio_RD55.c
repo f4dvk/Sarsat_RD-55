@@ -311,6 +311,23 @@ static void amFixStep(void)
 }
 
 /*
+ * The direct-FSK decoders take the raw discriminator output: register 0x47 AF
+ * select 9 = BYP, the undemodulated discriminator line, flatter and more
+ * sensitive than the FM-demod path (AF select 1). ISM/Sonde/Marine for their
+ * wide, fast modulation (the M10/M20 sonde runs at 9615 Bd, well past the FM
+ * audio path's response); POCSAG too -- a classic discriminator-fed NRZ mode
+ * whose long symbol runs need the flat low-frequency response. Sarsat, APRS
+ * and SSTV keep AF = 1. (F4HWN's sondem10 uses the same BYP select; the
+ * FD6818 is a BK4819 clone, confirm on air.)
+ */
+static bool decoderRawDiscri(void)
+{
+    return (opMode == OPMODE_DECODER) &&
+           ((config->decoder == DEC_ISM) || (config->decoder == DEC_SONDE) ||
+            (config->decoder == DEC_MARINE) || (config->decoder == DEC_POCSAG));
+}
+
+/*
  * IF filter, register 0x43, with the two values of the stock firmware
  * (0x0800A398): 0x3028 wide, 0x4048 narrow. The decoder modes always get the
  * wide filter, as on the other targets.
@@ -429,7 +446,8 @@ void radio_enableRx()
     writeReg(0x30, 0x0200);
     writeReg(0x30, 0xBFF1);
     // AF output on: the FM demodulator, or the AM detector (air band)
-    writeReg(0x47, ((opMode == OPMODE_FM) && (config->fmAm != 0)) ? 0x6742
+    writeReg(0x47, decoderRawDiscri() ? 0x6942       // BYP: raw discriminator
+                 : ((opMode == OPMODE_FM) && (config->fmAm != 0)) ? 0x6742
                                                                   : 0x6142);
 
     radioStatus = RX;
@@ -779,7 +797,8 @@ bool radio_rd55ChannelBusy(freq_t freq)
     setFrequency(config->rxFrequency);
     writeReg(0x30, 0x0200);
     writeReg(0x30, 0xBFF1);
-    writeReg(0x47, ((opMode == OPMODE_FM) && (config->fmAm != 0)) ? 0x6742
+    writeReg(0x47, decoderRawDiscri() ? 0x6942       // BYP: raw discriminator
+                 : ((opMode == OPMODE_FM) && (config->fmAm != 0)) ? 0x6742
                                                                   : 0x6142);
 
     /*

@@ -40,6 +40,9 @@ typedef struct {
     bool     has_alt;
     int32_t  alt_m;
 
+    char     mice_msg[14];   /* MIC-E message status ("En route", "Urgence"…, */
+                             /* "" when the frame is not MIC-E)                */
+
     char     name[10];       /* object / item name, or message addressee      */
     char     text[68];       /* comment / status / message body (a message
                                 carries up to 67 chars, APRS101)              */
@@ -48,7 +51,21 @@ typedef struct {
     bool     is_adrasec;     /* message body begins "ADRASEC" (PCT_Report      */
                              /* position request): lat_e5 / lon_e5 hold the   */
                              /* parsed coordinates for a clear on-screen show  */
+
+    /* APRS weather report (station symbol '_', fields decoded from the comment,
+     * APRS101 ch.12). Each value is -1 (or WX_NONE for temperature) when the
+     * field was not present. Converted to metric. */
+    bool     has_wx;
+    int16_t  wx_wdir;        /* wind direction, degrees true (-1 none)         */
+    int16_t  wx_wspd;        /* sustained wind, km/h (-1 none)                 */
+    int16_t  wx_gust;        /* gust, km/h (-1 none)                           */
+    int16_t  wx_temp;        /* temperature, °C (WX_NONE = none)               */
+    int16_t  wx_hum;         /* relative humidity, % (-1 none)                 */
+    int16_t  wx_press;       /* barometric pressure, hPa (-1 none)             */
+    int16_t  wx_rain;        /* rain last hour, tenths of mm (-1 none)         */
 } aprs_info_t;
+
+#define WX_NONE  (-1000)     /* "no temperature" sentinel (0 °C is valid)      */
 
 /* Parse `ax25` (the frame WITHOUT the 2 FCS bytes, as delivered by aprs_rx).
  * Returns true if anything useful was extracted. */

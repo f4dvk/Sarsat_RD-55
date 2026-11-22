@@ -35,6 +35,11 @@
  *   10 MSGSTATE state(1) kind(1) seq(1) tries(1) to[10]   on every change
  *   14 MSGRX    src[10] msgno[8] text[...]                a message received
  *                                                          for this station
+ *   15 STNRX    src[10] lat(4) lon(4) symT(1) symC(1) course(2) speed(2)
+ *               alt(4) dist(4) brg(2) flags(1) via[25] hasPos(1) text[...]
+ *               every station heard, for the map and the list (numbers LE and
+ *               signed; flags(@34) bit0 = dist/brg set; hasPos(@60) = a GPS
+ *               position is present, else list only, no map pin)
  * A reconnected application sends MSGSTATE once to catch up on the ack.
  *
  * BEGIN erases the room for the picture (some seconds for a large one) and
@@ -60,7 +65,13 @@ extern "C" {
 
 enum btlinkType   { BTL_HELLO = 1, BTL_BEGIN, BTL_DATA, BTL_END, BTL_ABORT,
                     BTL_MSGSTATE = 0x10, BTL_MSGSEND, BTL_RPTSEND, BTL_SARSEND,
-                    BTL_MSGRX };
+                    BTL_MSGRX, BTL_STNRX, BTL_POLL, BTL_TRAFFIC };
+/* BTL_POLL (0x16): the app asks for the next pending item; the radio replies
+ * with one -- a MSGSTATE change, then a heard station (STNRX), then a received
+ * message (MSGRX), then an empty POLL reply when nothing waits. The app polls
+ * a few times a second: the module delivers REPLIES reliably (they follow the
+ * phone's own write) whereas it drops unsolicited notifications when the link
+ * is idle -- that lost every station (user 2026-11-21). */
 enum btlinkStatus { BTL_OK = 0, BTL_REFUSED, BTL_FLASH, BTL_CHECKSUM, BTL_BADREQ, BTL_BUSY };
 
 /* Bytes from the module, with the time in ms (a frame left unfinished for

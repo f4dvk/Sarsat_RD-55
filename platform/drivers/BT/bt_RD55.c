@@ -45,6 +45,11 @@ static volatile uint16_t ringIn    = 0;         /* written by the interrupt */
 static uint16_t          ringOut   = 0;
 static volatile uint16_t ringLost  = 0;         /* bytes that found it full */
 
+/* stale-link watchdog state (see rd55bt_task) */
+static uint32_t btLastRx    = 0;
+static bool     btWasActive = false;
+static uint32_t btCycleAt   = 0;      /* non-zero while held off for a cycle */
+
 /* The vector table is C++: its entry is the mangled name (see gps_RD55.c) */
 void USART3_IRQHandler(void) __asm__("_Z17USART3_IRQHandlerv");
 
@@ -156,6 +161,9 @@ void rd55bt_task(void)
             linkOn = true;
             NVIC_EnableIRQ(USART3_IRQn);
             gpio_setPin(BT_PWR);
+            btWasActive = false;        /* arm the watchdog only after traffic */
+            btCycleAt   = 0;
+            btLastRx    = (uint32_t) getTick();
         }
         else
         {
@@ -178,6 +186,34 @@ void rd55bt_task(void)
     btlink_rx(buf, n, now);
     (void) btlink_takeDone();       /* permanent link: a stored picture no
                                      * longer switches it off, nor idleness */
+
+    /*
+     * Stale-link watchdog. The ST17H66 is a transparent UART bridge: its BLE
+     * stack (advertising, supervision timeout) is its own. When the phone drops
+     * the link uncleanly the module can stay "connected" to a dead peer and
+     * never re-advertise, so the app can no longer find it (user 2026-11-21,
+     * had to toggle BT off/on by hand). We power-cycle BT_PWR -- exactly what
+     * the menu does -- but ONLY once a connection that WAS carrying traffic has
+     * gone silent: a module idle-advertising since boot (no traffic yet) is
+     * left alone, and a live, polling link is never cut.
+     */
+    if(n > 0) { btLastRx = now; btWasActive = true; }
+    if(btCycleAt != 0)
+    {
+        if((uint32_t) (now - btCycleAt) >= 200u)   /* module held off ~200 ms */
+        {
+            ringIn = 0; ringOut = 0;
+            gpio_setPin(BT_PWR);
+            btCycleAt   = 0;
+            btWasActive = false;
+            btLastRx    = now;
+        }
+    }
+    else if(btWasActive && ((uint32_t) (now - btLastRx) >= 60000u))
+    {
+        gpio_clearPin(BT_PWR);           /* off; set back on after the delay */
+        btCycleAt = (now != 0) ? now : 1;
+    }
 
     /*
      * APRS messages for the phone application: the state of the report /

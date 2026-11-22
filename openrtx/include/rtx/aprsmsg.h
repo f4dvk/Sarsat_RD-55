@@ -87,6 +87,38 @@ bool        aprsmsg_startFreeTo(const char *to, const char *text);
 /* last message received for this station, for the phone application
  * (btlink): src[10] no[8] text[68], false when none is waiting */
 bool aprsmsg_takeRx(char *src, char *no, char *text);
+bool aprsmsg_peekRx(void);
+
+/* every APRS frame with a position, for the map of the phone application:
+ * a small ring the bt task drains (the decoder may hear several stations
+ * in one digipeater burst) */
+typedef struct
+{
+    char     src[10];
+    int32_t  lat_e5, lon_e5;
+    char     symTable, symCode;
+    int16_t  course, speed_kmh;     /* -1 = not in the frame            */
+    int32_t  alt_m;                 /* INT32_MIN = not in the frame     */
+    uint32_t dist_m;                /* from the radio, when hasGeo      */
+    uint16_t brg;
+    uint8_t  hasGeo;
+    uint8_t  hasPos;                /* a GPS position is set (else the   */
+                                    /* station was only heard, no fix)   */
+    char     via[26];               /* real digis, comma separated      */
+    char     text[8];               /* unused on the BLE link (text goes on the
+                                     * traffic feed); kept tiny                */
+}
+aprsmsg_stn_t;
+
+/* Chronological feed of every APRS frame decoded (stations, telemetry,
+ * status, messages between any stations): one compact text line per frame,
+ * drained to the phone's "Trafic" view. A plain ring, oldest dropped when full. */
+void aprsmsg_noteTraffic(const char *line);
+bool aprsmsg_takeTraffic(char *out, int cap);
+
+void aprsmsg_noteStation(const aprsmsg_stn_t *stn);
+bool aprsmsg_takeStation(aprsmsg_stn_t *out);
+bool aprsmsg_peekStation(void);
 const char *aprsmsg_freeText(void);  /* last text, prefills the editor    */
 const char *aprsmsg_curTo(void);     /* recipient of the running message  */
 

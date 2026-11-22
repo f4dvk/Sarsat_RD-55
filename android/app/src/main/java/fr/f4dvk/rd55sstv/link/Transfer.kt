@@ -78,6 +78,11 @@ class Transfer(
         throw TransferException("Le poste ne répond pas. Vérifiez que BT est sur ON (Modes → SSTV → BT).")
     }
 
+    /** Annonce au poste l'abandon du transfert (sinon il reste « actif »). */
+    suspend fun abort() {
+        runCatching { link.write(Proto.frame(Proto.ABORT, (seq + 1) and 0xFF)) }
+    }
+
     suspend fun hello(): RadioInfo {
         val p = ask(Proto.HELLO)
         if (p.size < 12) throw TransferException("Réponse du poste incomplète.")

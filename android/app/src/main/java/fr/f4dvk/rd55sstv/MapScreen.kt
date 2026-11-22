@@ -1,0 +1,418 @@
+package fr.f4dvk.rd55sstv
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.drawable.BitmapDrawable
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import fr.f4dvk.rd55sstv.link.Station
+import org.osmdroid.config.Configuration
+import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.MapView
+import org.osmdroid.views.overlay.Marker
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private val Panel = Color(0xFF14233A)
+private val Blue = Color(0xFF2F7BFF)
+private val Dim = Color(0xFF7F8FA6)
+
+/*
+ * Vrais symboles APRS (jeu "aprs-symbols" de Heikki Hannikainen OH7LZB, celui
+ * d'aprs.fi et de la plupart des logiciels APRS, librement redistribué). Trois
+ * planches 64x64 dans les assets : table primaire ('/'), table alternative
+ * ('\\') et glyphes de recouvrement. Chaque planche fait 16 colonnes x 6
+ * lignes ; l'index d'un symbole est code-'!' (0x21..0x7E), rangé ligne par
+ * ligne. Un symbole à recouvrement (table = chiffre/lettre) superpose le
+ * glyphe correspondant de la 3e planche.
+ */
+private object AprsSymbols {
+    private const val CELL = 64
+    private const val COLS = 16
+    private var primary: Bitmap? = null
+    private var alternate: Bitmap? = null
+    private var overlay: Bitmap? = null
+    private var loaded = false
+    private val cache = HashMap<Int, Bitmap>()
+
+    private fun load(ctx: Context) {
+        if (loaded) return
+        loaded = true
+        fun sheet(name: String): Bitmap? = runCatching {
+            ctx.assets.open("aprs/$name").use { BitmapFactory.decodeStream(it) }
+        }.getOrNull()
+        primary   = sheet("aprs-symbols-64-0.png")
+        alternate = sheet("aprs-symbols-64-1.png")
+        overlay   = sheet("aprs-symbols-64-2.png")
+    }
+
+    private fun cellRect(code: Char): Rect? {
+        val idx = code.code - '!'.code
+        if (idx < 0 || idx >= COLS * 6) return null
+        val col = idx % COLS; val row = idx / COLS
+        return Rect(col * CELL, row * CELL, (col + 1) * CELL, (row + 1) * CELL)
+    }
+
+    /** Marqueur du symbole (table, code) rendu à `px` pixels de côté. */
+    fun icon(ctx: Context, table: Char, code: Char, px: Int): Bitmap {
+        load(ctx)
+        val key = (table.code shl 20) or (code.code shl 12) or (px and 0xFFF)
+        cache[key]?.let { return it }
+
+        val out = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val dst = Rect(0, 0, px, px)
+
+        val base = if (table == '/') primary else alternate
+        val src = cellRect(code)
+        if (base != null && src != null) {
+            c.drawBitmap(base, src, dst, p)
+            // symbole à recouvrement : la table porte un chiffre/lettre, dont
+            // le glyphe se superpose (étoile numérotée, antenne surchargée…)
+            if (table != '/' && table != '\\') {
+                val ov = overlay
+                val ovr = cellRect(table)
+                if (ov != null && ovr != null) c.drawBitmap(ov, ovr, dst, p)
+            }
+        } else {
+            // planches absentes ou code hors table : pastille neutre de repli
+            p.color = 0xFF546E7A.toInt()
+            c.drawCircle(px / 2f, px / 2f, px / 2f - 1f, p)
+        }
+        cache[key] = out
+        return out
+    }
+}
+
+/**
+ * Marqueur = symbole APRS avec l'indicatif en dessous (texte blanc cerné de
+ * sombre pour rester lisible sur la carte). Renvoie le bitmap et l'ancre
+ * verticale (fraction) pour que le CENTRE DU SYMBOLE tombe sur le point.
+ */
+private fun markerBitmap(ctx: Context, table: Char, code: Char, px: Int, label: String): Pair<Bitmap, Float> {
+    val sym = AprsSymbols.icon(ctx, table, code, px)
+    val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    p.textSize = px * 0.44f                        // étiquette façon aprs.fi
+    p.typeface = android.graphics.Typeface.DEFAULT
+    p.textAlign = Paint.Align.CENTER
+    val tw = p.measureText(label)
+    val padX = p.textSize * 0.4f
+    val boxW = tw + 2 * padX
+    val boxH = p.textSize * 1.35f
+    val gap = px * 0.10f
+    val w = maxOf(px.toFloat(), boxW).toInt()
+    val boxTop = px + gap
+    val h = (boxTop + boxH).toInt() + 1
+    val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    val c = Canvas(out)
+    c.drawBitmap(sym, ((w - px) / 2f), 0f, null)
+    // petite étiquette : pastille sombre semi-transparente, indicatif clair
+    val bx = (w - boxW) / 2f
+    p.color = 0xD90E1626.toInt()
+    c.drawRoundRect(bx, boxTop, bx + boxW, boxTop + boxH, boxH * 0.28f, boxH * 0.28f, p)
+    val fm = p.fontMetrics
+    val baseY = boxTop + boxH / 2f - (fm.ascent + fm.descent) / 2f
+    p.color = android.graphics.Color.WHITE
+    c.drawText(label, w / 2f, baseY, p)
+    return out to (px / 2f) / h
+}
+
+/**
+ * Onglet Carte : toutes les stations APRS entendues par le poste, poussées
+ * par Bluetooth. Un appui sur un marqueur ouvre sa fiche (chemin, trame)
+ * avec l'envoi d'un message vers cet indicatif.
+ */
+@Composable
+fun MapScreen(model: MainViewModel, onMessageTo: (String) -> Unit) {
+    val ui by model.messages.state.collectAsStateWithLifecycle()
+    var selected by remember { mutableStateOf<String?>(null) }
+    var centered by remember { mutableStateOf(false) }
+    var mapRef by remember { mutableStateOf<MapView?>(null) }
+
+    Box(Modifier.fillMaxSize()) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                Configuration.getInstance().userAgentValue = ctx.packageName
+                MapView(ctx).apply {
+                    setTileSource(TileSourceFactory.MAPNIK)
+                    setMultiTouchControls(true)
+                    controller.setZoom(9.0)
+                    controller.setCenter(GeoPoint(46.5, 2.5))
+                    mapRef = this
+                }
+            },
+            update = { map ->
+                map.overlays.clear()
+                for ((call, s) in ui.stations) {
+                    if (!s.hasPos) continue          // sans position : liste seulement
+                    val m = Marker(map)
+                    m.position = GeoPoint(s.lat, s.lon)
+                    val px = (22f * map.resources.displayMetrics.density).toInt().coerceIn(22, 60)  // style aprs.fi
+                    val (bmp, anchorV) = markerBitmap(map.context, s.symTable, s.symCode, px, call.trim())
+                    m.setAnchor(Marker.ANCHOR_CENTER, anchorV)
+                    m.icon = BitmapDrawable(map.resources, bmp)
+                    m.title = call
+                    m.setOnMarkerClickListener { _, _ -> selected = call; true }
+                    map.overlays.add(m)
+                }
+                if (!centered) {
+                    val s = ui.stations.values.filter { it.hasPos }.maxByOrNull { it.at }
+                    if (s != null) {
+                        centered = true
+                        map.controller.setCenter(GeoPoint(s.lat, s.lon))
+                    }
+                }
+                map.invalidate()
+            },
+        )
+        DisposableEffect(Unit) {
+            onDispose { mapRef?.onDetach() }
+        }
+
+        if (ui.stations.isEmpty())
+            Text(
+                "Aucune station pour l'instant : les trames à position entendues " +
+                    "par le poste arrivent ici quand la liaison est établie.",
+                color = Color.White, fontSize = 13.sp,
+                modifier = Modifier.align(Alignment.TopCenter).padding(16.dp)
+                    .clip(RoundedCornerShape(8.dp)).background(Panel).padding(10.dp))
+
+        // fiche de la station choisie
+        val s = selected?.let { ui.stations[it] }
+        if (s != null)
+            StationFiche(s, Modifier.align(Alignment.BottomCenter),
+                onClose = { selected = null }, onMessage = { onMessageTo(s.src) })
+    }
+}
+
+/** Est-ce une station météo (symbole APRS '_') ? */
+private fun Station.isWeather() = symCode == '_'
+
+/**
+ * Fiche d'une station : position, heure, chemin, distance/cap, déplacement et
+ * — pour une station météo — les relevés décodés. Partagée par la carte et la
+ * liste des stations.
+ */
+@Composable
+fun StationFiche(s: Station, modifier: Modifier = Modifier,
+                 onClose: () -> Unit, onMessage: () -> Unit) {
+    Column(
+        modifier.fillMaxWidth().padding(10.dp)
+            .clip(RoundedCornerShape(12.dp)).background(Panel).padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(s.src, color = Blue, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+            Text("✕", color = Dim, fontSize = 16.sp,
+                modifier = Modifier.padding(start = 8.dp).clickable { onClose() })
+        }
+        val fmt = SimpleDateFormat("HH:mm:ss", Locale.FRANCE)
+        Text(
+            if (s.hasPos)
+                "%.5f  %.5f   %s · %d trame(s)".format(s.lat, s.lon, fmt.format(Date(s.at)), s.frames)
+            else
+                "entendue, sans position   %s · %d trame(s)".format(fmt.format(Date(s.at)), s.frames),
+            color = Dim, fontSize = 12.sp)
+        Text(if (s.via.isBlank()) "reçue en direct" else "via ${s.via}",
+            color = Color(0xFFFFCD5A), fontSize = 13.sp)
+        if (s.distM != null && s.brg != null)
+            Text("à %.1f km du poste, cap %03d°".format(s.distM / 1000.0, s.brg),
+                color = Color(0xFF55E08A), fontSize = 13.sp)
+        if (s.course >= 0 || s.alt != null)
+            Text(listOfNotNull(
+                if (s.course >= 0) "route %03d° à %d km/h".format(s.course, s.speed) else null,
+                s.alt?.let { "alt $it m" }).joinToString("  ·  "),
+                color = Color(0xFFFFB000), fontSize = 13.sp)
+        if (s.text.isNotBlank())
+            Text((if (s.isWeather()) "météo : " else "") + s.text,
+                color = if (s.isWeather()) Color(0xFF00D2FF) else Color.White, fontSize = 14.sp)
+        if (s.telemetry.isNotBlank())
+            Text("télémétrie : " + s.telemetry,
+                color = Color(0xFFB388FF), fontSize = 13.sp)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedButton(onClick = onClose, modifier = Modifier.weight(1f)) {
+                Text("Fermer")
+            }
+            Button(onClick = onMessage, modifier = Modifier.weight(1f)) {
+                Text("Message")
+            }
+        }
+    }
+}
+
+/**
+ * Onglet Stations : la liste de toutes les stations entendues, la plus récente
+ * en tête, avec leur vrai symbole APRS. Un appui ouvre la fiche (position,
+ * chemin, météo si station météo) et permet d'envoyer un message.
+ */
+@Composable
+fun StationsScreen(model: MainViewModel, onMessageTo: (String) -> Unit) {
+    val ui by model.messages.state.collectAsStateWithLifecycle()
+    var selected by remember { mutableStateOf<String?>(null) }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+
+    val stations = remember(ui.stations) {
+        ui.stations.values.sortedByDescending { it.at }
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        if (stations.isEmpty())
+            Text(
+                "Aucune station pour l'instant : les trames à position entendues " +
+                    "par le poste arrivent ici quand la liaison est établie.",
+                color = Color.White, fontSize = 13.sp,
+                modifier = Modifier.align(Alignment.TopCenter).padding(16.dp)
+                    .clip(RoundedCornerShape(8.dp)).background(Panel).padding(10.dp))
+        else
+            LazyColumn(Modifier.fillMaxSize().padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(stations, key = { it.src }) { s ->
+                    StationRow(ctx, s) { selected = s.src }
+                }
+            }
+
+        val sel = selected?.let { ui.stations[it] }
+        if (sel != null)
+            StationFiche(sel, Modifier.align(Alignment.BottomCenter),
+                onClose = { selected = null }, onMessage = { onMessageTo(sel.src) })
+    }
+}
+
+/**
+ * Onglet Trafic : chaque trame APRS entendue (station, télémétrie, météo,
+ * statut, message), dans l'ordre chronologique, la plus récente en haut.
+ */
+@Composable
+fun TrafficScreen(model: MainViewModel) {
+    val ui by model.messages.state.collectAsStateWithLifecycle()
+    Box(Modifier.fillMaxSize()) {
+        if (ui.traffic.isEmpty())
+            Text("Rien entendu pour l'instant : le trafic APRS reçu par le poste s'affiche ici.",
+                color = Color.White, fontSize = 13.sp,
+                modifier = Modifier.align(Alignment.TopCenter).padding(16.dp)
+                    .clip(RoundedCornerShape(8.dp)).background(Panel).padding(10.dp))
+        else
+            LazyColumn(Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 6.dp)) {
+                items(ui.traffic) { line ->
+                    val time = line.take(8)                       // "HH:mm:ss"
+                    val rest = if (line.length > 8) line.substring(8) else ""
+                    val isMsg = rest.contains(">")
+                    val styled = buildAnnotatedString {
+                        withStyle(SpanStyle(color = Color(0xFFFFB000))) { append(time) }  // heure en ambre
+                        withStyle(SpanStyle(
+                            color = if (isMsg) Color(0xFF2F7BFF) else Color(0xFFCCD3DD))
+                        ) { append(rest) }
+                    }
+                    Text(styled,
+                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                        fontSize = 11.sp, maxLines = 2,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 1.dp))
+                }
+            }
+    }
+}
+
+/**
+ * Onglet Journal : le trafic Bluetooth en clair (trames reçues, ACK envoyés,
+ * connexions), le plus récent en haut. Pour diagnostiquer la réception.
+ */
+@Composable
+fun LogScreen(model: MainViewModel) {
+    val ui by model.messages.state.collectAsStateWithLifecycle()
+    Box(Modifier.fillMaxSize()) {
+        if (ui.log.isEmpty())
+            Text("Journal vide : connecte le poste pour voir le trafic.",
+                color = Color.White, fontSize = 13.sp,
+                modifier = Modifier.align(Alignment.TopCenter).padding(16.dp)
+                    .clip(RoundedCornerShape(8.dp)).background(Panel).padding(10.dp))
+        else
+            LazyColumn(Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 6.dp)) {
+                items(ui.log) { line ->
+                    Text(line,
+                        color = when {
+                            line.contains("coupée") || line.contains("refus") -> Color(0xFFE57373)
+                            line.contains("→ ACK") -> Color(0xFF7F8FA6)
+                            line.contains("STATION") -> Color(0xFF55E08A)
+                            line.contains("MSG") -> Color(0xFF2F7BFF)
+                            else -> Color(0xFFCCD3DD)
+                        },
+                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                        fontSize = 11.sp, maxLines = 1,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 1.dp))
+                }
+            }
+    }
+}
+
+/** Une ligne de la liste : symbole APRS, indicatif, distance et météo brève. */
+@Composable
+private fun StationRow(ctx: Context, s: Station, onClick: () -> Unit) {
+    val px = (28f * ctx.resources.displayMetrics.density).toInt().coerceIn(28, 80)
+    val bmp = remember(s.symTable, s.symCode) {
+        AprsSymbols.icon(ctx, s.symTable, s.symCode, px).asImageBitmap()
+    }
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Panel)
+            .clickable { onClick() }.padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        androidx.compose.foundation.Image(bmp, contentDescription = null,
+            modifier = Modifier.size(32.dp))
+        Column(Modifier.weight(1f)) {
+            Text(s.src, color = Blue, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            val sub = buildList {
+                if (s.distM != null) add("%.1f km".format(s.distM / 1000.0))
+                else if (!s.hasPos) add("sans position")
+                if (s.text.isNotBlank()) add(s.text)
+            }.joinToString("  ·  ")
+            if (sub.isNotBlank())
+                Text(sub, color = if (s.isWeather()) Color(0xFF00D2FF) else Dim,
+                    fontSize = 12.sp, maxLines = 1)
+        }
+        val fmt = SimpleDateFormat("HH:mm", Locale.FRANCE)
+        Text(fmt.format(Date(s.at)), color = Dim, fontSize = 11.sp)
+    }
+}
+

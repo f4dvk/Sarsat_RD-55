@@ -17,6 +17,13 @@ static void copy_str(char *dst, int cap, const char *src, int n)
     dst[k] = 0;
 }
 
+/* strip trailing spaces (object names are 9 chars, space padded) */
+static void trim_trailing(char *s)
+{
+    int k = (int) strlen(s) - 1;
+    while (k >= 0 && s[k] == ' ') s[k--] = '\0';
+}
+
 /* base-91 digit used by compressed APRS */
 static int b91(char c) { return (c >= '!' && c <= '{') ? (c - '!') : 0; }
 
@@ -68,6 +75,54 @@ static void take_altitude(aprs_info_t *o, const char *p, int n)
     }
 }
 
+/* APRS weather report (APRS101 ch.12): optional wind "ddd/sss" then fixed
+ * width fields g t r p P h b L l s. `p`/`n` start at the wind triple (or at
+ * the first field). Values converted to metric; absent fields keep their
+ * sentinel. */
+static void parse_weather(aprs_info_t *o, const char *p, int n)
+{
+    o->has_wx  = true;
+    o->wx_wdir = -1; o->wx_wspd = -1; o->wx_gust = -1;
+    o->wx_temp = WX_NONE; o->wx_hum = -1; o->wx_press = -1; o->wx_rain = -1;
+
+    int i = 0;
+    /* wind: direction (deg) "/" sustained speed (mph) */
+    if (n >= 7 && isdig(p[0]) && isdig(p[1]) && isdig(p[2]) && p[3] == '/' &&
+        isdig(p[4]) && isdig(p[5]) && isdig(p[6])) {
+        int dir = (p[0]-'0')*100 + (p[1]-'0')*10 + (p[2]-'0');
+        int mph = (p[4]-'0')*100 + (p[5]-'0')*10 + (p[6]-'0');
+        o->wx_wdir = (int16_t)(dir % 360);
+        o->wx_wspd = (int16_t)((mph * 1609 + 500) / 1000);     /* mph -> km/h */
+        i = 7;
+    }
+
+    while (i < n) {
+        char f = p[i];
+        int  w;                        /* digits this field carries */
+        switch (f) {
+            case 'g': case 't': case 'r': case 'p': case 'P':
+            case 'L': case 'l': case 's': w = 3; break;
+            case 'h':                     w = 2; break;
+            case 'b':                     w = 5; break;
+            default:                      w = -1; break;   /* unknown: stop */
+        }
+        if (w < 0) break;
+        i++;
+        int sign = 1, val = 0, got = 0;
+        if (f == 't' && i < n && p[i] == '-') { sign = -1; i++; }
+        for (int k = 0; k < w && i < n && isdig(p[i]); k++) { val = val*10 + (p[i]-'0'); i++; got++; }
+        if (got == 0) continue;        /* e.g. "t..." (no reading yet) */
+        switch (f) {
+            case 'g': o->wx_gust  = (int16_t)((val * 1609 + 500) / 1000); break; /* mph->km/h */
+            case 't': o->wx_temp  = (int16_t)(((sign*val) - 32) * 5 / 9); break; /* °F->°C   */
+            case 'h': o->wx_hum   = (int16_t)((val == 0) ? 100 : val); break;    /* 00 = 100%*/
+            case 'b': o->wx_press = (int16_t)(val / 10); break;                  /* 0.1 hPa  */
+            case 'r': o->wx_rain  = (int16_t)((val * 254 + 50) / 100); break;    /* 0.01in->0.1mm */
+            default:  break;           /* p P L l s advance the index only */
+        }
+    }
+}
+
 /* ----------------------------------------------------- uncompressed pos ---- */
 static bool parse_uncompressed(const char *d, int n, aprs_info_t *o)
 {
@@ -89,6 +144,11 @@ static bool parse_uncompressed(const char *d, int n, aprs_info_t *o)
 
     const char *rest = d + 19;
     int rn = n - 19;
+    if (o->sym_code == '_') {               /* weather station: comment is wx */
+        parse_weather(o, rest, rn);
+        o->text[0] = '\0';
+        return true;
+    }
     take_course_speed(o, rest, rn);
     if (o->has_course) { rest += 7; rn -= 7; }
     take_altitude(o, rest, rn);
@@ -125,6 +185,37 @@ static int micE_digit(char c, int *msg /*or NULL*/, int *ns_we /*or NULL*/)
     if (c >= 'P' && c <= 'Y') { if (msg) *msg = 1; if (ns_we) *ns_we = 1; return c - 'P'; }
     if (c == 'K' || c == 'L' || c == 'Z') { if (ns_we) *ns_we = (c != 'L'); return 0; }
     return 0;
+}
+
+/* One of the three MIC-E message bits, encoded in a destination-address char:
+ * A-K -> 1 (custom), P-Z -> 1 (standard), 0-9 / L -> 0. 'K'/'L'/'Z' are the
+ * "space" forms. Sets *bit and, when the char is custom (A-K), *custom. */
+static void micE_msgbit(char c, int *bit, int *custom)
+{
+    *custom = 0;
+    if      (c >= 'A' && c <= 'K') { *bit = 1; *custom = 1; }  /* A-J + K space */
+    else if (c >= 'P' && c <= 'Z')   *bit = 1;                 /* P-Y + Z space */
+    else                             *bit = 0;                 /* 0-9 + L space */
+}
+
+/* Fill o->mice_msg from the three message bits (dst[0..2]). */
+static void micE_message(const char *de, aprs_info_t *o)
+{
+    static const char *std[8] = {   /* index = (b0<<2)|(b1<<1)|b2 */
+        "Urgence", "Prioritaire", "Special", "Engage",
+        "Retour", "En service", "En route", "Hors service" };
+    static const char *cus[8] = {
+        "Urgence", "Perso 6", "Perso 5", "Perso 4",
+        "Perso 3", "Perso 2", "Perso 1", "Perso 0" };
+    int b0, b1, b2, c0, c1, c2;
+    micE_msgbit(de[0], &b0, &c0);
+    micE_msgbit(de[1], &b1, &c1);
+    micE_msgbit(de[2], &b2, &c2);
+    int m = (b0 << 2) | (b1 << 1) | b2;
+    const char *s = (c0 || c1 || c2) ? cus[m] : std[m];
+    int k = 0;
+    while (s[k] && k < (int)sizeof o->mice_msg - 1) { o->mice_msg[k] = s[k]; k++; }
+    o->mice_msg[k] = 0;
 }
 
 static bool parse_micE(const uint8_t *ax25, int len, const uint8_t *info, int n,
@@ -167,9 +258,23 @@ static bool parse_micE(const uint8_t *ax25, int len, const uint8_t *info, int n,
     o->sym_code  = (char)info[7];
     o->sym_table = (char)info[8];
 
-    /* comment (may carry "xxx}" Base-91 altitude above the 10 000 m datum) */
+    /* MIC-E message status (En route / Urgence / ...), from the dst address */
+    micE_message(de, o);
+
+    /* comment: an optional leading radio/telemetry marker — Kenwood '>' (TH-D7)
+     * or ']' (TM-D700), or a '`'/'\'' device/telemetry byte (Yaesu, Byonics) —
+     * then a "xxx}" Base-91 altitude above the 10 000 m datum, then the free
+     * text, possibly closed by a device code: Yaesu "_X" (e.g. "_%" FTM-400DR)
+     * or Kenwood '=' (TH-D72/TM-D710) / '^' (TH-D74). The markers must be
+     * stripped before the altitude test, else "xxx}" is off by one and the
+     * whole block leaks into the text (F6HDX-9: '`"5X}_%' -> 156 m, empty). */
     const char *cm = (const char *)info + 9;
     int cn = n - 9;
+    if (cn > 0 && (cm[0] == '>' || cm[0] == ']' || cm[0] == '`' || cm[0] == '\'')) {
+        cm++; cn--;
+        if      (cn >= 2 && cm[cn - 2] == '_')                        cn -= 2;
+        else if (cn >= 1 && (cm[cn - 1] == '=' || cm[cn - 1] == '^')) cn--;
+    }
     if (cn >= 4 && cm[3] == '}') {
         long a = (long)b91(cm[0]) * 8281 + b91(cm[1]) * 91 + b91(cm[2]) - 10000;
         o->has_alt = true; o->alt_m = (int32_t)a;
@@ -293,9 +398,11 @@ bool aprs_parse(const uint8_t *ax25, int len, aprs_info_t *out)
     if (t == ';' && n >= 30) {                 /* object */
         out->kind = APRS_KIND_OBJECT;
         copy_str(out->name, sizeof out->name, (const char *)info + 1, 9);
+        trim_trailing(out->name);
         const char *d = (const char *)info + 18;  /* after name(9)+flag(1)+ts(7) */
         int dn = n - 18;
-        if (dn > 0 && (*d == '/' || *d == '\\'))
+        if (dn > 0 && (*d == '/' || *d == '\\' ||
+                       (*d >= 'A' && *d <= 'Z') || (*d >= 'a' && *d <= 'j')))
             parse_compressed(d, dn, out);
         else
             parse_uncompressed(d, dn, out);
@@ -307,6 +414,7 @@ bool aprs_parse(const uint8_t *ax25, int len, aprs_info_t *out)
         int i = 1;
         while (i < n && i < 10 && info[i] != '!' && info[i] != '_') i++;
         copy_str(out->name, sizeof out->name, (const char *)info + 1, i - 1);
+        trim_trailing(out->name);
         parse_uncompressed((const char *)info + i + 1, n - i - 1, out);
         return true;
     }
@@ -314,6 +422,14 @@ bool aprs_parse(const uint8_t *ax25, int len, aprs_info_t *out)
     if (t == '>') {
         out->kind = APRS_KIND_STATUS;
         copy_str(out->text, sizeof out->text, (const char *)info + 1, n - 1);
+        return true;
+    }
+
+    if (t == '_' && n >= 9) {                  /* positionless weather report */
+        out->kind    = APRS_KIND_POSITION;     /* a weather bulletin, no fix   */
+        out->sym_code = '_';
+        /* skip the 8-char "_MMDDHHMM" timestamp, parse the wind/fields after */
+        parse_weather(out, (const char *)info + 9, n - 9);
         return true;
     }
 

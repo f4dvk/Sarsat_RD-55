@@ -27,6 +27,7 @@
 #include "interfaces/platform.h"
 #include "interfaces/delays.h"
 #include "interfaces/display.h"
+#include "protocols/DECODERS/declog.h"
 #include "rtx/rtx.h"
 #include "rtx/decoders.h"
 #include "rtx/aprstx.h"
@@ -263,6 +264,7 @@ enum v6Item
     V_GAINRX, V_VOICE, V_DACTEST, V_POTREG, V_MICG,
     V_BLMAX, V_BLTIME, V_BATTXT, V_AFSPEC, V_BOOTNM,
     V_M_SARSAT, V_M_APRS, V_M_POCSAG, V_M_SONDE, V_M_SSTV, V_M_ISM, V_DECGAIN,
+    V_HISTO,                                      /* cross-mode history (Modes grid) */
     V_APRSFM, V_APRSPOP, V_APRSBL,
     V_SYSINF, V_TIME, V_RESET, V_ABOUT,
     V_FRCALI, V_DMRCAL, V_DBMV, V_DBMU, V_BATCAL, V_FLOCK, V_SQLMES, V_AMBE, V_M_DMR,
@@ -412,7 +414,7 @@ static const v6item_t catModes[]   =
 {
     {"SARSAT", V_M_SARSAT}, {"APRS", V_M_APRS}, {"POCSAG", V_M_POCSAG},
     {"Sonde", V_M_SONDE},   {"SSTV", V_M_SSTV}, {"ISM 433", V_M_ISM},
-    {"Marine", V_M_MARINE},
+    {"Marine", V_M_MARINE}, {"Histo", V_HISTO},
 };
 #ifdef PLATFORM_RD55
 /* SSTV sub-menu, opened by Modes -> SSTV: the receive mode, then all that
@@ -514,6 +516,7 @@ static color_t itemColor(uint8_t id)
         case V_BATTXT:   return th_rgb(170, 255,  60);
         case V_AFSPEC:   return th_rgb(255,  90, 200);
         case V_BOOTNM:   return th_rgb(240, 250, 255);
+        case V_HISTO:    return th_rgb(120, 180, 255);
         case V_M_SARSAT: return th_modeColor(DEC_SARSAT);
         case V_M_APRS: case V_APRSRX: return th_modeColor(DEC_APRS);
         case V_M_POCSAG: return th_modeColor(DEC_POCSAG);
@@ -614,6 +617,7 @@ static void itemIcon(uint8_t id, const uint32_t **a, const uint32_t **b)
         case V_TXOFFS:   *a = icon_txoffs_a;   *b = icon_txoffs_b;   break;
         case V_WN:       *a = icon_wn_a;       *b = icon_wn_b;       break;
         case V_CHLIST:   *a = icon_chlist_a;   *b = icon_chlist_b;   break;
+        case V_HISTO:    *a = icon_chlist_a;   *b = icon_chlist_b;   break;
         case V_BANKS:    *a = icon_banks_a;    *b = icon_banks_b;    break;
         case V_SQL:      *a = icon_sql_a;      *b = icon_sql_b;      break;
         case V_KF1S: case V_KF1L: case V_KMOS:
@@ -696,7 +700,7 @@ static bool isAction(uint8_t id)
         case V_APMSGTO: case V_RPTSEND: case V_RPTBCN: case V_APMSG:
         case V_CHSAVE: case V_CHDEL: case V_CHAPRS: case V_SSTVIMG: case V_SSTVVIEW: case V_SSTVRX:
         case V_M_SARSAT: case V_M_APRS: case V_M_POCSAG: case V_APRSRX: case V_M_MARINE:
-        case V_M_SONDE: case V_M_SSTV: case V_M_ISM: case V_M_DMR:
+        case V_M_SONDE: case V_M_SSTV: case V_M_ISM: case V_M_DMR: case V_HISTO:
             return true;
         default:
             return false;
@@ -1593,6 +1597,7 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
             else snprintf(buf, len, "ch %u", (unsigned) (state.channel_index + 1));
             break;
 #endif
+        case V_HISTO:    snprintf(buf, len, "%u trames", (unsigned) declog_histCount()); break;
         case V_M_SARSAT: snprintf(buf, len, "406"); break;
         case V_M_APRS:   snprintf(buf, len, "RX / TX"); break;
         case V_APRSRX:   snprintf(buf, len, "144.800"); break;
@@ -1824,6 +1829,11 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
         case V_APMSG:
             ui->dir_sel = 0;
             state.ui_screen = MENU_MSGDIR;
+            break;
+        case V_HISTO:
+            ui->hist_sel    = 0;
+            ui->hist_detail = false;
+            state.ui_screen = MENU_HISTORY;
             break;
         case V_M_SARSAT: _ui_openMode(DEC_SARSAT, sync_rtx); break;
         case V_M_APRS:

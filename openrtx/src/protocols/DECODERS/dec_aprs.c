@@ -58,6 +58,23 @@ static const char *kindName(uint8_t k)
     }
 }
 
+/* Compact decoded-weather summary ("25C 50% 220/6 g8 990hPa p0.4"). */
+static void wxSummary(const aprs_info_t *in, char *w, int cap)
+{
+    int o = 0;
+    w[0] = '\0';
+    #define WXCAT(...) do { \
+        if(o < cap - 1) { int r_ = snprintf(w + o, (size_t) (cap - o), __VA_ARGS__); \
+            if(r_ > 0) o += r_; if(o > cap - 1) o = cap - 1; } } while(0)
+    if(in->wx_temp != WX_NONE) WXCAT("%dC ", in->wx_temp);
+    if(in->wx_hum  >= 0)       WXCAT("%d%% ", in->wx_hum);
+    if(in->wx_wdir >= 0)       WXCAT("%03d/%d ", in->wx_wdir, in->wx_wspd);
+    if(in->wx_gust >= 0)       WXCAT("g%d ", in->wx_gust);
+    if(in->wx_press >= 0)      WXCAT("%dhPa ", in->wx_press);
+    if(in->wx_rain >= 0)       WXCAT("p%d.%d", in->wx_rain / 10, in->wx_rain % 10);
+    #undef WXCAT
+}
+
 /*
  * Digi path lines. The card draws its first detail line beside the station
  * symbol (x 30) and the next ones from x 7, in the 6 pt font (Ubuntu 6pt):
@@ -191,10 +208,15 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
     }
 
     /* message machine: ack of our report, auto-ack, ADRASEC request */
-    uint8_t forUs = APRSMSG_RX_OTHER;
-    if(in.kind == APRS_KIND_MESSAGE) forUs = aprsmsg_rxMessage(&in);
+    if(in.kind == APRS_KIND_MESSAGE) aprsmsg_rxMessage(&in);
 
-    declog_add(&e, DL_TITLE, "%-10s %s", in.src, kindName(in.kind));
+    /* an object/item is known by its OWN name, not the station that sent it:
+     * the title, the station card and the traffic line all key on `who` so the
+     * object's position (station) and its text (traffic) land together. */
+    bool isObj = (in.kind == APRS_KIND_OBJECT) && (in.name[0] != '\0');
+    const char *who = isObj ? in.name : in.src;
+
+    declog_add(&e, DL_TITLE, "%-10s %s", who, kindName(in.kind));
     e.symTable = in.sym_table;      /* station symbol, drawn by the UI */
     e.symCode  = in.sym_code;
     e.sub      = (uint8_t) in.kind;
@@ -206,19 +228,14 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
     if(in.is_adrasec)
         declog_add(&e, DL_WARN, "ADRASEC position request");
 
-    if(in.name[0] != '\0')
-        declog_add(&e, DL_INFO, "%s %s", (in.kind == APRS_KIND_MESSAGE) ? "to" : "name",
-                   in.name);
+    if(in.mice_msg[0] != '\0')
+        declog_add(&e, (strcmp(in.mice_msg, "Urgence") == 0) ? DL_WARN : DL_INFO,
+                   "Mic-E %s", in.mice_msg);
 
-    /* a message for this radio says so, and that its ack leaves; one for
-     * another station (or SSID) says why nothing will happen */
-    if(forUs == APRSMSG_RX_ACKED)
-        declog_add(&e, DL_WARN, "for this radio, ack%s sent", in.msg_no);
-    else if(forUs == APRSMSG_RX_FORUS)
-        declog_add(&e, DL_WARN, "for this radio");
-    else if((in.kind == APRS_KIND_MESSAGE) && (strncmp(in.text, "ack", 3) != 0))
-        declog_add(&e, DL_DIM, "not for %.6s-%u: no ack",
-                   aprsmsg_cfgCall(), aprsmsg_cfgSsid());
+    if(isObj)                       /* who sent the object */
+        declog_add(&e, DL_INFO, "par %s", in.src);
+    else if(in.kind == APRS_KIND_MESSAGE && in.name[0] != '\0')
+        declog_add(&e, DL_INFO, "to %s", in.name);
 
     if(in.has_pos)
     {
@@ -240,6 +257,88 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
             e.dist_m = dm;
             e.brg    = brg;
         }
+
+    }
+
+    /* every APRS frame heard goes to the phone as a station: the map shows
+     * only those carrying a position, the station list shows them all (user
+     * 2026-11-21). A message's sender is surfaced as a message, not here. */
+    if((in.src[0] != '\0') && (in.kind != APRS_KIND_MESSAGE))
+    {
+        aprsmsg_stn_t stn;
+        memset(&stn, 0, sizeof(stn));
+        strncpy(stn.src, who, sizeof(stn.src) - 1);
+        stn.symTable  = in.sym_table;
+        stn.symCode   = in.sym_code;
+        stn.course    = in.has_course ? in.course_deg : -1;
+        stn.speed_kmh = in.has_course ? in.speed_kmh : -1;
+        stn.alt_m     = in.has_alt ? in.alt_m : INT32_MIN;
+        stn.hasPos    = in.has_pos ? 1u : 0u;
+        if(in.has_pos)
+        {
+            stn.lat_e5 = in.lat_e5;
+            stn.lon_e5 = in.lon_e5;
+            stn.hasGeo = e.hasGeo;
+            stn.dist_m = e.dist_m;
+            stn.brg    = e.brg;
+        }
+        strncpy(stn.via, via, sizeof(stn.via) - 1);
+        if(in.has_wx)
+        {
+            char w[40];
+            wxSummary(&in, w, (int) sizeof(w));
+            strncpy(stn.text, w, sizeof(stn.text) - 1);
+        }
+        else
+            strncpy(stn.text, in.text, sizeof(stn.text) - 1);
+        aprsmsg_noteStation(&stn);
+    }
+
+    /* chronological traffic feed for the phone: every frame, any station. The
+     * MIC-E message status (En route / Urgence ...) leads the body so the frame
+     * is categorised even when it carries no free text (e.g. a bare ">=" radio
+     * tag), and the phone's station card shows it too (its text is this feed). */
+    {
+        char tl[72], c[56], body[64];
+        if(in.has_wx)        wxSummary(&in, c, (int) sizeof(c));
+        else { strncpy(c, in.text, sizeof(c) - 1); c[sizeof(c) - 1] = '\0'; }
+        if(in.mice_msg[0] != '\0' && c[0] != '\0')
+            snprintf(body, sizeof(body), "%s %s", in.mice_msg, c);
+        else if(in.mice_msg[0] != '\0')
+            snprintf(body, sizeof(body), "%s", in.mice_msg);
+        else
+            snprintf(body, sizeof(body), "%s", c);
+        if(in.kind == APRS_KIND_MESSAGE)
+            snprintf(tl, sizeof(tl), "%s>%s %s", in.src, in.name, body);
+        else
+            snprintf(tl, sizeof(tl), "%s %s %s", who, kindName(in.kind), body);
+        aprsmsg_noteTraffic(tl);
+    }
+    if(in.has_wx)
+    {
+        /* decoded weather (station symbol '_'): wind, temperature/humidity,
+         * pressure/rain, each present field only (F6DDS-3 and the like) */
+        if(in.wx_wdir >= 0)
+        {
+            if(in.wx_gust >= 0)
+                declog_add(&e, DL_MOVE, "vent %03d %dkm/h raf %d",
+                           in.wx_wdir, in.wx_wspd, in.wx_gust);
+            else
+                declog_add(&e, DL_MOVE, "vent %03d %dkm/h", in.wx_wdir, in.wx_wspd);
+        }
+        if((in.wx_temp != WX_NONE) && (in.wx_hum >= 0))
+            declog_add(&e, DL_METEO, "temp %dC hum %d", in.wx_temp, in.wx_hum);
+        else if(in.wx_temp != WX_NONE)
+            declog_add(&e, DL_METEO, "temp %dC", in.wx_temp);
+        else if(in.wx_hum >= 0)
+            declog_add(&e, DL_METEO, "hum %d", in.wx_hum);
+        if((in.wx_press >= 0) && (in.wx_rain >= 0))
+            declog_add(&e, DL_METEO, "%dhPa pluie %d.%dmm",
+                       in.wx_press, in.wx_rain / 10, in.wx_rain % 10);
+        else if(in.wx_press >= 0)
+            declog_add(&e, DL_METEO, "press %dhPa", in.wx_press);
+        else if(in.wx_rain >= 0)
+            declog_add(&e, DL_METEO, "pluie %d.%dmm", in.wx_rain / 10, in.wx_rain % 10);
     }
     if(in.has_course || in.has_alt)
     {

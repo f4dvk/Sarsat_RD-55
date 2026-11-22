@@ -22,10 +22,12 @@
 #define CMD_WKUP  0xAB   /* Release power down     */
 #define CMD_PDWN  0xB9   /* Power down             */
 #define CMD_EXADD 0xB7   /* Enter 4-byte addr mode */
+#define CMD_EBLOCK 0xD8  /* Erase 64kB block       */
 #define CMD_ECHIP 0xC7   /* Full chip erase        */
 
-static const size_t PAGE_SIZE = 256;
-static const size_t SECT_SIZE = 4096;
+static const size_t PAGE_SIZE  = 256;
+static const size_t SECT_SIZE  = 4096;
+static const size_t BLOCK_SIZE = 65536;
 
 
 /**
@@ -196,13 +198,22 @@ static int nvm_api_erase(const struct nvmDevice *dev, uint32_t offset, size_t si
     int ret = 0;
     while(size > 0)
     {
+        /* A 64 kB block erase (one command, one chip-internal erase) clears
+         * 16 sectors far faster than 16 separate 4 kB sector erases -- used
+         * whenever the span is block-aligned and at least a full block, so a
+         * large area (an SSTV picture) is cleared in a few erases instead of
+         * dozens. The tail (or any sub-block / unaligned span) falls back to
+         * the 4 kB sector erase, which keeps the driver's 4 kB alignment
+         * contract for every other caller. */
+        bool   block = ((offset % BLOCK_SIZE) == 0) && (size >= BLOCK_SIZE);
+        size_t step  = block ? BLOCK_SIZE : SECT_SIZE;
+
         // Write enable, has to be issued for each erase operation
         enableWrite(cfg);
 
-        // Sector erase
         const uint8_t command[] =
         {
-            CMD_ESECT,              // Command
+            block ? CMD_EBLOCK : CMD_ESECT,   // Command
 #ifdef CONFIG_W25Qx_EXT_ADDR
             (offset >> 24) & 0xFF,  // Address 31:24
 #endif
@@ -215,12 +226,14 @@ static int nvm_api_erase(const struct nvmDevice *dev, uint32_t offset, size_t si
         spi_send(cfg->spi, command, sizeof(command));
         gpioPin_set(&cfg->cs);
 
-        ret = waitUntilReady(cfg, 500);
+        /* 4 kB sector: ~45 ms typical, 400 ms max; 64 kB block: ~150 ms
+         * typical, up to 2 s max -- the timeout covers the block's worst case */
+        ret = waitUntilReady(cfg, block ? 2500 : 500);
         if(ret < 0)
             break;
 
-        size -= SECT_SIZE;
-        offset += SECT_SIZE;
+        size -= step;
+        offset += step;
     }
 
     spi_release(cfg->spi);

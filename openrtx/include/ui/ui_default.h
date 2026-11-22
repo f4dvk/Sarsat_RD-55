@@ -59,6 +59,7 @@ enum uiScreen
     SARSAT_NOUHF,
     MODES_LAUNCHER,
     MAIN_DECODER,
+    MENU_HISTORY,                 /* cross-mode history of the last frames */
     MENU_SQLMES,
     MENU_BOOTNAME,
     MENU_AMBE,
@@ -305,6 +306,8 @@ typedef struct ui_state_t
     uint8_t   dec_view;           /* 0 = list, 1 = level, 2 = detail      */
     bool      dec_fin;            /* frequency entry in a mode (#): digits in v6_digits / v6_ndigits */
     uint32_t  dec_seq;            /* last entry sequence seen             */
+    uint8_t   hist_sel;           /* cross-mode history: selected entry   */
+    bool      hist_detail;        /* history: showing the full card       */
     uint32_t  aprs_seq;           /* background APRS: last entry seen      */
     long long aprs_pop_until;     /* APRS popup deadline (getTick), 0 = none */
     freq_t    dec_prev_rx;        /* VFO before the mode retuned it       */
@@ -402,6 +405,7 @@ modeDef_t;
 const modeDef_t *_ui_modeDef(uint8_t kind);
 void _ui_drawLauncher(ui_state_t *ui);
 void _ui_drawDecoder(ui_state_t *ui);
+void _ui_drawHistory(ui_state_t *ui);
 
 /* Background APRS popup times, s (settings.aprs_popup indexes it, 0 = 10 s
  * so that older settings get the v6 default; 0 s = no popup) */

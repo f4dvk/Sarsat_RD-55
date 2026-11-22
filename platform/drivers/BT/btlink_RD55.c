@@ -11,6 +11,7 @@
 #include "rtx/sstvsend.h"
 #include "rtx/aprsmsg.h"
 #include "core/crc.h"
+#include "interfaces/delays.h"
 
 #define FRAME_MAX   (4 + 4 + BTLINK_MAX_DATA + 2)
 #define FRAME_GAP   500         /* ms: an unfinished frame is dropped       */
@@ -21,6 +22,8 @@ static uint16_t have    = 0;
 static uint32_t lastMs  = 0;
 
 static bool     active  = false;        /* between BEGIN and END            */
+static uint32_t photoMs = 0;            /* last picture-protocol frame      */
+
 static uint32_t total   = 0, next = 0;
 static uint16_t stored  = 0;
 static bool     done    = false;        /* a picture was stored: not told yet */
@@ -38,8 +41,8 @@ static void wr32(uint8_t *p, uint32_t v)
 
 static void sendFrame(uint8_t type, uint8_t seq, const uint8_t *payload, uint8_t len)
 {
-    uint8_t out[4 + 92 + 2];
-    if(len > 92) return;
+    uint8_t out[4 + 168 + 2];
+    if(len > 168) return;
     out[0] = BTLINK_SOF;
     out[1] = type;
     out[2] = seq;
@@ -80,9 +83,69 @@ static uint8_t statusOf(int ret)
     }
 }
 
+/* STNRX payload for a heard station; returns its length. */
+/* Station GEOMETRY only (position, symbol, movement) -- kept small so the BLE
+ * module delivers it reliably. The text (comment, telemetry) travels on the
+ * reliable traffic feed instead: a big STNRX was being dropped for stations
+ * with a long comment, which then showed "no position" (user 2026-11-21). */
+static uint8_t stnPayload(const aprsmsg_stn_t *stn, uint8_t *r)
+{
+    memset(r, 0, 61);
+    memcpy(r, stn->src, 9);
+    r[10] = (uint8_t) stn->lat_e5;        r[11] = (uint8_t)(stn->lat_e5 >> 8);
+    r[12] = (uint8_t)(stn->lat_e5 >> 16); r[13] = (uint8_t)(stn->lat_e5 >> 24);
+    r[14] = (uint8_t) stn->lon_e5;        r[15] = (uint8_t)(stn->lon_e5 >> 8);
+    r[16] = (uint8_t)(stn->lon_e5 >> 16); r[17] = (uint8_t)(stn->lon_e5 >> 24);
+    r[18] = (uint8_t) stn->symTable;
+    r[19] = (uint8_t) stn->symCode;
+    r[20] = (uint8_t) stn->course;       r[21] = (uint8_t)(stn->course >> 8);
+    r[22] = (uint8_t) stn->speed_kmh;    r[23] = (uint8_t)(stn->speed_kmh >> 8);
+    r[24] = (uint8_t) stn->alt_m;        r[25] = (uint8_t)(stn->alt_m >> 8);
+    r[26] = (uint8_t)(stn->alt_m >> 16); r[27] = (uint8_t)(stn->alt_m >> 24);
+    r[28] = (uint8_t) stn->dist_m;       r[29] = (uint8_t)(stn->dist_m >> 8);
+    r[30] = (uint8_t)(stn->dist_m >> 16);r[31] = (uint8_t)(stn->dist_m >> 24);
+    r[32] = (uint8_t) stn->brg;          r[33] = (uint8_t)(stn->brg >> 8);
+    r[34] = stn->hasGeo ? 1 : 0;
+    memcpy(r + 35, stn->via, 25);
+    r[60] = stn->hasPos ? 1 : 0;         /* 0 = heard, no position (list only) */
+    return 61;                           /* geometry only; text goes on the traffic feed */
+}
+
+/* MSGRX payload for a received message; returns its length. */
+static uint8_t msgPayload(const char *src, const char *no, const char *text, uint8_t *r)
+{
+    memset(r, 0, 18 + 68);
+    strncpy((char *) r, src, 9);
+    strncpy((char *) (r + 10), no, 7);
+    size_t n = strlen(text);
+    if(n > 67) n = 67;
+    memcpy(r + 18, text, n);
+    return (uint8_t) (18 + n);
+}
+
+/* MSGSTATE change tracking for the poll reply */
+static uint8_t pollSt = 0xFF, pollSeq = 0, pollTries = 0;
+
+/* A station's geometry (STNRX) is sent 3x: the BLE module silently drops a
+ * notification now and then, and a station heard only once would otherwise
+ * lose its position for good (its single STNRX gone), showing "no position" in
+ * the app while the radio itself has the fix (user 2026-11-21, ON7RD et al.).
+ * The app updates a station by callsign, so a duplicate is idempotent. */
+static aprsmsg_stn_t stnHold;
+static uint8_t       stnHoldLeft = 0;
+
 static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
 {
     uint8_t r[16];
+
+    /* a picture transfer owns the thin radio -> phone pipe: its frames
+     * mark the moment, and the APRS pushes hold off (the station frames
+     * were stealing the block acknowledgements' bandwidth). Only the
+     * transfer's own frames (BEGIN + the DATA blocks) arm this -- a HELLO
+     * status poll, which the app sends every few seconds, must NOT, or it
+     * would stall the station pushes for 2 s each time (user, 2026-11-21:
+     * "2 stations, pause, reprise"). */
+    if((type == BTL_BEGIN) || (type == BTL_DATA)) photoMs = (uint32_t) getTick();
 
     switch(type)
     {
@@ -197,6 +260,46 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
             reply(type, seq, r, 2);
             break;
 
+        /* the app asks for the next pending item; reply with exactly one, so
+         * it travels as a REPLY (the module delivers those, unlike idle
+         * notifications). Priority: a message-machine change, then a station,
+         * then a received message, else an empty poll reply. */
+        case BTL_POLL:
+        {
+            uint8_t st = aprsmsg_state(), sq = aprsmsg_seq(), tr = aprsmsg_tries();
+            if((st != pollSt) || (sq != pollSeq) || (tr != pollTries))
+            {
+                pollSt = st; pollSeq = sq; pollTries = tr;
+                reply(BTL_MSGSTATE, seq, r, msgState(r));
+                break;
+            }
+            if((stnHoldLeft > 0) || aprsmsg_takeStation(&stnHold))
+            {
+                if(stnHoldLeft == 0) stnHoldLeft = 3;   /* send this geometry 3x */
+                uint8_t sr[61];
+                uint8_t n = stnPayload(&stnHold, sr);
+                reply(BTL_STNRX, seq, sr, n);
+                stnHoldLeft--;
+                break;
+            }
+            char src[10], no[8], text[68];
+            if(aprsmsg_takeRx(src, no, text))
+            {
+                uint8_t mr[18 + 68];
+                uint8_t n = msgPayload(src, no, text, mr);
+                reply(BTL_MSGRX, seq, mr, n);
+                break;
+            }
+            char tl[64];
+            if(aprsmsg_takeTraffic(tl, sizeof(tl)))
+            {
+                reply(BTL_TRAFFIC, seq, (const uint8_t *) tl, (uint8_t) strlen(tl));
+                break;
+            }
+            reply(BTL_POLL, seq, r, 0);     /* nothing pending */
+            break;
+        }
+
         default:
             break;
     }
@@ -207,31 +310,23 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
  * changed (a disconnected application catches up with a MSGSTATE query),
  * and every APRS message received for this station.
  */
+/*
+ * The module loses radio -> phone data when pushed (measured: it drains a
+ * BLE notification every ~15 ms and buffers little): unsolicited frames
+ * leave one at a time, at least 120 ms apart.
+ */
+/*
+ * Nothing is pushed unsolicited any more: the module drops radio -> phone
+ * notifications when the link is idle (measured 2026-11-21: 30+ station frames
+ * sent, 2 arrived). The app pulls everything with BTL_POLL instead, and the
+ * replies -- which follow the phone's own write -- are delivered reliably.
+ * This is only kept to release a stale picture transfer, polled by the bt task.
+ */
 void btlink_pushAprs(void)
 {
-    static uint8_t lastSt = 0xFF, lastSeq = 0, lastTries = 0;
-    uint8_t st = aprsmsg_state(), sq = aprsmsg_seq(), tr = aprsmsg_tries();
-    if((st != lastSt) || (sq != lastSeq) || (tr != lastTries))
-    {
-        lastSt    = st;
-        lastSeq   = sq;
-        lastTries = tr;
-        uint8_t r[14];
-        sendFrame(BTL_MSGSTATE, 0, r, msgState(r));
-    }
-
-    char src[10], no[8], text[68];
-    if(aprsmsg_takeRx(src, no, text))
-    {
-        uint8_t r[10 + 8 + 68];
-        memset(r, 0, sizeof(r));
-        strncpy((char *) r, src, 9);
-        strncpy((char *) (r + 10), no, 7);
-        size_t n = strlen(text);
-        if(n > 67) n = 67;
-        memcpy(r + 18, text, n);
-        sendFrame(BTL_MSGRX, 0, r, (uint8_t) (18 + n));
-    }
+    uint32_t now = (uint32_t) getTick();
+    if(active && (photoMs != 0) && ((uint32_t) (now - photoMs) > 3000u))
+        active = false;
 }
 
 void btlink_rx(const uint8_t *data, size_t len, uint32_t nowMs)

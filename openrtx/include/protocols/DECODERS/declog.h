@@ -17,7 +17,9 @@
 extern "C" {
 #endif
 
-#define DECLOG_ITEMS   8
+#define DECLOG_ITEMS   6   /* live log depth; held twice (log_ + the UI snap),
+                            * trimmed 8->6 to pay back the history's RAM and
+                            * keep the heap at its proven-safe level (RD-55) */
 #define DECLOG_LINES   8
 #define DECLOG_CHARS   26          /* 25 glyphs + NUL */
 
@@ -62,6 +64,22 @@ typedef struct
 }
 declog_t;
 
+/* Persistent cross-mode history: the last frames decoded, every kind mixed,
+ * kept across mode changes and screen exits (the live log above is reset when
+ * the decoder changes). Newest first, a repeat of a stored (kind,key) moves
+ * back to the top. Filled by declog_push(), read by the history screen. */
+/* 5 entries: the RD-55 has only ~16 KB of heap and a full declog_entry_t is
+ * 248 B. Ten entries (2.5 KB) starved the heap and the boot threads failed to
+ * get their stacks -> boot loop (user, 2026-11-21). Five keeps ~15 KB of heap,
+ * well clear of the ~14 KB floor where boot starts failing. */
+#define DECLOG_HIST   3
+typedef struct
+{
+    uint8_t        kind;           /* enum decoderKind of the frame        */
+    declog_entry_t e;
+}
+declog_histItem_t;
+
 void     declog_begin(uint8_t kind);
 /* Like declog_begin() but keeps the stored entries when the log already
  * belongs to that decoder (background APRS, then the APRS mode). */
@@ -77,6 +95,29 @@ void     declog_get(declog_t *out);
 uint32_t declog_seq(void);
 /* Newest entry and the number of frames pushed, false when empty */
 bool     declog_getTop(declog_entry_t *out, uint32_t *total);
+
+/* Cross-mode history, newest first. Read one item at a time (no full-snapshot
+ * buffer: the history screen copies only the entries it draws, keeping RAM
+ * low). declog_histAt() copies item i (0 = newest) under the lock. */
+uint8_t  declog_histCount(void);
+bool     declog_histAt(uint8_t i, declog_histItem_t *out);
+
+/* Push a frame straight into the cross-mode history, for decoders that keep
+ * their own report instead of the declog screen (SARSAT). Fills tick and
+ * count (a stored key is refreshed and counted). rssi comes in the entry. */
+void     declog_histPush(uint8_t kind, const declog_entry_t *e);
+
+/* Changes counter of the history (one per push), for the flash auto-save */
+uint32_t declog_histStamp(void);
+
+/* Persistence: append one stored item at boot (oldest last, tick set to 0,
+ * shown as "mem"), called by the platform NVM load with the items it read. */
+void     declog_histLoadItem(uint8_t kind, const declog_entry_t *e);
+
+/* Flash backend, platform-provided (weak defaults do nothing): load at boot,
+ * save (0 = done). Called by openrtx_init() and the state task auto-save. */
+void     declog_histNvmLoad(void);
+int      declog_histNvmSave(void);
 
 /* Receiver level stored with a pushed entry, dBm, 0 = unknown. Weak default
  * (host bench) returns 0, the firmware gives rtx_getRssiPeak() (rtx.cpp). */

@@ -16,6 +16,7 @@
 #include "core/threads.h"
 #include "core/state.h"
 #include "core/ui.h"
+#include "protocols/DECODERS/declog.h"
 #ifdef PLATFORM_LINUX
 #include <stdlib.h>
 #endif
@@ -29,6 +30,7 @@ void openrtx_init()
     platform_init();    // Initialize low-level platform drivers
     crumbs_init();      // Freeze record of the previous run, if any
     state_init();       // Initialize radio state
+    declog_histNvmLoad();   // HISTO of the previous runs, from the flash
 
     gfx_init();         // Initialize display and graphics driver
     kbd_init();         // Initialize keyboard driver
