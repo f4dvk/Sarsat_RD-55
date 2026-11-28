@@ -42,6 +42,36 @@
  *               position is present, else list only, no map pin)
  * A reconnected application sends MSGSTATE once to catch up on the ack.
  *
+ * Remote head (the app watches and drives the radio; every decode stays in
+ * the radio, the app only mirrors it):
+ *
+ *   16 POLL, empty reply = radio status (was length 0; an old app ignores it):
+ *               freq(4 Hz) rssi(2 s16 dBm) kind(1: decoder, FF = none)
+ *               flags(1: b0 decoder running, b1 SSTV TX on air)
+ *               sstvState(1: enum sstvSendState) sstvPct(1)
+ *               rxmode(1): FM channel only, else FF -- b0-1 modulation
+ *               (0 FM, 1 DISC, 2 AM), b4 narrow (0 = wide)
+ *   18 DECRX    one decoder-log entry (declog), served by POLL after MSGRX,
+ *               before TRAFFIC -- the mirror of the radio's decode screen:
+ *               kind(1) sub(1) rssi(1 s8) count(2) key(4) geo(1) brg(2)
+ *               dist(4) symT(1) symC(1) nlines(1) then nlines x
+ *               [color(1) len(1) text[len]] (colors: declog.h DL_*)
+ *   19 IMGINFO  -            -> state(1: 0 none, 1 receiving, 2 done) w(1)
+ *               h(1) fmt(1: 1 = RGB332) srcLine(2) srcHeight(2) lines(4)
+ *               images(2) mode[14]       (the SSTV picture being received)
+ *   1A IMGREAD  row(1)       -> row(1) pix[w]  one picture row (RGB332);
+ *               reply of length 1 = no picture to read
+ *   1B SSTVTX   mode(1: enum sstvMode, FF = stop) -> status(1)  transmit the
+ *               stored picture now (the radio must sit in FM); progress and
+ *               outcome travel in the POLL status (sstvState / sstvPct)
+ *   1C MODESET  kind(1: enum decoderKind, FF = back to FM) freq(4, 0 = the
+ *               mode's own) [rxmode(1), optional: as in the POLL status,
+ *               FF = keep -- FM channels only] -> status(1)  switch the
+ *               radio -- its screen follows, as if picked on the launcher;
+ *               applied by the UI thread within ~100 ms when the radio sits
+ *               on a main screen (not inside a menu), watch the POLL status
+ *               to confirm
+ *
  * BEGIN erases the room for the picture (some seconds for a large one) and
  * answers when it is done. DATA must come in rising order: `next` is the
  * offset the radio expects, a block already written is acknowledged again, so
@@ -65,7 +95,9 @@ extern "C" {
 
 enum btlinkType   { BTL_HELLO = 1, BTL_BEGIN, BTL_DATA, BTL_END, BTL_ABORT,
                     BTL_MSGSTATE = 0x10, BTL_MSGSEND, BTL_RPTSEND, BTL_SARSEND,
-                    BTL_MSGRX, BTL_STNRX, BTL_POLL, BTL_TRAFFIC };
+                    BTL_MSGRX, BTL_STNRX, BTL_POLL, BTL_TRAFFIC,
+                    BTL_DECRX, BTL_IMGINFO, BTL_IMGREAD, BTL_SSTVTX,
+                    BTL_MODESET };
 /* BTL_POLL (0x16): the app asks for the next pending item; the radio replies
  * with one -- a MSGSTATE change, then a heard station (STNRX), then a received
  * message (MSGRX), then an empty POLL reply when nothing waits. The app polls
@@ -92,6 +124,12 @@ uint16_t btlink_count(void);
 /* Unsolicited APRS pushes (bt task): the machine state when it changed,
  * and the messages received for this station. */
 void btlink_pushAprs(void);
+
+/* Mode request of the app (BTL_MODESET), consumed by the UI thread from
+ * ui_updateFSM: kind = enum decoderKind, 0xFF = leave the mode; freq in Hz,
+ * 0 = the mode's own frequency; rxmode as in the POLL status (b0-1 FM/DISC/
+ * AM, b4 narrow), 0xFF = keep. False when nothing is asked. */
+bool btlink_takeModeRequest(uint8_t *kind, uint32_t *freq, uint8_t *rxmode);
 
 #ifdef __cplusplus
 }

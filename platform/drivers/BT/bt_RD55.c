@@ -49,6 +49,7 @@ static volatile uint16_t ringLost  = 0;         /* bytes that found it full */
 static uint32_t btLastRx    = 0;
 static bool     btWasActive = false;
 static uint32_t btCycleAt   = 0;      /* non-zero while held off for a cycle */
+static uint8_t  btTries     = 0;      /* power cycles since the last traffic */
 
 /* The vector table is C++: its entry is the mangled name (see gps_RD55.c) */
 void USART3_IRQHandler(void) __asm__("_Z17USART3_IRQHandlerv");
@@ -163,6 +164,7 @@ void rd55bt_task(void)
             gpio_setPin(BT_PWR);
             btWasActive = false;        /* arm the watchdog only after traffic */
             btCycleAt   = 0;
+            btTries     = 0;
             btLastRx    = (uint32_t) getTick();
         }
         else
@@ -173,46 +175,79 @@ void rd55bt_task(void)
     }
     if(!linkOn) return;
 
-    // what came in since the last time, in the order it came
-    uint8_t  buf[64];
-    uint16_t n  = 0;
-    uint16_t in = ringIn;
-    while((ringOut != in) && (n < sizeof(buf)))
-    {
-        buf[n++] = ring[ringOut];
-        ringOut  = (uint16_t) ((ringOut + 1u) & (RING - 1u));
-    }
+    // what came in since the last time, in the order it came. Several passes
+    // per tick: 64 bytes each 5 ms capped the picture upload at ~1.5 KB/s
+    // (a 202-byte DATA frame took 16 ms just to cross the ring, 2026-11-24);
+    // up to 6 x 64 = 384 B/tick stays ahead of the 115200 UART (~58 B/5 ms).
     uint32_t now = (uint32_t) getTick();
-    btlink_rx(buf, n, now);
+    uint16_t n   = 0;
+    for(int pass = 0; pass < 6; pass++)
+    {
+        uint8_t  buf[64];
+        uint16_t k  = 0;
+        uint16_t in = ringIn;
+        while((ringOut != in) && (k < sizeof(buf)))
+        {
+            buf[k++] = ring[ringOut];
+            ringOut  = (uint16_t) ((ringOut + 1u) & (RING - 1u));
+        }
+        if(k == 0) break;
+        btlink_rx(buf, k, now);
+        n = (uint16_t) (n + k);
+    }
     (void) btlink_takeDone();       /* permanent link: a stored picture no
                                      * longer switches it off, nor idleness */
 
     /*
      * Stale-link watchdog. The ST17H66 is a transparent UART bridge: its BLE
-     * stack (advertising, supervision timeout) is its own. When the phone drops
-     * the link uncleanly the module can stay "connected" to a dead peer and
-     * never re-advertise, so the app can no longer find it (user 2026-11-21,
-     * had to toggle BT off/on by hand). We power-cycle BT_PWR -- exactly what
-     * the menu does -- but ONLY once a connection that WAS carrying traffic has
-     * gone silent: a module idle-advertising since boot (no traffic yet) is
-     * left alone, and a live, polling link is never cut.
+     * stack (advertising, supervision timeout) is its own. When a central
+     * drops the link uncleanly the module can stay "connected" to a dead peer
+     * and never re-advertise, so the app can no longer find it (user
+     * 2026-11-21, then again 2026-11-24 with the PC bench). We power-cycle
+     * BT_PWR -- exactly what the menu does. Three lessons of 2026-11-24:
+     *  - 1 s off, not 200 ms: a short dip may not truly reset the module;
+     *  - retry: a central that reconnects during recovery and dies during
+     *    service discovery wedges the module again WITHOUT any traffic, and
+     *    a one-shot watchdog then never fires again. After an active link
+     *    goes mute: a cycle at 60 s, then three more at 90 s;
+     *  - insurance: with no traffic at all for 10 min, cycle anyway. A
+     *    healthy idle module just blinks for 1 s, unnoticed; a wedged one
+     *    is never stuck for more than 10 min, hands off the radio.
+     * A live, polling link (~3 polls/s) is never cut.
      */
-    if(n > 0) { btLastRx = now; btWasActive = true; }
+    if(n > 0) { btLastRx = now; btWasActive = true; btTries = 0; }
     if(btCycleAt != 0)
     {
-        if((uint32_t) (now - btCycleAt) >= 200u)   /* module held off ~200 ms */
+        if((uint32_t) (now - btCycleAt) >= 1000u)   /* module held off ~1 s */
         {
             ringIn = 0; ringOut = 0;
+            gpio_setMode(BT_RX, INPUT_PULL_UP);
+            gpio_setMode(BT_TX, ALTERNATE);
             gpio_setPin(BT_PWR);
             btCycleAt   = 0;
             btWasActive = false;
             btLastRx    = now;
         }
     }
-    else if(btWasActive && ((uint32_t) (now - btLastRx) >= 60000u))
+    else
     {
-        gpio_clearPin(BT_PWR);           /* off; set back on after the delay */
-        btCycleAt = (now != 0) ? now : 1;
+        uint32_t silence = (uint32_t) (now - btLastRx);
+        uint32_t limit;
+        if(btWasActive)                        limit = 60000u;   /* mute link */
+        else if((btTries >= 1) && (btTries <= 3)) limit = 90000u;   /* retries */
+        else                                   limit = 600000u;  /* insurance */
+        if(silence >= limit)
+        {
+            /* off; set back on after the delay. The UART pins must float
+             * too: PB10 (TX, idle high) back-powers the module through its
+             * input diode and the 2026-11-24 test showed the cycle then
+             * resets nothing -- exactly what portOff() releases. */
+            gpio_clearPin(BT_PWR);
+            gpio_setMode(BT_TX, INPUT);
+            gpio_setMode(BT_RX, INPUT);
+            btCycleAt = (now != 0) ? now : 1;
+            if(btTries < 255) btTries++;
+        }
     }
 
     /*

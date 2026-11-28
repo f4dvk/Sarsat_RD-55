@@ -406,6 +406,8 @@ const modeDef_t *_ui_modeDef(uint8_t kind);
 void _ui_drawLauncher(ui_state_t *ui);
 void _ui_drawDecoder(ui_state_t *ui);
 void _ui_drawHistory(ui_state_t *ui);
+/* frees the decoder screen's results snapshot (heap), off that screen */
+void _ui_decoderRelease(void);
 
 /* Background APRS popup times, s (settings.aprs_popup indexes it, 0 = 10 s
  * so that older settings get the v6 default; 0 s = no popup) */

@@ -8,10 +8,16 @@
 #include "bt_RD55.h"
 #include "drivers/SSTV/sstv_image_RD55.h"
 #include "drivers/NVM/nvmem_RD55.h"
+#include "rtx/rtx.h"
 #include "rtx/sstvsend.h"
 #include "rtx/aprsmsg.h"
+#include "rtx/decoders.h"
 #include "core/crc.h"
+#include "core/state.h"
 #include "interfaces/delays.h"
+#include "protocols/DECODERS/declog.h"
+#include "protocols/DECODERS/sstv_view.h"
+#include "protocols/DECODERS/sstv_tx.h"
 
 #define FRAME_MAX   (4 + 4 + BTLINK_MAX_DATA + 2)
 #define FRAME_GAP   500         /* ms: an unfinished frame is dropped       */
@@ -133,6 +139,43 @@ static uint8_t pollSt = 0xFF, pollSeq = 0, pollTries = 0;
  * The app updates a station by callsign, so a duplicate is idempotent. */
 static aprsmsg_stn_t stnHold;
 static uint8_t       stnHoldLeft = 0;
+
+/* Decoder mirror cursor (declog cross-mode history, declog_bleTake) */
+static uint32_t decStamp = 0;
+
+/* Mode request of the app, consumed by the UI thread (BTL_MODESET) */
+static volatile uint8_t  modeReqKind = 0xFE;     /* 0xFE = none */
+static uint32_t          modeReqFreq = 0;
+static uint8_t           modeReqRx   = 0xFF;     /* 0xFF = keep */
+
+/* Radio status, the payload of an empty POLL reply: freq(4) rssi(2 s16)
+ * kind(1) flags(1) sstvState(1) sstvPct(1). Reads of the shared state are
+ * plain aligned loads: fine for a display refreshed 3x a second. */
+static uint8_t statusPayload(uint8_t *r)
+{
+    uint32_t f  = state.channel.rx_frequency;
+    int32_t  rs = (int32_t) state.rssi;
+    if(rs < -32768) rs = -32768;
+    if(rs > 0)      rs = 0;
+    bool    dec = declog_active();
+    uint8_t sst = sstvsend_state();
+
+    r[0] = (uint8_t) f;         r[1] = (uint8_t) (f >> 8);
+    r[2] = (uint8_t) (f >> 16); r[3] = (uint8_t) (f >> 24);
+    r[4] = (uint8_t) rs;        r[5] = (uint8_t) (rs >> 8);
+    r[6] = dec ? declog_kind() : 0xFF;
+    r[7] = (uint8_t) ((dec ? 1 : 0) | ((sst == SSTVSEND_TX) ? 2 : 0));
+    r[8] = sst;
+    r[9] = sstvsend_percent();
+    /* reception of the FM channel: modulation (FM / DISC / AM) and width,
+     * what the app's VFO card mirrors; meaningless in the other opmodes */
+    if(state.channel.mode == OPMODE_FM)
+        r[10] = (uint8_t) ((state.channel.am ? 2 : (state.channel.discri ? 1 : 0))
+                           | ((state.channel.bandwidth == BW_12_5) ? 0x10 : 0));
+    else
+        r[10] = 0xFF;
+    return 11;
+}
 
 static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
 {
@@ -290,19 +333,113 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
                 reply(BTL_MSGRX, seq, mr, n);
                 break;
             }
+            /* decoder mirror: one declog entry per poll. Built inside the
+             * receive buffer: the POLL frame it held is fully handled, and
+             * reply() copies the payload out before anything else comes in
+             * -- no new stack, no new static (the RD-55 RAM is counted). */
+            uint8_t n2 = declog_bleTake(&decStamp, frame + 4, 160);
+            if(n2 != 0)
+            {
+                reply(BTL_DECRX, seq, frame + 4, n2);
+                break;
+            }
             char tl[64];
             if(aprsmsg_takeTraffic(tl, sizeof(tl)))
             {
                 reply(BTL_TRAFFIC, seq, (const uint8_t *) tl, (uint8_t) strlen(tl));
                 break;
             }
-            reply(BTL_POLL, seq, r, 0);     /* nothing pending */
+            reply(BTL_POLL, seq, r, statusPayload(r));   /* nothing pending:
+                                                            the radio status */
             break;
         }
+
+        case BTL_IMGINFO:
+        {
+            const sstv_view_t *v = sstv_getView();
+            uint8_t ir[28];
+            memset(ir, 0, sizeof(ir));
+            if((v == NULL) || (v->pix == NULL)) ir[0] = 0;
+            else if(v->inProgress)              ir[0] = 1;
+            else                                ir[0] = (v->images > 0) ? 2 : 0;
+            ir[1] = SSTV_VIEW_W;
+            ir[2] = SSTV_VIEW_H;
+            ir[3] = 1;                                   /* RGB332 */
+            if(v != NULL)
+            {
+                ir[4]  = (uint8_t) v->srcLine;   ir[5] = (uint8_t) (v->srcLine >> 8);
+                ir[6]  = (uint8_t) v->srcHeight; ir[7] = (uint8_t) (v->srcHeight >> 8);
+                wr32(ir + 8, v->lines);
+                uint32_t im = v->images;
+                if(im > 0xFFFF) im = 0xFFFF;
+                ir[12] = (uint8_t) im; ir[13] = (uint8_t) (im >> 8);
+                strncpy((char *) (ir + 14), v->mode, 13);
+            }
+            reply(type, seq, ir, 28);
+            break;
+        }
+
+        case BTL_IMGREAD:
+        {
+            const sstv_view_t *v = sstv_getView();
+            uint8_t row = (len >= 1) ? p[0] : 0;
+            if((v == NULL) || (v->pix == NULL) || (row >= SSTV_VIEW_H))
+            {
+                r[0] = row;
+                reply(type, seq, r, 1);                  /* nothing to read */
+                break;
+            }
+            /* one picture row, built in the receive buffer (see DECRX): the
+             * rtx thread may be writing the row at the same moment -- a torn
+             * pixel on a live image, repainted by the next pass */
+            frame[4] = row;
+            memcpy(frame + 5, v->pix + ((size_t) row * SSTV_VIEW_W),
+                   SSTV_VIEW_W);
+            reply(type, seq, frame + 4, 1 + SSTV_VIEW_W);
+            break;
+        }
+
+        case BTL_SSTVTX:
+            if(len < 1) r[0] = BTL_BADREQ;
+            else if(p[0] == 0xFF) { sstvsend_stop(); r[0] = BTL_OK; }
+            else if(p[0] >= SSTV_MODE_N) r[0] = BTL_BADREQ;
+            else
+            {
+                uint8_t  fmt = 0;
+                uint32_t n   = 0;
+                if(!sstvimg_stored(&fmt, &n)) r[0] = BTL_REFUSED;
+                else if(sstvsend_state() == SSTVSEND_TX) r[0] = BTL_BUSY;
+                else { sstvsend_request(p[0]); r[0] = BTL_OK; }
+            }
+            reply(type, seq, r, 1);
+            break;
+
+        case BTL_MODESET:
+            if(len < 5) r[0] = BTL_BADREQ;
+            else if((p[0] != 0xFF) && (p[0] >= DEC_COUNT)) r[0] = BTL_BADREQ;
+            else
+            {
+                modeReqFreq = rd32(p + 1);
+                modeReqRx   = (len >= 6) ? p[5] : 0xFF;
+                modeReqKind = p[0];                      /* kind last: it arms */
+                r[0] = BTL_OK;
+            }
+            reply(type, seq, r, 1);
+            break;
 
         default:
             break;
     }
+}
+
+bool btlink_takeModeRequest(uint8_t *kind, uint32_t *freq, uint8_t *rxmode)
+{
+    if(modeReqKind == 0xFE) return false;
+    *kind   = modeReqKind;
+    *freq   = modeReqFreq;
+    *rxmode = modeReqRx;
+    modeReqKind = 0xFE;
+    return true;
 }
 
 /*

@@ -196,7 +196,7 @@ static uint32_t toneHz(const rtxStatus_t *status)
 
 // audio source of a running transmission, from status->txMcu (radio_UV3x0.cpp)
 #ifdef PLATFORM_RD55
-extern "C" bool radio_rd55ChannelBusy(freq_t freq);
+extern "C" bool radio_rd55ChannelBusy(freq_t freq, uint8_t thr);
 #endif
 #if defined(PLATFORM_DM1701) || defined(PLATFORM_MDUV3x0) || defined(PLATFORM_RD55)
 extern "C" void radio_txAudioSource(void);
@@ -1328,29 +1328,30 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
         if((aprsTxReq || due || queued) && (status->opStatus == RX) && !ptt)
         {
             bool manual = aprsTxReq && !queued;
-            bool busy   = rfSqlOpen && (status->sqlLevel != 0);
-            /* with the squelch setting at 0 the test above is blind: the
-             * background APRS decoder's carrier detector sees the channel
-             * anyway -- an ack transmitted into a digipeater's repeat was
-             * lost (user, 2026-11-20) */
-            {
-                bool run = false, decBusy = false;
-                uint32_t pk2 = 0, bad2 = 0;
-                dec_aprs_stats(&run, &decBusy, &pk2, &bad2);
-                if(run && decBusy) busy = true;
-            }
+            /* Channel busy = the squelch: the user's level, or level 1 when
+             * the setting is 0 (always open), the carrier test of the tone
+             * squelch above. The background decoder's hiss-quieting sense
+             * is not used any more: it could stay on "busy" over an empty
+             * channel until the end of the next reception (user,
+             * 2026-11-28). Level 1 still sees a digipeater's repeat, the
+             * case that sense was added for (2026-11-20). */
+            bool busy   = (status->sqlLevel != 0) ? rfSqlOpen
+                                                  : rtx_squelchCheck(1, true);
 #ifdef PLATFORM_RD55
             // The frame goes out on the APRS channel: when the radio listens
             // somewhere else, that channel is looked at instead (twice a
-            // second at most, each look mutes the reception for 100 ms)
+            // second at most, each look mutes the reception for 170 ms),
+            // with the squelch rule at the same level as above
             if(!cps_rd55_isAprsFreq(status->rxFrequency))
             {
                 static long long peekAt   = 0;
                 static bool      peekBusy = false;
                 if((peekAt == 0) || ((now - peekAt) > 500))
                 {
+                    uint8_t lvl = (status->sqlLevel != 0) ? status->sqlLevel : 1;
                     peekAt   = now;
-                    peekBusy = radio_rd55ChannelBusy(cps_rd55_aprsRxFreq());
+                    peekBusy = radio_rd55ChannelBusy(cps_rd55_aprsRxFreq(),
+                                                     rtx_squelchThreshold(lvl));
                 }
                 busy = peekBusy;
             }

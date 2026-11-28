@@ -20,6 +20,34 @@ static declog_histItem_t hist_[DECLOG_HIST];
 static uint8_t           histN_;
 static uint32_t          histStamp_;
 
+/* Software UTC clock: UTC seconds at tick 0, 0 = not set. One 32-bit word,
+ * written by the GPS thread and read anywhere without a lock. */
+static volatile uint32_t utcBase_;
+
+void declog_setUtc(uint32_t utc)
+{
+    uint32_t base = utc - (uint32_t) (getTick() / 1000);
+    int32_t  d    = (int32_t) (base - utcBase_);
+    /* every RMC lands within the rounding of the tick: follow it only when
+     * it moves by more than a second, the shown minutes do not flicker */
+    if((utcBase_ == 0) || (d > 1) || (d < -1)) utcBase_ = base;
+}
+
+uint32_t declog_utcNow(void)
+{
+    uint32_t base = utcBase_;
+    if(base == 0) return 0;
+    return base + (uint32_t) (getTick() / 1000);
+}
+
+uint32_t declog_entryUtc(const declog_entry_t *e)
+{
+    if(e->utc != 0) return e->utc;
+    uint32_t now = declog_utcNow();
+    if((now == 0) || (e->tick == 0)) return 0;
+    return now - ((uint32_t) getTick() - e->tick) / 1000;
+}
+
 static void histPush(uint8_t kind, const declog_entry_t *e)
 {
     int slot = -1;
@@ -47,6 +75,7 @@ void declog_histPush(uint8_t kind, const declog_entry_t *e)
     pthread_mutex_lock(&mtx);
     declog_entry_t tmp = *e;
     tmp.tick  = (uint32_t) getTick();
+    tmp.utc   = declog_utcNow();
     tmp.count = 1;
     if(e->key != 0)
         for(int i = 0; i < histN_; i++)
@@ -77,6 +106,21 @@ void declog_histLoadItem(uint8_t kind, const declog_entry_t *e)
         hist_[histN_].e.tick = 0;   /* stored frame: age unknown after boot */
         histN_++;
     }
+    pthread_mutex_unlock(&mtx);
+}
+
+void declog_histClear(void)
+{
+    pthread_mutex_lock(&mtx);
+    histN_ = 0;
+    histStamp_++;
+    pthread_mutex_unlock(&mtx);
+}
+
+void declog_histTouch(void)
+{
+    pthread_mutex_lock(&mtx);
+    histStamp_++;
     pthread_mutex_unlock(&mtx);
 }
 
@@ -184,6 +228,7 @@ void declog_push(const declog_entry_t *e)
     log_.e[0]       = *e;
     log_.e[0].seq   = ++log_.seq;
     log_.e[0].tick  = (uint32_t) getTick();
+    log_.e[0].utc   = declog_utcNow();
     log_.e[0].count = count;
     log_.e[0].rssi  = lvl;
     log_.total++;
@@ -229,6 +274,76 @@ bool declog_getTop(declog_entry_t *out, uint32_t *total)
 uint32_t declog_seq(void)
 {
     return log_.seq;
+}
+
+bool declog_active(void)
+{
+    return log_.active;
+}
+
+/* Serialize one entry newer than *lastStamp for the Bluetooth mirror
+ * (btlink DECRX), oldest first so the app sees them in order. It reads the
+ * cross-mode history, not the live log: every declog_push lands there AND
+ * the SARSAT report pushes there directly (declog_histPush), so the mirror
+ * covers every decoder. The cursor is histStamp_ (one per push); a burst
+ * deeper than the history (DECLOG_HIST) loses its oldest frames, and a
+ * key-refresh reorder may repeat an entry -- the app dedups by (kind, key,
+ * count). The payload is built under the lock, straight into the caller's
+ * buffer: no entry copy, no static buffer (the RD-55 heap is counted in
+ * bytes). */
+uint8_t declog_bleTake(uint32_t *lastStamp, uint8_t *buf, uint8_t max)
+{
+    pthread_mutex_lock(&mtx);
+    if(histStamp_ < *lastStamp) *lastStamp = 0;      /* restarted */
+
+    uint32_t d = histStamp_ - *lastStamp;
+    if((d == 0) || (histN_ == 0))
+    {
+        pthread_mutex_unlock(&mtx);
+        return 0;
+    }
+    uint8_t idx = (d > histN_) ? (uint8_t) (histN_ - 1) : (uint8_t) (d - 1);
+    const declog_entry_t *e = &hist_[idx].e;
+    uint8_t kind = hist_[idx].kind;
+    *lastStamp = histStamp_ - idx;
+
+    int16_t lvl = e->rssi;
+    if(lvl < -128) lvl = -128;
+    if(lvl > 0)    lvl = 0;
+
+    buf[0]  = kind;
+    buf[1]  = e->sub;
+    buf[2]  = (uint8_t) (int8_t) lvl;
+    buf[3]  = (uint8_t) e->count;
+    buf[4]  = (uint8_t) (e->count >> 8);
+    buf[5]  = (uint8_t) e->key;
+    buf[6]  = (uint8_t) (e->key >> 8);
+    buf[7]  = (uint8_t) (e->key >> 16);
+    buf[8]  = (uint8_t) (e->key >> 24);
+    buf[9]  = e->hasGeo ? 1 : 0;
+    buf[10] = (uint8_t) e->brg;
+    buf[11] = (uint8_t) (e->brg >> 8);
+    buf[12] = (uint8_t) e->dist_m;
+    buf[13] = (uint8_t) (e->dist_m >> 8);
+    buf[14] = (uint8_t) (e->dist_m >> 16);
+    buf[15] = (uint8_t) (e->dist_m >> 24);
+    buf[16] = (uint8_t) e->symTable;
+    buf[17] = (uint8_t) e->symCode;
+
+    uint8_t pos = 19, lines = 0;
+    for(int i = 0; i < e->nlines; i++)
+    {
+        uint8_t len = (uint8_t) strlen(e->line[i]);
+        if((uint16_t) pos + 2u + len > max) break;   /* keep what fits */
+        buf[pos++] = e->color[i];
+        buf[pos++] = len;
+        memcpy(buf + pos, e->line[i], len);
+        pos += len;
+        lines++;
+    }
+    buf[18] = lines;
+    pthread_mutex_unlock(&mtx);
+    return pos;
 }
 
 void declog_init(declog_entry_t *e, uint32_t key)

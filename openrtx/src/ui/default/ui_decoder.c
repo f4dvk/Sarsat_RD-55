@@ -11,6 +11,7 @@
  *   SSTV      : the picture full screen, status chip on top (5 hides it)
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "ui/ui_default.h"
 #include "ui/ui_theme.h"
@@ -45,8 +46,19 @@ const modeDef_t *_ui_modeDef(uint8_t kind)
 /* launcher cells: the decoder modes plus a trailing "history" cell */
 #define LAUNCH_N   (DEC_COUNT + 1)
 
-/* one snapshot of the results, refreshed at each redraw */
-static declog_t snap;
+/* One snapshot of the results, refreshed at each redraw. On the heap, only
+ * while the decoder screen is shown: on the RD-55 the VFO audio spectrum
+ * holds ~6 KB of heap meanwhile (given back when a decoder mode starts), and
+ * a static copy next to it plus the 10-item history left too little heap:
+ * boot loop (user, 2026-11-28). */
+static declog_t *snapP = NULL;
+#define snap (*snapP)
+
+void _ui_decoderRelease(void)
+{
+    free(snapP);
+    snapP = NULL;
+}
 
 static void fmtFreq(uint32_t hz, char *buf, size_t len)
 {
@@ -80,11 +92,55 @@ static void fmtAge(uint32_t ms, char *buf, size_t len)
     else              snprintf(buf, len, "%luh", (unsigned long) (s / 3600));
 }
 
-/* age of a history item; restored from flash (tick 0): age unknown */
+/* day and month of a count of days since 1970 (H. Hinnant) */
+static void civilDay(uint32_t days, unsigned *d, unsigned *m)
+{
+    uint32_t z   = days + 719468u;
+    uint32_t era = z / 146097u;
+    uint32_t doe = z - era * 146097u;
+    uint32_t yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+    uint32_t doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+    uint32_t mp  = (5u * doy + 2u) / 153u;
+    *d = doy - (153u * mp + 2u) / 5u + 1u;
+    *m = (mp < 10u) ? mp + 3u : mp - 9u;
+}
+
+/*
+ * When an entry was received. Once the GPS gave the time (declog.h): its
+ * local time (Display -> UTC offset), "HH:MM" today, otherwise its date,
+ * "dd/mm HH:MM" when the buffer has room (12) else "dd/mm" -- a stored frame
+ * read before the GPS time is back counts as another day. Without a time:
+ * its age, "mem" for a stored frame.
+ */
+static void fmtWhen(const declog_entry_t *e, char *buf, size_t len)
+{
+    uint32_t u = declog_entryUtc(e);
+    if(u == 0)
+    {
+        if(e->tick == 0) snprintf(buf, len, "mem");
+        else             fmtAge((uint32_t) getTick() - e->tick, buf, len);
+        return;
+    }
+
+    int32_t  tz  = (int32_t) state.settings.utc_timezone * 1800;
+    uint32_t lt  = (uint32_t) ((int32_t) u + tz);
+    uint32_t now = declog_utcNow();
+    unsigned hh  = (unsigned) ((lt / 3600u) % 24u), mm = (unsigned) ((lt / 60u) % 60u);
+
+    if((now != 0) && ((lt / 86400u) == ((uint32_t) ((int32_t) now + tz) / 86400u)))
+    {
+        snprintf(buf, len, "%02u:%02u", hh, mm);
+        return;
+    }
+    unsigned d, m;
+    civilDay(lt / 86400u, &d, &m);
+    if(len >= 12) snprintf(buf, len, "%02u/%02u %02u:%02u", d, m, hh, mm);
+    else          snprintf(buf, len, "%02u/%02u", d, m);
+}
+
 static void histAge(const declog_histItem_t *it, char *buf, size_t len)
 {
-    if(it->e.tick == 0) snprintf(buf, len, "mem");
-    else                fmtAge((uint32_t) getTick() - it->e.tick, buf, len);
+    fmtWhen(&it->e, buf, len);
 }
 
 /* ------------------------------------------------------------------------
@@ -379,7 +435,7 @@ static void drawList(ui_state_t *ui, bool flash)
 
     /* position, age and the receiver level when the entry was decoded */
     char l[32], age[8];
-    fmtAge((uint32_t) getTick() - snap.e[sel].tick, age, sizeof(age));
+    fmtWhen(&snap.e[sel], age, sizeof(age));
     if(snap.e[sel].rssi != 0)
         snprintf(l, sizeof(l), "%ddBm %u/%u %s", (int) snap.e[sel].rssi, sel + 1, n, age);
     else
@@ -446,7 +502,7 @@ static void drawDetail(ui_state_t *ui)
     const declog_entry_t *e = &snap.e[sel];
 
     char l[36], age[8];
-    fmtAge((uint32_t) getTick() - e->tick, age, sizeof(age));
+    fmtWhen(e, age, sizeof(age));
     if(e->rssi != 0)
         snprintf(l, sizeof(l), "%ddBm x%u %s", (int) e->rssi, e->count, age);
     else
@@ -670,9 +726,12 @@ void _ui_drawHistory(ui_state_t *ui)
         return;
     }
 
-    /* list: mode tag (its colour) + the title line, the selection on a band */
+    /* list: mode tag (its colour) + the title line, the selection on a band;
+     * scrolled so that the selection stays in view (5 rows for 10 items) */
+    const uint8_t rows = (uint8_t) ((BODY_BOT - (BODY_Y + 6) - 11) / 12 + 1);
+    uint8_t first = (ui->hist_sel >= rows) ? (uint8_t) (ui->hist_sel - rows + 1) : 0;
     int16_t y = BODY_Y + 6;
-    for(uint8_t i = 0; (i < n) && (y + 11 <= BODY_BOT); i++)
+    for(uint8_t i = first; (i < n) && (y + 11 <= BODY_BOT); i++)
     {
         if(!declog_histAt(i, &it)) break;
         bool sel = (i == ui->hist_sel);
@@ -687,7 +746,7 @@ void _ui_drawHistory(ui_state_t *ui)
         y = (int16_t) (y + 12);
     }
 
-    char foot[28], age[8];
+    char foot[28], age[12];
     if(declog_histAt(ui->hist_sel, &it))
     {
         histAge(&it, age, sizeof(age));
@@ -698,6 +757,13 @@ void _ui_drawHistory(ui_state_t *ui)
 
 void _ui_drawDecoder(ui_state_t *ui)
 {
+    if(snapP == NULL) snapP = (declog_t *) malloc(sizeof(declog_t));
+    if(snapP == NULL)
+    {
+        gfx_clearScreen();
+        th_textC(SCREEN_W / 2, SCREEN_H / 2, FONT_SIZE_8PT, th_alert, "memoire pleine");
+        return;                         /* tried again at the next redraw */
+    }
     declog_get(&snap);
     gfx_clearScreen();
     th_setColor(th_modeColor(ui->dec_kind));

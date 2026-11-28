@@ -9,12 +9,33 @@
 #include <minmea.h>
 #include <stdio.h>
 #include "core/state.h"
+#include "protocols/DECODERS/declog.h"
 #include <string.h>
 #include <stdbool.h>
 
 #define KNOTS2KMH(x) ((((int) x) * 1852) / 1000)
 
 static bool gpsEnabled = false;
+
+/* UTC seconds since 1970 of an RMC date (two-digit year) and time; 0 when
+ * the date is not plausible. Days from the civil date (H. Hinnant). */
+static uint32_t rmcToUtc(const struct minmea_sentence_rmc *f)
+{
+    int y = 2000 + f->date.year, m = f->date.month, d = f->date.day;
+    if((f->date.year < 24) || (f->date.year > 99) || (m < 1) || (m > 12) ||
+       (d < 1) || (d > 31) || (f->time.hours < 0) || (f->time.hours > 23) ||
+       (f->time.minutes < 0) || (f->time.minutes > 59) ||
+       (f->time.seconds < 0) || (f->time.seconds > 60))
+        return 0;
+    y -= (m <= 2) ? 1 : 0;
+    int era = y / 400;
+    int yoe = y - era * 400;
+    int doy = (153 * (m + ((m > 2) ? -3 : 9)) + 2) / 5 + d - 1;
+    int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int32_t days = era * 146097 + doe - 719468;
+    return (uint32_t) days * 86400u + (uint32_t) (f->time.hours * 3600 +
+           f->time.minutes * 60 + f->time.seconds);
+}
 
 #ifdef CONFIG_RTC
 static bool rtcSyncDone = false;
@@ -91,6 +112,12 @@ void gps_task(const struct gpsDevice *dev)
                 if(frame.valid)
                     syncRtc(gps_data.timestamp);
                 #endif
+                // time of the decoded frames (declog.h), no RTC needed
+                if(frame.valid)
+                {
+                    uint32_t utc = rmcToUtc(&frame);
+                    if(utc != 0) declog_setUtc(utc);
+                }
             }
         }
         break;

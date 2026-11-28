@@ -18,7 +18,11 @@
 #define EEEP_PAGE_ACTIVE      (0x000000FF)
 #define EEEP_PAGE_INACTIVE    (0x00000000)
 #define EEEP_PAGE_HDR_SIZE    sizeof(uint32_t)
-#define EEEP_MAX_ENTRIES      (8)
+/* Distinct records a page swap can carry over. 8 was too few for the RD-55
+ * (VFO A/B, settings, layout, beacon text, report recipient, directory and
+ * the history records = 11): the swap of a full page failed with -ENOSPC
+ * and no setting was saved any more (found 2026-11-28). */
+#define EEEP_MAX_ENTRIES      (16)
 
 enum RecordStatus
 {

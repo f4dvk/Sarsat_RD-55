@@ -46,7 +46,8 @@ class BleTransport(private val context: Context) : Transport {
 
     private var gatt: BluetoothGatt? = null
     private var char: BluetoothGattCharacteristic? = null
-    private var chunk = 20
+    var chunk = 20
+        private set
     private var written: CompletableDeferred<Boolean>? = null
     @Volatile private var closed = false
 

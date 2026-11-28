@@ -17,9 +17,11 @@
 extern "C" {
 #endif
 
-#define DECLOG_ITEMS   6   /* live log depth; held twice (log_ + the UI snap),
-                            * trimmed 8->6 to pay back the history's RAM and
-                            * keep the heap at its proven-safe level (RD-55) */
+#define DECLOG_ITEMS   5   /* live log depth; held twice (log_ + the UI snap,
+                            * the latter on the heap in the decoder screen
+                            * only), trimmed 8->6->5 to pay back the 10-item
+                            * history and keep the heap at its proven-safe
+                            * level (RD-55) */
 #define DECLOG_LINES   8
 #define DECLOG_CHARS   26          /* 25 glyphs + NUL */
 
@@ -46,6 +48,9 @@ typedef struct
     uint32_t dist_m;                  /* distance from here                */
     uint8_t  color[DECLOG_LINES];
     char     line[DECLOG_LINES][DECLOG_CHARS];
+    uint32_t utc;                     /* UTC seconds of the last update, 0 =
+                                       * unknown (no GPS time yet); last so
+                                       * older stored items stay a prefix */
 }
 declog_entry_t;
 
@@ -68,11 +73,13 @@ declog_t;
  * kept across mode changes and screen exits (the live log above is reset when
  * the decoder changes). Newest first, a repeat of a stored (kind,key) moves
  * back to the top. Filled by declog_push(), read by the history screen. */
-/* 5 entries: the RD-55 has only ~16 KB of heap and a full declog_entry_t is
- * 248 B. Ten entries (2.5 KB) starved the heap and the boot threads failed to
- * get their stacks -> boot loop (user, 2026-11-21). Five keeps ~15 KB of heap,
- * well clear of the ~14 KB floor where boot starts failing. */
-#define DECLOG_HIST   3
+/* 10 entries (~2.5 KB). On 2026-11-21 ten entries starved the RD-55 heap
+ * (boot loop) because the history was then held twice and the audio spectrum
+ * buffers were static; both are gone since 2026-11-22 (heap ~20.7 KB at 3
+ * entries), so ten leave ~19 KB, clear of the ~15.7 KB proven on the radio
+ * and of the ~14 KB floor where boot starts failing. On the RD-55 the items
+ * are saved in their own flash sectors (nvmem_RD55.c), not in the EEEP. */
+#define DECLOG_HIST   10
 typedef struct
 {
     uint8_t        kind;           /* enum decoderKind of the frame        */
@@ -93,6 +100,13 @@ void     declog_status(const char *text);
 void     declog_level(uint16_t rms, uint16_t peak, uint16_t dc, uint8_t clip);
 void     declog_get(declog_t *out);
 uint32_t declog_seq(void);
+bool     declog_active(void);
+
+/* Bluetooth mirror (btlink DECRX): serialize the oldest cross-mode history
+ * entry newer than *lastStamp into buf (format in btlink_RD55.h), advance
+ * the cursor, return the payload length (0 = nothing new). Covers every
+ * decoder, SARSAT included. Lines that do not fit are dropped. */
+uint8_t  declog_bleTake(uint32_t *lastStamp, uint8_t *buf, uint8_t max);
 /* Newest entry and the number of frames pushed, false when empty */
 bool     declog_getTop(declog_entry_t *out, uint32_t *total);
 
@@ -113,11 +127,25 @@ uint32_t declog_histStamp(void);
 /* Persistence: append one stored item at boot (oldest last, tick set to 0,
  * shown as "mem"), called by the platform NVM load with the items it read. */
 void     declog_histLoadItem(uint8_t kind, const declog_entry_t *e);
+/* Empties the history in RAM (the saved copy is replaced at the next save) */
+void     declog_histClear(void);
+/* Marks the history changed: the state task saves it a few seconds later */
+void     declog_histTouch(void);
 
 /* Flash backend, platform-provided (weak defaults do nothing): load at boot,
  * save (0 = done). Called by openrtx_init() and the state task auto-save. */
 void     declog_histNvmLoad(void);
 int      declog_histNvmSave(void);
+
+/* Time of the frames. The RD-55 has no RTC: a software clock, set by the GPS
+ * (gps.c, every valid RMC) and kept by the system tick until power-off.
+ * declog_utcNow(): UTC seconds since 1970, 0 while no time was received.
+ * declog_entryUtc(): when the entry was last updated, its stored time or,
+ * for a frame received before the clock was set, the tick counted back from
+ * now; 0 when unknown. */
+void     declog_setUtc(uint32_t utc);
+uint32_t declog_utcNow(void);
+uint32_t declog_entryUtc(const declog_entry_t *e);
 
 /* Receiver level stored with a pushed entry, dBm, 0 = unknown. Weak default
  * (host bench) returns 0, the firmware gives rtx_getRssiPeak() (rtx.cpp). */

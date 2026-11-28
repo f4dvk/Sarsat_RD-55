@@ -74,6 +74,15 @@ _Static_assert(RW_START >= 0x190000u, "write window overlaps stock data");
 _Static_assert(RW_END   <= 0x1FE000u, "write window overlaps stock data");
 _Static_assert((RW_START % SECTOR) == 0 && (RW_END % SECTOR) == 0, "window not sector aligned");
 
+/* The cross-mode history (HISTO): two sectors of its own, just below the
+ * window, in the free run of the factory image (see declog_histNvmSave) */
+#define HIST_START   0x1BE000u
+#define HIST_END     0x1C0000u
+
+_Static_assert(HIST_START >= 0x190000u, "history overlaps stock data");
+_Static_assert(HIST_END   <= RW_START,  "history overlaps the settings window");
+_Static_assert((HIST_END - HIST_START) == 2 * SECTOR, "two history sectors");
+
 /* The picture area: data, then one sector for the marker */
 #define IMG_START    0x1D0000u
 #define IMG_END      0x1F0000u
@@ -96,8 +105,10 @@ _Static_assert(RD55_IMG_SIZE == (IMG_MARK - IMG_START), "RD55_IMG_SIZE");
 #define REC_APRSTEXT 0x0005      /* text of the APRS beacon, RD55_APRS_TEXT_LEN + 1 bytes */
 #define REC_MSGTO    0x0006      /* recipient of the APRS reports, APRSMSG_TO_LEN + 1 bytes */
 #define REC_MSGDIR   0x0007      /* callsign directory, APRSMSG_DIR_N x (APRSMSG_TO_LEN + 1) */
-#define REC_HIST0    0x0008      /* cross-mode history item i (HISTO), REC_HIST0 + i */
-#define REC_HISTN    (REC_HIST0 + DECLOG_HIST)   /* { count, item size } */
+/* 0x0008..0x000B: the history items and their header of the firmwares up to
+ * 2026-11-28, read once to migrate then shrunk to one byte; not to reuse */
+#define REC_OLD_HIST0 0x0008
+#define REC_OLD_HISTN 0x000B
 
 /* Sizes of the stored structures: records of another firmware version with a
  * different layout are ignored instead of being read into the wrong fields */
@@ -152,11 +163,18 @@ static void msgToLoad(void);
 static void msgDirLoad(void);
 static bool flashOk   = false;      /* the known flash answered at start */
 
+static bool inRange(uint32_t address, size_t len, uint32_t start, uint32_t end)
+{
+    if((len == 0) || (len > (end - start))) return false;
+    if(address < start) return false;
+    return (address - start) <= ((end - start) - len);
+}
+
+/* the settings/channels window, or the two history sectors */
 static bool inWindow(uint32_t address, size_t len)
 {
-    if((len == 0) || (len > (RW_END - RW_START))) return false;
-    if(address < RW_START) return false;
-    return (address - RW_START) <= ((RW_END - RW_START) - len);
+    return inRange(address, len, RW_START, RW_END) ||
+           inRange(address, len, HIST_START, HIST_END);
 }
 
 static int guard_read(const struct nvmDevice *dev, uint32_t address, void *data, size_t len)
@@ -362,48 +380,194 @@ void nvm_init()
     traceState(present, usable);
 }
 
-/* Cross-mode history (HISTO) across power cycles: one EEEP record per item
- * (~240 B each, the journal wear-levels itself), a small header record with
- * the count and the item size (a firmware with another layout skips them).
- * One static buffer: the state-task stack is small, and the heap is tight. */
-_Static_assert(sizeof(declog_histItem_t) < 255, "histItem does not fit an EEEP record");
+/*
+ * Cross-mode history (HISTO) across power cycles, in two sectors of its own
+ * (HIST_START, all zeros in the factory image) written in turn: the items,
+ * then a header {magic, sequence, count, item size, CRC} that validates
+ * them. A power cut while writing leaves the other sector, the previous
+ * copy. Items go one at a time through one static buffer: the state-task
+ * stack is small and the heap is tight.
+ *
+ * Up to 2026-11-28 the items were EEEP records (REC_OLD_*): three items and
+ * their header took the EEEP past the 8 records its page swap could carry,
+ * and from the first full page no setting was saved any more. They are read
+ * once into the new sectors, then shrunk to one byte each.
+ */
+#define HIST_A       HIST_START
+#define HIST_B       (HIST_START + SECTOR)
+#define HIST_MAGIC   0x54534948u                /* "HIST" */
 
-struct histHdr { uint8_t n; uint8_t size; };
+struct histHdr
+{
+    uint32_t magic;
+    uint32_t seq;
+    uint8_t  n;
+    uint8_t  pad;
+    uint16_t size;
+    uint16_t crc;
+    uint16_t pad2;
+};
+
+_Static_assert(sizeof(struct histHdr) + DECLOG_HIST * sizeof(declog_histItem_t) <= SECTOR,
+               "history does not fit one sector");
+
+/* the stored item of the firmwares up to 2026-11-28: the same bytes, without
+ * the time field appended since */
+#define OLD_HIST_N     3
+#define OLD_ITEM_SIZE  (offsetof(declog_histItem_t, e) + offsetof(declog_entry_t, utc))
+_Static_assert(OLD_ITEM_SIZE == 248, "layout of the stored history items changed");
+struct histHdrOld { uint8_t n; uint8_t size; };
+
 static declog_histItem_t histItemBuf;
+static uint32_t          histSeq = 0;       /* sequence of the copy in place */
+static uint32_t          histCur = 0;       /* its sector, 0 = none           */
+static bool              histOldPending = false;   /* old EEEP items migrated, not yet shrunk */
+
+/* CRC-16/CCITT (0x1021), run over the items one after the other */
+static uint16_t histCrc(uint16_t crc, const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *) data;
+    while(len--)
+    {
+        crc ^= (uint16_t) (*p++ << 8);
+        for(int b = 0; b < 8; b++)
+            crc = (crc & 0x8000) ? (uint16_t) ((crc << 1) ^ 0x1021) : (uint16_t) (crc << 1);
+    }
+    return crc;
+}
+
+static bool histHdrRead(uint32_t addr, struct histHdr *h)
+{
+    if(nvm_devRead(&eflash, addr, h, sizeof(*h)) < 0) return false;
+    return (h->magic == HIST_MAGIC) && (h->n <= DECLOG_HIST) &&
+           (h->size == sizeof(declog_histItem_t));
+}
+
+/* one pass over the items: their CRC against the header, or their load */
+static bool histItems(uint32_t addr, const struct histHdr *h, bool load)
+{
+    uint16_t crc = 0xFFFF;
+    for(uint8_t i = 0; i < h->n; i++)
+    {
+        uint32_t a = addr + sizeof(*h) + (uint32_t) i * h->size;
+        if(nvm_devRead(&eflash, a, &histItemBuf, h->size) < 0) return false;
+        if(load) declog_histLoadItem(histItemBuf.kind, &histItemBuf.e);
+        else     crc = histCrc(crc, &histItemBuf, h->size);
+    }
+    return load || (crc == h->crc);
+}
+
+/* a sector the history may erase: ours (our magic in either sector, a cut
+ * may have left one without a header) or still as the factory left it */
+static bool histClaimable(uint32_t addr)
+{
+    struct histHdr h;
+    if((nvm_devRead(&eflash, HIST_A, &h, sizeof(h)) >= 0) && (h.magic == HIST_MAGIC)) return true;
+    if((nvm_devRead(&eflash, HIST_B, &h, sizeof(h)) >= 0) && (h.magic == HIST_MAGIC)) return true;
+
+    uint8_t chk[64];
+    for(uint32_t o = 0; o < SECTOR; o += sizeof(chk))
+    {
+        if(nvm_devRead(&eflash, addr + o, chk, sizeof(chk)) < 0) return false;
+        for(size_t i = 0; i < sizeof(chk); i++)
+            if((chk[i] != 0x00) && (chk[i] != 0xFF)) return false;
+    }
+    return true;
+}
+
+static void histMigrateEeep(void)
+{
+    struct histHdrOld h = { 0, 0 };
+    if(nvm_read(1, 0, REC_OLD_HISTN, &h, sizeof(h)) < 0) return;
+    if((h.n == 0) || (h.n > OLD_HIST_N) || (h.size != OLD_ITEM_SIZE)) return;
+
+    uint8_t got = 0;
+    for(uint8_t i = 0; i < h.n; i++)
+    {
+        memset(&histItemBuf, 0, sizeof(histItemBuf));
+        if(nvm_read(1, 0, REC_OLD_HIST0 + i, &histItemBuf, OLD_ITEM_SIZE) < 0) break;
+        declog_histLoadItem(histItemBuf.kind, &histItemBuf.e);
+        got++;
+    }
+    if(got == 0) return;
+
+    /* no flash write during the boot: the state task saves the history a
+     * few seconds later, then shrinks the old records (declog_histNvmSave) */
+    histOldPending = true;
+    declog_histTouch();
+}
+
+/* once the items are safe in the new sectors, the old records may go */
+static void histOldShrink(void)
+{
+    if(!histOldPending) return;
+    histOldPending = false;
+    uint8_t z = 0;
+    for(uint16_t r = REC_OLD_HIST0; r <= REC_OLD_HISTN; r++)
+        nvm_write(1, 0, r, &z, 1);
+}
 
 void declog_histNvmLoad(void)
 {
     if(!storageOk) return;
 
-    struct histHdr h;
-    if(nvm_read(1, 0, REC_HISTN, &h, sizeof(h)) < 0) return;
-    if((h.n > DECLOG_HIST) || (h.size != (uint8_t) sizeof(declog_histItem_t)))
-        return;
+    struct histHdr a, b;
+    bool va = histHdrRead(HIST_A, &a);
+    bool vb = histHdrRead(HIST_B, &b);
 
-    for(uint8_t i = 0; i < h.n; i++)
+    /* newest copy first, the other one if its CRC fails */
+    bool bFirst = vb && (!va || ((int32_t) (b.seq - a.seq) > 0));
+    for(int k = 0; k < 2; k++)
     {
-        if(nvm_read(1, 0, REC_HIST0 + i, &histItemBuf, sizeof(histItemBuf)) < 0)
-            return;
-        declog_histLoadItem(histItemBuf.kind, &histItemBuf.e);
+        bool useB = (k == 0) ? bFirst : !bFirst;
+        if(!(useB ? vb : va)) continue;
+        uint32_t addr = useB ? HIST_B : HIST_A;
+        const struct histHdr *h = useB ? &b : &a;
+        if(!histItems(addr, h, false)) continue;
+        histItems(addr, h, true);
+        histSeq = h->seq;
+        histCur = addr;
+        return;
     }
+
+    histMigrateEeep();
 }
 
 int declog_histNvmSave(void)
 {
     if(!storageOk) return -1;
 
+    /* the sector not holding the copy in place */
+    uint32_t addr = (histCur == HIST_A) ? HIST_B : HIST_A;
+    if(!histClaimable(addr))
+    {
+        addr = (addr == HIST_A) ? HIST_B : HIST_A;
+        if((addr == histCur) || !histClaimable(addr)) return -1;
+    }
+    if(nvm_devErase(&eflash, addr, SECTOR) < 0) return -1;
+
     uint8_t n = declog_histCount();
     if(n > DECLOG_HIST) n = DECLOG_HIST;
+    uint16_t crc = 0xFFFF;
+    uint8_t  k   = 0;
     for(uint8_t i = 0; i < n; i++)
     {
-        if(!declog_histAt(i, &histItemBuf)) { n = i; break; }
-        if(nvm_write(1, 0, REC_HIST0 + i, &histItemBuf, sizeof(histItemBuf)) < 0)
-            return -1;
+        if(!declog_histAt(i, &histItemBuf)) break;
+        /* a frame received before the GPS gave the time gets dated now */
+        histItemBuf.e.utc = declog_entryUtc(&histItemBuf.e);
+        uint32_t a = addr + sizeof(struct histHdr) + (uint32_t) k * sizeof(histItemBuf);
+        if(nvm_devWrite(&eflash, a, &histItemBuf, sizeof(histItemBuf)) < 0) return -1;
+        crc = histCrc(crc, &histItemBuf, sizeof(histItemBuf));
+        k++;
     }
 
     /* header last: it validates the items already in place */
-    struct histHdr h = { n, (uint8_t) sizeof(declog_histItem_t) };
-    if(nvm_write(1, 0, REC_HISTN, &h, sizeof(h)) < 0) return -1;
+    struct histHdr h = { HIST_MAGIC, histSeq + 1, k, 0,
+                         (uint16_t) sizeof(declog_histItem_t), crc, 0 };
+    if(nvm_devWrite(&eflash, addr, &h, sizeof(h)) < 0) return -1;
+    histSeq = h.seq;
+    histCur = addr;
+    histOldShrink();
     return 0;
 }
 

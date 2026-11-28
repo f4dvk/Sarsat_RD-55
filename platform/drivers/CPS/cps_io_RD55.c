@@ -585,16 +585,20 @@ bool cps_rd55_isAprsFreq(uint32_t rxHz)
     return rxHz == aprsRxHz;
 }
 
+/* Up / down through the list (channels 0..n-1, then the APRS channel),
+ * wrapping around: up from the APRS channel goes back to the first one,
+ * down from the first one to the APRS channel (user, 2026-11-28). */
 uint16_t cps_rd55_step(uint16_t pos, int dir)
 {
     uint16_t n = cps_rd55_channelCount();
     if(dir > 0)
     {
-        if(pos == RD55_APRS_POS) return pos;
+        if(pos == RD55_APRS_POS) return (n > 0) ? 0 : pos;
         return ((uint16_t) (pos + 1) < n) ? (uint16_t) (pos + 1) : RD55_APRS_POS;
     }
     if(pos == RD55_APRS_POS) return (n > 0) ? (uint16_t) (n - 1) : pos;
-    return (pos > 0) ? (uint16_t) (pos - 1) : pos;
+    if(pos >= n) return (n > 0) ? (uint16_t) (n - 1) : RD55_APRS_POS;
+    return (pos > 0) ? (uint16_t) (pos - 1) : RD55_APRS_POS;
 }
 
 uint16_t cps_rd55_listPos(uint16_t idx)

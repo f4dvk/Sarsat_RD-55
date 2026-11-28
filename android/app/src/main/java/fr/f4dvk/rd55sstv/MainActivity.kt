@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
@@ -57,6 +58,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
 
 private val Navy = Color(0xFF0B1626)
 private val Panel = Color(0xFF14233A)
@@ -124,8 +126,16 @@ private fun Tabs(model: MainViewModel) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Text("RD-55", fontSize = 18.sp, fontWeight = FontWeight.Bold,
-                color = Color.White, modifier = Modifier.weight(1f))
+                color = Color.White)
+            Spacer(Modifier.weight(1f))
             val connected = linkUi.link == fr.f4dvk.rd55sstv.link.LinkState.Connected
+            // fréquence + RSSI du poste, rafraîchis par les réponses de POLL ;
+            // un appui sur la fréquence ouvre le pavé de saisie (télécommande)
+            val freqScope = androidx.compose.runtime.rememberCoroutineScope()
+            StatusStrip(linkUi.status, connected, onSetFreq = { hz ->
+                freqScope.launch { model.messages.setMode(linkUi.status.kind, hz) }
+            })
+            Spacer(Modifier.width(10.dp))
             val busyLink = linkUi.link is fr.f4dvk.rd55sstv.link.LinkState.Searching ||
                 linkUi.link is fr.f4dvk.rd55sstv.link.LinkState.Lost
             Button(
@@ -171,6 +181,10 @@ private fun Tabs(model: MainViewModel) {
                 text = { TabLabel("Trafic") })
             androidx.compose.material3.Tab(selected = tab == 6, onClick = { tab = 6 },
                 text = { TabLabel("Journal") })
+            androidx.compose.material3.Tab(selected = tab == 7, onClick = { tab = 7 },
+                text = { TabLabel("Décodage") })
+            androidx.compose.material3.Tab(selected = tab == 8, onClick = { tab = 8 },
+                text = { TabLabel("RX SSTV") })
         }
         // clipToBounds : la carte (vue Android) ne doit jamais peindre
         // par-dessus les onglets
@@ -186,7 +200,9 @@ private fun Tabs(model: MainViewModel) {
                 3 -> MapScreen(model, toMessage)
                 4 -> StationsScreen(model, toMessage)
                 5 -> TrafficScreen(model)
-                else -> LogScreen(model)
+                6 -> LogScreen(model)
+                7 -> DecodeScreen(model)
+                else -> SstvRxScreen(model)
             }
         }
     }

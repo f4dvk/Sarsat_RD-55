@@ -62,6 +62,62 @@ sealed interface LinkState {
     data class Lost(val reason: String) : LinkState
 }
 
+/** État du poste, porté par la réponse de POLL vide (télécommande). */
+data class RadioStatus(
+    val freqHz: Long = 0,
+    val rssi: Int = 0,            // dBm
+    val kind: Int = 0xFF,         // décodeur en cours (enum decoderKind), FF = FM
+    val decoderOn: Boolean = false,
+    val sstvTx: Boolean = false,  // émission SSTV sur l'antenne
+    val sstvState: Int = 0,       // enum sstvSendState
+    val sstvPct: Int = 0,
+    val rxMode: Int = 0xFF,       // canal FM : b0-1 FM/DISC/AM, b4 narrow ; FF sinon
+    val at: Long = 0,             // dernière mise à jour (périmé si vieux)
+) {
+    val modulation: Int get() = rxMode and 0x03      // 0 FM, 1 DISC, 2 AM
+    val narrow: Boolean get() = (rxMode and 0x10) != 0
+
+    companion object {
+        val KINDS = arrayOf("SARSAT", "APRS", "POCSAG", "SONDE", "SSTV", "ISM", "MARINE")
+        fun kindName(k: Int): String = KINDS.getOrNull(k) ?: if (k == 0xFF) "FM" else "?"
+    }
+}
+
+/** Une ligne d'une entrée décodée, avec sa couleur declog (DL_*). */
+data class DecLine(val color: Int, val text: String)
+
+/** Une entrée du journal des décodeurs du poste (miroir de son écran). */
+data class DecEntry(
+    val kind: Int,
+    val sub: Int,
+    val rssi: Int,                // dBm, 0 = inconnu
+    val count: Int,               // trames reçues pour cette clé
+    val key: Long,
+    val hasGeo: Boolean,
+    val brg: Int,
+    val distM: Long,
+    val symTable: Char,
+    val symCode: Char,
+    val lines: List<DecLine>,
+    val at: Long,
+)
+
+/** L'image SSTV en cours de réception sur le poste, tirée ligne à ligne. */
+data class SstvRx(
+    val state: Int = 0,           // 0 rien, 1 réception, 2 complète
+    val mode: String = "",
+    val srcLine: Int = 0,
+    val srcHeight: Int = 0,
+    val images: Int = 0,
+    val pixels: IntArray? = null, // 160 x 128 ARGB
+    val version: Int = 0,         // change à chaque ligne reçue
+) {
+    override fun equals(other: Any?) = other is SstvRx && other.version == version &&
+        other.state == state && other.mode == mode && other.srcLine == srcLine &&
+        other.srcHeight == srcHeight && other.images == images
+    override fun hashCode() = version * 31 + state
+}
+
 data class MsgUi(
     val link: LinkState = LinkState.Off,
     val ack: AckState = AckState(),
@@ -70,6 +126,9 @@ data class MsgUi(
     val note: String = "",
     val log: List<String> = emptyList(),       // journal BLE (diagnostic), récent en tête
     val traffic: List<String> = emptyList(),   // trafic APRS entendu (stations/télémétrie/statut), récent en tête
+    val status: RadioStatus = RadioStatus(),   // fréquence, RSSI, mode (POLL vide)
+    val decoded: List<DecEntry> = emptyList(), // miroir du journal des décodeurs, récent en tête
+    val sstv: SstvRx = SstvRx(),               // l'image SSTV reçue par le poste
 )
 
 /**
@@ -91,6 +150,25 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
     @Volatile private var pollFast = false   // interroger vite (station/msg récent)
     @Volatile private var lending = false    // la photo emprunte la liaison : pause du poll
     private var seq = 1
+
+    /* Miroir de l'image SSTV reçue : tirée ligne à ligne (IMGREAD) quand
+     * l'écran RX SSTV est visible. Une rangée reste « à lire » tant que sa
+     * réponse n'est pas arrivée (le module BLE perd des trames). */
+    @Volatile private var imgWatch = false
+    private val imgDirty = ArrayDeque<Int>()      // rangées à (re)lire, sous synchronized
+    @Volatile private var imgInfoAt = 0L          // dernière IMGINFO reçue
+    @Volatile private var imgInfoAsked = 0L
+    private var imgLastLines = 0L
+    private var imgLastRow = 0
+    private var imgLastState = 0
+    private var imgPixels: IntArray? = null
+    private var imgVersion = 0
+    private var reqTick = 0
+    /* réveil du poller dès qu'une ligne d'image arrive : la suivante part au
+     * rythme des réponses (RTT ~20-60 ms) au lieu du tick fixe — mesuré au
+     * banc PC 2026-11-24 : le lien est borné par l'aller-retour BLE, pas par
+     * l'UART 115200 ni le MTU ; fenêtre > 2 déborde le tampon du module */
+    private val kick = Channel<Unit>(Channel.CONFLATED)
 
     /* la photo emprunte la liaison établie : demande et fin d'emprunt */
     private val lendCh = Channel<CompletableDeferred<BleTransport>>(1)
@@ -154,7 +232,9 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
                     "poste introuvable : Service → BT → ON ?")
                 t.connect(dev)
                 link = t
-                log("connecté au poste")
+                // chunk 202 = MTU négocié à 247 ; chunk 20 = repli MTU 23,
+                // l'envoi d'image est alors ~10x plus lent (diagnostic)
+                log("connecté au poste (MTU ${t.mtu}, écritures de ${t.chunk} o)")
                 _state.update { it.copy(link = LinkState.Connected, note = "") }
                 // rattrapage : où en est l'ack (le poste a continué sans nous)
                 t.write(Proto.frame(Proto.MSGSTATE, nextSeq()))
@@ -167,14 +247,18 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
                     var fails = 0
                     while (true) {
                         if (!lending) {
-                            val ok = runCatching { t.write(Proto.frame(Proto.POLL, nextSeq())) }.isSuccess
+                            val ok = runCatching { t.write(nextRequest()) }.isSuccess
                             if (!ok) { if (++fails % 5 == 1) log("POLL écriture en échec") }
                             else fails = 0
                         }
                         // Cadence : assez rapide pour vider les rafales, assez
                         // douce pour ne pas saturer la file d'écriture du
                         // téléphone (~8/s quand ça défile, ~3/s au repos).
-                        kotlinx.coroutines.delay(if (pollFast) 120L else 350L)
+                        // Pendant un tirage d'image, une ligne reçue réveille
+                        // tout de suite (rythme = l'aller-retour BLE).
+                        val imgBusy = imgWatch && synchronized(imgDirty) { imgDirty.isNotEmpty() }
+                        val waitMs = if (pollFast || imgBusy) 120L else 350L
+                        withTimeoutOrNull(waitMs) { kick.receive() }
                     }
                 }
                 val parser = ReplyParser()
@@ -216,6 +300,57 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
 
     private fun nextSeq(): Int { seq = seq % 255 + 1; return seq }
 
+    /**
+     * La prochaine requête du poller : POLL d'ordinaire ; quand l'écran
+     * RX SSTV est visible, l'état de l'image toutes les ~1,5 s et les
+     * rangées manquantes entre deux (1 POLL sur 4 est préservé pour que
+     * stations, messages et décodeurs continuent d'arriver).
+     */
+    private fun nextRequest(): ByteArray {
+        if (imgWatch) {
+            reqTick++
+            val now = System.currentTimeMillis()
+            if (now - maxOf(imgInfoAt, imgInfoAsked) > 1_500) {
+                imgInfoAsked = now
+                return Proto.frame(Proto.IMGINFO, nextSeq())
+            }
+            if (reqTick % 4 != 0) {
+                val row = synchronized(imgDirty) {
+                    val r = imgDirty.removeFirstOrNull()
+                    if (r != null) imgDirty.addLast(r)   // retirée à la réponse seulement
+                    r
+                }
+                if (row != null)
+                    return Proto.frame(Proto.IMGREAD, nextSeq(), byteArrayOf(row.toByte()))
+            }
+        }
+        return Proto.frame(Proto.POLL, nextSeq())
+    }
+
+    /** L'écran RX SSTV est visible : tirer l'image du poste. */
+    fun watchImage(on: Boolean) {
+        imgWatch = on
+        if (on) { imgInfoAt = 0; imgInfoAsked = 0 }
+        else synchronized(imgDirty) { imgDirty.clear() }
+    }
+
+    /** Bascule le poste de mode (télécommande) : kind = enum decoderKind du
+     *  firmware (0 SARSAT … 6 MARINE), 0xFF = retour FM ; freqHz 0 = celle
+     *  du mode ; rxMode (canal FM seulement) = b0-1 FM/DISC/AM + b4 narrow,
+     *  0xFF = inchangé. L'écran du poste suit ; l'état POLL confirme. */
+    suspend fun setMode(kind: Int, freqHz: Long = 0, rxMode: Int = 0xFF): Boolean =
+        send(Proto.MODESET, byteArrayOf(kind.toByte(),
+            freqHz.toByte(), (freqHz shr 8).toByte(),
+            (freqHz shr 16).toByte(), (freqHz shr 24).toByte(),
+            rxMode.toByte()))
+
+    /** Émet la photo stockée dans le poste (enum sstvMode), 0xFF = stop. */
+    suspend fun sstvTx(mode: Int): Boolean = send(Proto.SSTVTX, byteArrayOf(mode.toByte()))
+    suspend fun sstvStop(): Boolean = sstvTx(0xFF)
+
+    /** Vide le journal des décodeurs côté appli. */
+    fun clearDecoded() { _state.update { it.copy(decoded = emptyList()) } }
+
     private val logFmt = SimpleDateFormat("HH:mm:ss", Locale.FRANCE)
     /** Ajoute une ligne horodatée au journal (200 lignes gardées, récent en tête). */
     fun log(line: String) {
@@ -232,7 +367,9 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
     private fun frameName(type: Int): String = when (type and 0x7F) {
         Proto.MSGSTATE -> "ETAT"; Proto.MSGRX -> "MSG"; Proto.STNRX -> "STATION"
         Proto.HELLO -> "HELLO"; Proto.MSGSEND -> "ENVOI"; Proto.RPTSEND -> "REPORT"
-        Proto.SARSEND -> "SARSAT"; else -> "0x%02X".format(type)
+        Proto.SARSEND -> "SARSAT"; Proto.DECRX -> "DECODE"; Proto.IMGINFO -> "IMGINFO"
+        Proto.IMGREAD -> "IMGLIGNE"; Proto.SSTVTX -> "SSTVTX"; Proto.MODESET -> "MODE"
+        else -> "0x%02X".format(type)
     }
 
     private fun str(p: ByteArray, from: Int, len: Int): String {
@@ -243,10 +380,129 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
 
     private fun dispatch(r: Reply) {
         val type = r.type and 0x7F
-        // Un POLL vide (rien en attente) : on ralentit, pas de log (trop de bruit).
-        if (type == Proto.POLL) { pollFast = false; return }
+        // Un POLL vide (rien en attente) porte l'état du poste : fréquence,
+        // RSSI, mode, émission SSTV. On ralentit, pas de log (trop de bruit).
+        if (type == Proto.POLL) {
+            if (r.payload.size >= 10) {
+                val p = r.payload
+                val f = (p[0].toLong() and 0xFF) or ((p[1].toLong() and 0xFF) shl 8) or
+                    ((p[2].toLong() and 0xFF) shl 16) or ((p[3].toLong() and 0xFF) shl 24)
+                val rs = ((p[4].toInt() and 0xFF) or (p[5].toInt() shl 8))
+                val flags = p[7].toInt() and 0xFF
+                _state.update { it.copy(status = RadioStatus(
+                    freqHz = f, rssi = rs, kind = p[6].toInt() and 0xFF,
+                    decoderOn = (flags and 1) != 0, sstvTx = (flags and 2) != 0,
+                    sstvState = p[8].toInt() and 0xFF, sstvPct = p[9].toInt() and 0xFF,
+                    rxMode = if (p.size >= 11) p[10].toInt() and 0xFF else 0xFF,
+                    at = System.currentTimeMillis())) }
+            }
+            pollFast = false
+            return
+        }
         // Une trame vient d'arriver : on interroge plus vite pour vider la file.
-        if (type == Proto.STNRX || type == Proto.MSGRX || type == Proto.TRAFFIC) pollFast = true
+        if (type == Proto.STNRX || type == Proto.MSGRX || type == Proto.TRAFFIC ||
+            type == Proto.DECRX) pollFast = true
+
+        // Miroir des décodeurs : une entrée du journal du poste (btlink DECRX)
+        if (type == Proto.DECRX) {
+            if (r.payload.size < 19) return
+            val p = r.payload
+            fun u16(a: Int) = (p[a].toInt() and 0xFF) or ((p[a + 1].toInt() and 0xFF) shl 8)
+            fun u32(a: Int) = (p[a].toLong() and 0xFF) or ((p[a + 1].toLong() and 0xFF) shl 8) or
+                ((p[a + 2].toLong() and 0xFF) shl 16) or ((p[a + 3].toLong() and 0xFF) shl 24)
+            val n = p[18].toInt() and 0xFF
+            var pos = 19
+            val lines = ArrayList<DecLine>(n)
+            for (i in 0 until n) {
+                if (pos + 2 > p.size) break
+                val c = p[pos].toInt() and 0xFF
+                val l = p[pos + 1].toInt() and 0xFF
+                if (pos + 2 + l > p.size) break
+                lines += DecLine(c, String(p, pos + 2, l, Charsets.ISO_8859_1))
+                pos += 2 + l
+            }
+            val e = DecEntry(
+                kind = p[0].toInt() and 0xFF, sub = p[1].toInt() and 0xFF,
+                rssi = p[2].toInt(), count = u16(3), key = u32(5),
+                hasGeo = p[9].toInt() != 0, brg = u16(10), distM = u32(12),
+                symTable = (p[16].toInt() and 0xFF).toChar(),
+                symCode = (p[17].toInt() and 0xFF).toChar(),
+                lines = lines, at = System.currentTimeMillis())
+            _state.update { st ->
+                // le poste répète parfois une entrée (réordonnancements de son
+                // historique) : même clé, même compteur, mêmes lignes = doublon
+                val dup = st.decoded.take(8).any { d ->
+                    d.kind == e.kind && d.key == e.key && d.key != 0L &&
+                        d.count == e.count && d.lines == e.lines }
+                if (dup) st else {
+                    // une clé déjà connue est rafraîchie et remonte en tête
+                    val rest = if (e.key != 0L)
+                        st.decoded.filterNot { d -> d.kind == e.kind && d.key == e.key }
+                    else st.decoded
+                    st.copy(decoded = (listOf(e) + rest).take(400))
+                }
+            }
+            log("← DECODE ${RadioStatus.kindName(e.kind)} ${e.lines.firstOrNull()?.text ?: ""}")
+            return
+        }
+
+        // L'image SSTV du poste : son état, puis ses rangées
+        if (type == Proto.IMGINFO) {
+            if (r.payload.size < 28) return
+            val p = r.payload
+            fun u16(a: Int) = (p[a].toInt() and 0xFF) or ((p[a + 1].toInt() and 0xFF) shl 8)
+            val stt = p[0].toInt() and 0xFF
+            val srcLine = u16(4); val srcHeight = u16(6)
+            val lines = (p[8].toLong() and 0xFF) or ((p[9].toLong() and 0xFF) shl 8) or
+                ((p[10].toLong() and 0xFF) shl 16) or ((p[11].toLong() and 0xFF) shl 24)
+            val images = u16(12)
+            val mode = str(p, 14, 14)
+            imgInfoAt = System.currentTimeMillis()
+            synchronized(imgDirty) {
+                if (stt != 0 && imgPixels == null) {       // première vue : tout tirer
+                    for (row in 0..127) if (!imgDirty.contains(row)) imgDirty.addLast(row)
+                }
+                if (lines < imgLastLines) imgLastRow = 0   // nouvelle image commencée
+                if (lines != imgLastLines) {
+                    val newRow = if (srcHeight > 0)
+                        ((srcLine.toLong() * 127L) / srcHeight).toInt().coerceIn(0, 127) else 0
+                    for (row in imgLastRow..newRow)
+                        if (!imgDirty.contains(row)) imgDirty.addLast(row)
+                    imgLastRow = newRow
+                    imgLastLines = lines
+                }
+                if (stt == 2 && imgLastState != 2) {       // finie : une passe complète
+                    for (row in 0..127) if (!imgDirty.contains(row)) imgDirty.addLast(row)
+                }
+                imgLastState = stt
+            }
+            _state.update { it.copy(sstv = it.sstv.copy(state = stt, mode = mode,
+                srcLine = srcLine, srcHeight = srcHeight, images = images,
+                pixels = imgPixels, version = imgVersion)) }
+            return
+        }
+        if (type == Proto.IMGREAD) {
+            if (r.payload.size >= 1 + 160) {
+                val row = r.payload[0].toInt() and 0xFF
+                if (row < 128) {
+                    val px = imgPixels ?: IntArray(160 * 128).also { imgPixels = it }
+                    val o = row * 160
+                    for (i in 0 until 160) {               // RGB332 (RRRGGGBB) → ARGB
+                        val v = r.payload[1 + i].toInt() and 0xFF
+                        val rr = ((v ushr 5) and 7) * 255 / 7
+                        val gg = ((v ushr 2) and 7) * 255 / 7
+                        val bb = (v and 3) * 255 / 3
+                        px[o + i] = (0xFF shl 24) or (rr shl 16) or (gg shl 8) or bb
+                    }
+                    synchronized(imgDirty) { imgDirty.remove(row) }
+                    imgVersion++
+                    _state.update { it.copy(sstv = it.sstv.copy(pixels = px, version = imgVersion)) }
+                    // d'autres lignes attendent : la prochaine requête part tout de suite
+                    if (synchronized(imgDirty) { imgDirty.isNotEmpty() }) kick.trySend(Unit)
+                }
+            } else synchronized(imgDirty) { imgDirty.clear() }   // rien à lire
+            return
+        }
         // Trafic APRS décodé (toute trame entendue) : on l'ajoute au flux, et
         // on garantit une entrée Station (le trafic est fiable ; un STNRX perdu
         // ne doit pas faire disparaître la station de la liste). Le STNRX, lui,
@@ -369,6 +625,18 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
                     it.copy(note = if (ok) "" else
                         "le poste a refusé l'envoi : indicatif (Call) réglé ? mode FM ?")
                 }
+            }
+            Proto.SSTVTX -> if (r.payload.isNotEmpty()) {
+                _state.update { it.copy(note = when (r.payload[0].toInt() and 0xFF) {
+                    Proto.OK -> ""
+                    Proto.REFUSED -> "pas de photo dans le poste : envoyez-en une (onglet Photo)"
+                    Proto.BUSY -> "le poste émet déjà une image"
+                    else -> "émission SSTV refusée par le poste"
+                }) }
+            }
+            Proto.MODESET -> if (r.payload.isNotEmpty()) {
+                val ok = (r.payload[0].toInt() and 0xFF) == Proto.OK
+                if (!ok) _state.update { it.copy(note = "changement de mode refusé par le poste") }
             }
         }
     }

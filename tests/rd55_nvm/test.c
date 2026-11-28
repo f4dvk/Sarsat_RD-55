@@ -15,10 +15,11 @@
 #define W0 0x1C0000
 #define W1 0x1D0000
 #define EE1 0x1C4000
+#define H0 0x1BE000         /* history sectors, H0 .. W0 */
 #define I0 0x1D0000         /* picture area */
 #define I1 imgEnd           /* 0x1F0000; 0x1FE000 for the radio that had the old, longer area */
 static uint32_t imgEnd = 0x1F0000;
-#define OUTSIDE(a) ((((a) < W0) || ((a) >= W1)) && (!imgAllowed || ((a) < I0) || ((a) >= I1)))
+#define OUTSIDE(a) ((((a) < H0) || ((a) >= W1)) && (!imgAllowed || ((a) < I0) || ((a) >= I1)))
 static int imgAllowed = 0;  /* the picture tests: writes in the picture area are expected */
 static uint8_t mem[FSZ], orig[FSZ];
 static uint8_t jedec[3] = {0xC4, 0x60, 0x15};
@@ -98,15 +99,16 @@ uint8_t spiBitbang_sendRecv(const void *priv, uint8_t d)
     return out;
 }
 
+/* anything changed outside the settings/channels window and the history */
 static int outside(void)
 {
-    return memcmp(mem, orig, W0) || memcmp(mem + W1, orig + W1, FSZ - W1);
+    return memcmp(mem, orig, H0) || memcmp(mem + W1, orig + W1, FSZ - W1);
 }
 
 /* the same, the picture area left out */
 static int outsideImg(void)
 {
-    return memcmp(mem, orig, W0) || memcmp(mem + W1, orig + W1, I0 - W1) ||
+    return memcmp(mem, orig, H0) || memcmp(mem + W1, orig + W1, I0 - W1) ||
            memcmp(mem + I1, orig + I1, FSZ - I1);
 }
 
@@ -120,6 +122,157 @@ channel_t cps_getDefaultChannel()
     return c;
 }
 #define CHECK(c, msg) do { if(!(c)) { printf("ECHEC: %s\n", msg); fails++; } else printf("ok: %s\n", msg); } while(0)
+
+/* ------------------------------------------------------------------------
+ * Y: cross-mode history (HISTO) and the EEEP page swap
+ * --------------------------------------------------------------------- */
+#include "protocols/DECODERS/declog.h"
+
+typedef struct { uint8_t n; declog_histItem_t it[DECLOG_HIST]; } histSnap_t;
+
+static void mkEntry(declog_entry_t *e, uint32_t key, unsigned v)
+{
+    memset(e, 0, sizeof(*e));
+    e->key    = key;
+    e->nlines = 2;
+    e->rssi   = (int16_t) -(int) (60 + v % 50);
+    snprintf(e->line[0], DECLOG_CHARS, "trame %u", v);
+    snprintf(e->line[1], DECLOG_CHARS, "cle %08X", (unsigned) key);
+}
+
+static void histTake(histSnap_t *s)
+{
+    s->n = declog_histCount();
+    for(uint8_t i = 0; i < s->n; i++) declog_histAt(i, &s->it[i]);
+}
+
+/* the history in RAM equals s (what the flash keeps: kind, content, time) */
+static int histIs(const histSnap_t *s)
+{
+    if(declog_histCount() != s->n) return 0;
+    for(uint8_t i = 0; i < s->n; i++)
+    {
+        declog_histItem_t it;
+        if(!declog_histAt(i, &it)) return 0;
+        if((it.kind != s->it[i].kind) || (it.e.key != s->it[i].e.key) ||
+           (it.e.count != s->it[i].e.count) || (it.e.rssi != s->it[i].e.rssi) ||
+           memcmp(it.e.line, s->it[i].e.line, sizeof(it.e.line)) ||
+           (it.e.utc != declog_entryUtc(&s->it[i].e))) return 0;
+    }
+    return 1;
+}
+
+static void reboot(void)
+{
+    nvm_terminate(); nvm_init();
+    declog_histClear();
+    declog_histNvmLoad();
+}
+
+static void histTests(void)
+{
+    /* Y1: more distinct EEEP records than the 8 the page swap used to carry */
+    memcpy(mem, orig, FSZ); nout = 0; nvm_terminate(); nvm_init();
+    static uint8_t rec[11][200];
+    unsigned long e0 = nerase;
+    int werr = 0;
+    for(unsigned pass = 0; pass < 60; pass++)
+        for(int r = 0; r < 11; r++)
+        {
+            for(int k = 0; k < 200; k++) rec[r][k] = (uint8_t) (pass * 31 + r * 7 + k);
+            if(nvm_write(1, 0, (uint32_t) (0x40 + r), rec[r], 200) < 0) werr++;
+        }
+    nvm_terminate(); nvm_init();
+    int rerr = 0;
+    for(int r = 0; r < 11; r++)
+    {
+        uint8_t b[200];
+        if((nvm_read(1, 0, (uint32_t) (0x40 + r), b, 200) < 0) || memcmp(b, rec[r], 200)) rerr++;
+    }
+    CHECK(werr == 0 && rerr == 0 && (nerase - e0) > 30,
+          "Y EEEP: 11 enregistrements distincts reecrits 60 fois, relus justes apres plusieurs compactages");
+
+    /* Y2: the three items of the previous firmwares, EEEP records 8..11 */
+    memcpy(mem, orig, FSZ); nout = 0; nvm_terminate(); nvm_init();
+    histSnap_t old = { 3 };
+    for(uint8_t i = 0; i < 3; i++)
+    {
+        memset(&old.it[i], 0, sizeof(old.it[i]));
+        old.it[i].kind = (uint8_t) (2 + i);
+        mkEntry(&old.it[i].e, 0x100u + i, 900u + i);
+        old.it[i].e.count = (uint16_t) (i + 1);
+        nvm_write(1, 0, 0x0008u + i, &old.it[i], 248);
+    }
+    uint8_t oh[2] = { 3, 248 };
+    nvm_write(1, 0, 0x000Bu, oh, 2);
+    declog_histClear();
+    unsigned long pB = nprog, eB = nerase;
+    uint32_t stB = declog_histStamp();
+    declog_histNvmLoad();
+    CHECK(histIs(&old), "Y migration: les 3 trames de l'ancien format sont reprises");
+    CHECK(nprog == pB && nerase == eB && declog_histStamp() != stB,
+          "Y migration: aucune ecriture au demarrage, sauvegarde demandee a la tache d'etat");
+    CHECK(declog_histNvmSave() == 0, "Y migration: sauvegarde par la tache d'etat");
+    uint8_t rh[2] = { 0xAA, 0xAA };
+    nvm_read(1, 0, 0x000Bu, rh, 2);
+    uint32_t magA, magB;
+    memcpy(&magA, mem + H0, 4); memcpy(&magB, mem + H0 + 4096, 4);
+    CHECK((rh[0] == 0) && (rh[1] == 0xAA) && ((magA == 0x54534948u) || (magB == 0x54534948u)),
+          "Y migration: copie dans les secteurs dedies, anciens enregistrements reduits a 1 octet");
+    reboot();
+    CHECK(histIs(&old), "Y apres redemarrage: relu depuis les secteurs dedies, pas de 2e migration");
+
+    /* Y3: ten items, the oldest pushed out, the time dated back once known */
+    declog_entry_t e;
+    for(unsigned v = 0; v < 12; v++)
+    {
+        mkEntry(&e, 0x200u + v, v);
+        declog_histPush((uint8_t) (1 + v % 5), &e);
+        if(v == 5) declog_setUtc(1764320000u);         /* GPS time from here */
+    }
+    histSnap_t s;
+    histTake(&s);
+    CHECK(s.n == DECLOG_HIST, "Y 12 trames poussees: les 10 plus recentes gardees");
+    int dated = 0;
+    for(uint8_t i = 0; i < s.n; i++) if(declog_entryUtc(&s.it[i].e) != 0) dated++;
+    CHECK(dated == DECLOG_HIST, "Y heure connue pour toutes, y compris celles recues avant l'heure GPS");
+    CHECK(declog_histNvmSave() == 0, "Y sauvegarde des 10 trames");
+    reboot();
+    CHECK(histIs(&s), "Y redemarrage: les 10 trames relues identiques, avec leur heure");
+
+    /* Y4: copies in turn in the two sectors */
+    uint32_t sa0, sb0, sa1, sb1;
+    memcpy(&sa0, mem + H0 + 4, 4); memcpy(&sb0, mem + H0 + 4096 + 4, 4);
+    declog_histNvmSave();
+    memcpy(&sa1, mem + H0 + 4, 4); memcpy(&sb1, mem + H0 + 4096 + 4, 4);
+    CHECK(((sa1 != sa0) != (sb1 != sb0)), "Y les sauvegardes alternent entre les deux secteurs");
+
+    /* Y5: power cuts anywhere inside a save */
+    histSnap_t saved = s, next;
+    int cuts = 0, lost = 0;
+    for(unsigned t = 0; t < 600; t++)
+    {
+        mkEntry(&e, 0x300u + (t % 23), 1000u + t);
+        declog_histPush((uint8_t) (1 + t % 6), &e);
+        histTake(&next);
+        cut = 1 + (long) (rnd() % 2700);
+        if(setjmp(cutJmp) == 0)
+        {
+            int r = declog_histNvmSave();
+            cut = -1;
+            if(r == 0) saved = next;
+            continue;
+        }
+        cuts++;
+        reboot();
+        if(histIs(&next))       saved = next;
+        else if(!histIs(&saved)) { lost++; break; }
+    }
+    printf("   %d coupures pendant une sauvegarde de l'historique\n", cuts);
+    CHECK(cuts > 300 && lost == 0,
+          "Y apres chaque coupure: historique d'avant ou d'apres la sauvegarde, jamais abime");
+    CHECK(nout == 0 && !outside(), "Y rien hors de la fenetre et des deux secteurs d'historique");
+}
 
 /* N: picture area */
 static void imageTests(void)
@@ -532,6 +685,7 @@ int main(int argc, char **argv)
 
     fails += channelTests();
     imageTests();
+    histTests();
 
     printf("%s (%d echec)\n", fails ? "ECHEC" : "TOUT EST CORRECT", fails);
     return fails != 0;

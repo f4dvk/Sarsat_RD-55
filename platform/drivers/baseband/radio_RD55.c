@@ -768,12 +768,18 @@ void radio_tuneRx(freq_t freq)
 }
 
 /*
- * A look at another frequency while receiving, about 150 ms with the audio
- * muted: true when a signal is there. Used before an APRS frame goes out on
- * the APRS channel while the radio listens somewhere else. The figure is the
- * glitch count of radio_getNoise(): 0..2 on a signal, 17 and more without.
+ * A look at another frequency while receiving, about 170 ms with the audio
+ * muted: true when the squelch would open there. Used before an APRS frame
+ * goes out on the APRS channel while the radio listens somewhere else.
+ *
+ * Same rule as the squelch itself (rtx_squelchCheck): the noise figure of
+ * radio_getNoise() (glitch count x 4) at or below thr - 1 on three readings
+ * 30 ms apart, once the receiver has settled on the new frequency. The
+ * former test said busy as soon as ONE of two readings passed ONE of three
+ * gates (glitch, chip noise, RSSI): a transient of the retune was enough to
+ * hold the frame back over an empty channel (user, 2026-11-28).
  */
-bool radio_rd55ChannelBusy(freq_t freq)
+bool radio_rd55ChannelBusy(freq_t freq, uint8_t thr)
 {
     if(!ready || (radioStatus != RX)) return false;
 
@@ -786,11 +792,17 @@ bool radio_rd55ChannelBusy(freq_t freq)
     writeReg(0x30, 0x0200);
     writeReg(0x30, 0xBFF1);
 
-    // glitch count, noise and RSSI, read twice once the receiver has settled
+    // squelch noise (glitch count x 4), three readings once settled
     delayMs(110);
-    uint16_t g1 = readReg(0x63) & 0xFF, n1 = readReg(0x65) & 0x7F, r1 = readReg(0x67) & 0x1FF;
-    delayMs(30);
-    uint16_t g2 = readReg(0x63) & 0xFF, n2 = readReg(0x65) & 0x7F, r2 = readReg(0x67) & 0x1FF;
+    uint16_t g[3];
+    uint8_t  low = 0;
+    for(int i = 0; i < 3; i++)
+    {
+        if(i > 0) delayMs(30);
+        g[i] = readReg(0x63) & 0xFF;
+        uint8_t nz = (g[i] > 31) ? 127 : (uint8_t) (g[i] * 4);
+        if((int) nz <= (int) thr - 1) low++;
+    }
 
     gpioOut = (rxOut & ~(GPIO_LED_RED | GPIO_LED_GRN)) | (gpioOut & (GPIO_LED_RED | GPIO_LED_GRN));
     writeReg(0x33, gpioOut);
@@ -802,19 +814,18 @@ bool radio_rd55ChannelBusy(freq_t freq)
                                                                   : 0x6142);
 
     /*
-     * Without a signal (console traces, 2026-11-16): glitch 36..126, noise
-     * 60..78, RSSI 102..145. On a signal: glitch 0..2, noise 10..14, RSSI well
-     * above. Any of the three, on either reading, says busy.
-     * Checked with a second radio on the channel: 0 / 7 / 316 while it
-     * transmitted, 43 / 62 / 121 once released, the frame then went out.
+     * Console traces of 2026-11-16 at 110 / 140 ms: glitch 36..126 without a
+     * signal (noise 127, any level free), 0..2 on a signal (noise 0..8, busy
+     * at every level). A second radio on the channel read glitch 0 while it
+     * transmitted, 43 once released, and the frame then went out.
      */
-    bool busy = (g1 <= 8) || (g2 <= 8) || (n1 <= 35) || (n2 <= 35) || (r1 >= 180) || (r2 >= 180);
+    bool busy = (low == 3);
 
     #ifdef RD55_TRACE
     {
         void rd55_trace(char tag, const uint16_t *v, uint8_t n);
-        uint16_t v[7] = { g1, n1, r1, g2, n2, r2, (uint16_t) busy };
-        rd55_trace('B', v, 7);
+        uint16_t v[5] = { g[0], g[1], g[2], thr, (uint16_t) busy };
+        rd55_trace('B', v, 5);
     }
     #endif
     return busy;

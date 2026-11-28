@@ -63,6 +63,7 @@
 #include "interfaces/cps_io.h"
 #ifdef PLATFORM_RD55
 #include "drivers/NVM/nvmem_RD55.h"
+#include "drivers/BT/btlink_RD55.h"
 #endif
 #include "interfaces/nvmem.h"
 #include "interfaces/delays.h"
@@ -1402,7 +1403,7 @@ void ui_drawAbout(void)
 
     /* Build stamp, bumped by hand on every flash so the About screen tells
      * which firmware is actually running (verifies the flash took). */
-    #define FW_STAMP "H"
+    #define FW_STAMP "K"
     char line[40];
     snprintf(line, sizeof(line), "%s  build %s  %s", _ui_model(), FW_STAMP, __TIME__);
     _ui_drawCentred(AA_TINY, (int16_t) (115 - up), th_rgb(0, 255, 120), line);
@@ -2053,6 +2054,48 @@ void ui_updateFSM(bool *sync_rtx)
     // UI redraw request is cancelled if we're in standby mode.
     redraw_needed = true;
     if(standby) redraw_needed = false;
+
+#ifdef PLATFORM_RD55
+    /* Remote control from the Bluetooth app (BTL_MODESET): switch the mode,
+     * the screen follows -- same path as the launcher. Applied only from a
+     * main screen, never from inside a menu or a text entry; the request
+     * stays armed until then (the app watches the POLL status). */
+    if((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM) ||
+       (state.ui_screen == MAIN_DECODER) || (state.ui_screen == MAIN_SARSAT))
+    {
+        uint8_t  rqKind, rqRx;
+        uint32_t rqFreq;
+        if(btlink_takeModeRequest(&rqKind, &rqFreq, &rqRx))
+        {
+            if(rqKind == 0xFF)
+            {
+                if((state.ui_screen == MAIN_DECODER) ||
+                   (state.ui_screen == MAIN_SARSAT))
+                    _ui_closeMode(sync_rtx);
+            }
+            else
+            {
+                _ui_openMode(rqKind, sync_rtx);
+            }
+            if(rqFreq != 0)
+            {
+                state.channel.rx_frequency = rqFreq;
+                state.channel.tx_frequency = rqFreq;
+                *sync_rtx = true;
+            }
+            /* reception asked by the app (VFO card): FM / DISC / AM and the
+             * width, same effect as the radio's own Mode and W/N settings */
+            if((rqRx != 0xFF) && (state.channel.mode == OPMODE_FM))
+            {
+                state.channel.discri    = ((rqRx & 0x03) == 1) ? 1 : 0;
+                state.channel.am        = ((rqRx & 0x03) == 2) ? 1 : 0;
+                state.channel.bandwidth = (rqRx & 0x10) ? BW_12_5 : BW_25;
+                *sync_rtx = true;
+            }
+            redraw_needed = true;
+        }
+    }
+#endif
 
     /* Decoder cards, SARSAT and history: redrawing these text-heavy screens
      * on every status tick (10/s) starves the AIR32 while a decoder also
@@ -3815,6 +3858,8 @@ bool ui_updateGUI()
     }
     // Draw current GUI page, in the default colour unless the screen sets one
     th_resetColor();
+    // the decoder screen's snapshot goes back to the heap on any other page
+    if(last_state.ui_screen != MAIN_DECODER) _ui_decoderRelease();
     switch(last_state.ui_screen)
     {
         // VFO main screen

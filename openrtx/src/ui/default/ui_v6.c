@@ -291,6 +291,7 @@ enum v6Item
     V_APMSG,                                      /* callsign directory + free messages */
     V_RPTSIG, V_RPTDIR,                           /* 121 MHz report: signal 0-9 (0 = KO), bearing */
     V_RPTSEND, V_RPTBCN,                          /* send the 121 report / the last 406 beacon */
+    V_UTCOFS,                                     /* local time of the frames: UTC offset, 30 min steps */
 };
 
 /* TX power trim (Service -> PwrL / PwrM / PwrH): the band is the one of the
@@ -409,6 +410,7 @@ static const v6item_t catDisplay[] =
     /* no BLMax any more: the dimming put a 1 kHz buzz in the audio */
     {"BLTime", V_BLTIME}, {"BatTxt", V_BATTXT},
     {"Spectre", V_AFSPEC}, {"BootNm", V_BOOTNM},
+    {"Fuseau", V_UTCOFS},
 };
 static const v6item_t catModes[]   =
 {
@@ -514,6 +516,7 @@ static color_t itemColor(uint8_t id)
         case V_BLMAX:    return th_rgb(255, 225,  40);
         case V_BLTIME:   return th_rgb(  0, 224, 255);
         case V_BATTXT:   return th_rgb(170, 255,  60);
+        case V_UTCOFS:   return th_rgb(205, 215, 230);
         case V_AFSPEC:   return th_rgb(255,  90, 200);
         case V_BOOTNM:   return th_rgb(240, 250, 255);
         case V_HISTO:    return th_rgb(120, 180, 255);
@@ -633,6 +636,7 @@ static void itemIcon(uint8_t id, const uint32_t **a, const uint32_t **b)
         case V_BLMAX:    *a = icon_blmax_a;    *b = icon_blmax_b;    break;
         case V_BLTIME:   *a = icon_bltime_a;   *b = icon_bltime_b;   break;
         case V_BATTXT:   *a = icon_battxt_a;   *b = icon_battxt_b;   break;
+        case V_UTCOFS:   *a = icon_time_a;     *b = icon_time_b;     break;
         case V_AFSPEC:   *a = icon_afspec_a;   *b = icon_afspec_b;   break;
         case V_BOOTNM:   *a = icon_bootnm_a;   *b = icon_bootnm_b;   break;
         case V_M_SARSAT: *a = icon_sarsat_a;   *b = icon_sarsat_b;   break;
@@ -777,6 +781,7 @@ static int32_t itemGet(uint8_t id)
         case V_BLMAX:  return state.settings.brightness;
         case V_BLTIME: return state.settings.display_timer;
         case V_BATTXT: return state.settings.showBatteryIcon ? 1 : 0;
+        case V_UTCOFS: return state.settings.utc_timezone;
         case V_AFSPEC: return state.settings.afspec_off ? 0 : 1;
         case V_DECGAIN:return state.settings.sarsat_gain;
         case V_FRCALI: return state.settings.freq_cal;
@@ -959,6 +964,9 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             break;
         case V_BATTXT:
             state.settings.showBatteryIcon = (v != 0);
+            break;
+        case V_UTCOFS:
+            state.settings.utc_timezone = (int8_t) v;
             break;
         case V_AFSPEC:
             state.settings.afspec_off = v ? 0 : 1;
@@ -1201,6 +1209,7 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
         case V_BLMAX:  *lo = 5; *hi = 100; *step = 5; *wrap = false; break;
         case V_BLTIME: *hi = TIMER_1H; break;
         case V_BATTXT: *hi = 1; break;
+        case V_UTCOFS: *lo = -24; *hi = 28; *step = 1; *wrap = false; break;   /* -12 h .. +14 h */
         case V_AFSPEC: *hi = 1; break;
         case V_DECGAIN:*hi = 15; *wrap = false; break;
         case V_FRCALI: *lo = -200; *hi = 200; *wrap = false; break;    /* +-20.0 ppm */
@@ -1358,6 +1367,14 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
         case V_BATTXT:
             snprintf(buf, len, "%s", v ? "PERCENT" : "VOLT+%");
             break;
+        case V_UTCOFS:
+        {
+            long a = (v < 0) ? -v : v;
+            if(v == 0)          snprintf(buf, len, "UTC");
+            else if((a % 2) == 0) snprintf(buf, len, "%c%ldh", (v < 0) ? '-' : '+', a / 2);
+            else                snprintf(buf, len, "%c%ldh30", (v < 0) ? '-' : '+', a / 2);
+            break;
+        }
         case V_AFSPEC:
             snprintf(buf, len, "%s", v ? "ON" : "OFF");
             break;
@@ -2345,6 +2362,8 @@ void v6_menuDraw(ui_state_t *ui)
     }
     else if(sid == V_BATTXT)
         snprintf(pos, sizeof(pos), cur ? "battery: charge %% only" : "battery: volts + charge %%");
+    else if(sid == V_UTCOFS)
+        snprintf(pos, sizeof(pos), "heure trames");
     else if(sid == V_AFSPEC)
         snprintf(pos, sizeof(pos), cur ? "audio spectrum on VFO" : "S-meter bar on VFO");
     else if(sid == V_APRSBL)

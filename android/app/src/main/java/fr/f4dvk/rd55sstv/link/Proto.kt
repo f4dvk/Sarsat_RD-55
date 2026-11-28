@@ -33,6 +33,14 @@ object Proto {
     const val POLL = 0x16
     const val TRAFFIC = 0x17   // une ligne de trafic APRS décodé (chronologique)
 
+    // Télécommande avec visualisation : le poste décode et encode tout,
+    // l'appli reflète son écran et le pilote (btlink_RD55.h du firmware).
+    const val DECRX = 0x18     // une entrée du journal des décodeurs (declog)
+    const val IMGINFO = 0x19   // l'image SSTV en cours de réception : état
+    const val IMGREAD = 0x1A   // une ligne de l'image (RGB332, 160 octets)
+    const val SSTVTX = 0x1B    // émettre la photo stockée (mode, FF = stop)
+    const val MODESET = 0x1C   // basculer le poste de mode (écran compris)
+
     const val FORMAT_LOGO = 0
     const val FORMAT_JPEG = 1
 
@@ -133,8 +141,12 @@ class ReplyParser {
         while (i < buf.size) {
             if ((buf[i].toInt() and 0xFF) != Proto.SOF) { i++; continue }
             if (buf.size - i < 4) break
+            // un octet de type hors protocole = pas un début de trame : on se
+            // resynchronise tout de suite au lieu d'attendre une longueur fantôme
+            val t = buf[i + 1].toInt() and 0x7F
+            if (t !in Proto.HELLO..Proto.ABORT && t !in Proto.MSGSTATE..Proto.MODESET) { i++; continue }
             val n = buf[i + 3].toInt() and 0xFF
-            if (n > 104) { i++; continue }              // STNRX 61, MSGRX ≤ 85
+            if (n > 168) { i++; continue }              // IMGREAD 161, DECRX ≤ 160
             if (buf.size - i < n + 6) break
             val crc = Proto.crc16(buf, i + 1, i + 4 + n)
             val got = ((buf[i + 4 + n].toInt() and 0xFF) shl 8) or (buf[i + 5 + n].toInt() and 0xFF)
