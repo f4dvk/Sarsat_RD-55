@@ -19,6 +19,7 @@ enum decoderKind
     DEC_SSTV,           /* SSTV images                             */
     DEC_ISM,            /* ISM 433 MHz OOK remotes and sensors     */
     DEC_MARINE,         /* Marine VHF: AIS, DSC (channel 70), ATIS */
+    DEC_ACARS,          /* ACARS air band datalink, AM MSK 2400 bps */
     DEC_COUNT
 };
 

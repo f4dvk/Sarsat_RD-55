@@ -9,6 +9,7 @@
 
 #include "hwconfig.h"
 #include <stdbool.h>
+#include <string.h>
 
 typedef enum
 {
@@ -53,7 +54,17 @@ typedef struct
     int8_t  pwr_trim[6];          // TX power trim, APC DAC steps: VHF L / M / H, UHF L / M / H (v6 Service PwrL/M/H), was m17_dest
     bool    showBatteryIcon;      // Battery display true: icon, false: percentage
     bool    gpsSetTime;           // Use GPS to ajust RTC time
-    char    M17_meta_text[8];     // M17 Meta Text (no M17 here: only "OpenRTX" ever stored)
+    union                         // 8 bytes, was the M17 meta text (no M17 here: only "OpenRTX" ever stored)
+    {
+        char M17_meta_text[8];    // M17 Meta Text, kept for the dead M17 UI
+        struct                    // same layout as on the C62
+        {
+            uint8_t eq;           // (C62: FM TX mic equaliser; unused here)
+            uint8_t magic;        // FMTX_MAGIC once set: "OpenRTX" reads as the defaults
+            uint8_t amGain;       // AM channels and ACARS: AF DAC steps added, + 1 (0 = default, am_boost())
+            uint8_t _spare[5];
+        } __attribute__((packed)) fmtx;
+    };
     uint8_t keyfn[6];             // Side keys F1 / MONI / F2, short / long: 0 = default, else function + 1
     char    bootname[12];         // Boot screen name, not NUL terminated when 12 long; empty = "MULTIRX"
     int8_t  mic_gain;             // FM TX mic gain over the TYT level, dB (3 dB steps), HR_C6000 input gain
@@ -267,6 +278,40 @@ static inline void dmr_put24(uint8_t *d, uint32_t v)
     d[0] = (uint8_t) v;
     d[1] = (uint8_t) (v >> 8);
     d[2] = (uint8_t) (v >> 16);
+}
+
+/*
+ * The bytes of the old M17 meta text (fmtx, layout of the C62): "OpenRTX" is
+ * stored there, so until the magic is written by the first change their
+ * settings read as the defaults.
+ */
+#define FMTX_MAGIC 0xD7
+
+static inline void fm_txInit(settings_t *s)
+{
+    if(s->fmtx.magic == FMTX_MAGIC) return;
+    memset(&s->fmtx, 0, sizeof(s->fmtx));
+    s->fmtx.magic = FMTX_MAGIC;
+}
+
+/*
+ * AM audio level (Service -> GainAM): AF DAC steps (~2 dB) the radio adds
+ * in AM, AM channels and ACARS decoder, 0..15 (the DAC stops at 15). Stored
+ * + 1, so that a zero reads as the default.
+ */
+#define AM_BOOST_DEFAULT 6
+
+static inline uint8_t am_boost(const settings_t *s)
+{
+    if((s->fmtx.magic != FMTX_MAGIC) || (s->fmtx.amGain == 0) || (s->fmtx.amGain > 16))
+        return AM_BOOST_DEFAULT;
+    return (uint8_t) (s->fmtx.amGain - 1);
+}
+
+static inline void am_boostSet(settings_t *s, uint8_t steps)
+{
+    fm_txInit(s);
+    s->fmtx.amGain = (uint8_t) (((steps > 15) ? 15 : steps) + 1);
 }
 
 #endif /* SETTINGS_H */

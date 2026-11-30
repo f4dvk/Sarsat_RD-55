@@ -160,8 +160,15 @@ bool     declog_herePos(int32_t *lat_e5, int32_t *lon_e5);
 void     declog_init(declog_entry_t *e, uint32_t key);
 void     declog_add(declog_entry_t *e, uint8_t color, const char *fmt, ...)
          __attribute__((format(printf, 3, 4)));
-/* Word-wrapped text over the remaining lines, "..." if it does not fit */
+/* Word-wrapped text over the remaining lines, "..." if it does not fit.
+ * Lines are cut on their width on screen: DECLOG_TEXT_PX pixels of the
+ * card text (160 pixel wide screens), measured by declog_textWidth(). */
+#define DECLOG_TEXT_PX 144
 void     declog_addWrapped(declog_entry_t *e, uint8_t color, const char *text);
+
+/* Width of a line of text on the screen, pixels: weak default 6 per
+ * character (host bench), the UI gives the one of its card font. */
+uint16_t declog_textWidth(const char *s);
 
 /* Degrees in 1e-5 as "49.65967" without printf float support */
 void     declog_fmtDeg(char *out, size_t len, int32_t e5);

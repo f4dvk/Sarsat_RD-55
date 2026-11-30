@@ -40,6 +40,7 @@ typedef struct
     uint8_t  aprsFreq;      /**< FM: on an APRS frequency with background APRS (RX gain at least Gain dec) */
     uint8_t  fmDiscri;      /**< FM: discriminator audio, flat RX (channel W/N "DISC") */
     uint8_t  fmAm;          /**< FM: AM reception (air band), RX only (channel Mode "AM") */
+    uint8_t  amBoost;       /**< AM channels and ACARS: AF DAC steps added (~2 dB, Service -> GainAM) */
     int8_t   micGain;       /**< FM TX: mic gain over the TYT level, dB */
     int8_t   rssiCalVhf;    /**< RSSI correction below 300 MHz, dB */
     int8_t   rssiCalUhf;    /**< RSSI correction above 300 MHz, dB */

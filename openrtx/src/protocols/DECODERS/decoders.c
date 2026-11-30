@@ -13,6 +13,7 @@ extern const decoder_t dec_sonde;
 extern const decoder_t dec_sstv;
 extern const decoder_t dec_ism;
 extern const decoder_t dec_marine;
+extern const decoder_t dec_acars;
 
 const decoder_t *decoder_get(uint8_t kind)
 {
@@ -25,6 +26,7 @@ const decoder_t *decoder_get(uint8_t kind)
         case DEC_SSTV:   return &dec_sstv;
         case DEC_ISM:    return &dec_ism;
         case DEC_MARINE: return &dec_marine;
+        case DEC_ACARS:  return &dec_acars;
         default:         return &dec_sarsat;
     }
 }

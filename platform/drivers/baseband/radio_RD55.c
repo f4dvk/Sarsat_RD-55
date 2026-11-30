@@ -55,6 +55,8 @@ static uint16_t           gpioOut     = 0;      // copy of register 0x33
 static bool               ready       = false;
 static enum opmode        opMode      = OPMODE_FM;
 static uint16_t           gainIdle    = 0x03BE; // front-end gain (reg 0x13) left by the stock init
+static uint16_t           fmReg3D     = 0;      // 0x3D and 0x73 as the init left them,
+static uint16_t           fmReg73     = 0;      // restored outside AM
 static pthread_mutex_t    busMutex    = PTHREAD_MUTEX_INITIALIZER;
 
 /*
@@ -208,7 +210,12 @@ void radio_init(const rtxStatus_t *rtxState)
      * the gain to the maximum above 630 MHz (the UHF band filter ends at
      * 520 MHz, every dB counts at 868) and put it back below.
      */
-    if(ready) gainIdle = readReg(0x13);
+    if(ready)
+    {
+        gainIdle = readReg(0x13);
+        fmReg3D  = readReg(0x3D);
+        fmReg73  = readReg(0x73);
+    }
 }
 
 void radio_terminate()
@@ -250,14 +257,16 @@ static const struct { uint16_t reg; int8_t dB; } amFixGain[] = {
 
 static uint8_t amFixIdx      = 0;
 static int16_t amFixPrevRssi = 0;
-static uint8_t amFixHold     = 0;
+static long long amFixHoldEnd = 0;  /* no gain increase before this tick, ms */
+#define AMFIX_HOLD_MS 300            /* the UV-K5 hold (30 x 10 ms), in time: the
+                                     * tick runs at 33 Hz in FM, 20 Hz in a decoder */
 
 static void amFixReset(void)
 {
     if(amFixIdx != 0) writeReg(0x13, amFixGain[0].reg);
     amFixIdx      = 0;
     amFixPrevRssi = 0;
-    amFixHold     = 0;
+    amFixHoldEnd  = 0;
 }
 
 /* RSSI display compensation: gain taken out comes back in the reading */
@@ -275,7 +284,7 @@ static void amFixStep(void)
                                        : raw;
     amFixPrevRssi = raw;
 
-    if(amFixHold > 0) amFixHold--;
+    long long now = getTick();
 
     int16_t diff_dB = (int16_t)((rssi - AMFIX_DESIRED_RSSI) / 2);
 
@@ -294,13 +303,13 @@ static void amFixStep(void)
         if(amFixIdx != index)
         {
             amFixIdx  = (uint8_t) index;
-            amFixHold = 10;           /* ~300 ms hold at 33 Hz */
+            amFixHoldEnd = now + AMFIX_HOLD_MS;
         }
     }
 
-    if(diff_dB >= -6) amFixHold = 10; /* 6 dB hysteresis */
+    if(diff_dB >= -6) amFixHoldEnd = now + AMFIX_HOLD_MS; /* 6 dB hysteresis */
 
-    if(amFixHold == 0)                /* free to creep the gain back up */
+    if(now >= amFixHoldEnd)                /* free to creep the gain back up */
     {
         unsigned int index = amFixIdx + 1u;
         if(index > (AMFIX_N - 1u)) index = AMFIX_N - 1u;
@@ -327,15 +336,42 @@ static bool decoderRawDiscri(void)
             (config->decoder == DEC_MARINE) || (config->decoder == DEC_POCSAG));
 }
 
+/* an AM channel, or the ACARS decoder (air band datalink, AM) */
+static bool amRx(void)
+{
+    return ((opMode == OPMODE_FM) && (config->fmAm != 0)) ||
+           ((opMode == OPMODE_DECODER) && (config->decoder == DEC_ACARS));
+}
+
+/*
+ * AM reception, with the recipe of the UV-K5 Sarsat firmware (KD8CEC base,
+ * BK4819: RADIO_SetModulation / SetFilterBandwidth with the AM fix), as on
+ * the C62, on top of the AF type AM and the AM fix:
+ * - IF filter (0x43) 3.75 kHz, x2 in wide, the same with weak signals (the
+ *   FM values narrow it to 1.7 kHz, 3.4 kHz wide, when the signal is weak);
+ * - AFC off (0x73 bit 4), 0x3D = 0x2AAB;
+ * - the AF DAC gain (0x48 bits 3:0, ~2 dB per step) raised by Service ->
+ *   GainAM (config->amBoost): the AM detector comes out ~20 dB under the FM
+ *   demodulator (C62, 2026-11-30).
+ * The FM de-emphasis stays off (0x2B 0x0100).
+ */
+#define AM_IF_WIDE   0x49A8
+#define AM_IF_NARROW 0x4808
+#define AM_REG3D     0x2AAB
+
 /*
  * IF filter, register 0x43, with the two values of the stock firmware
  * (0x0800A398): 0x3028 wide, 0x4048 narrow. The decoder modes always get the
- * wide filter, as on the other targets.
+ * wide filter, as on the other targets. AM: see above.
  */
 static void setBandwidth()
 {
     bool narrow = (opMode == OPMODE_FM) && (config->bandwidth == BW_12_5);
-    writeReg(0x43, narrow ? 0x4048 : 0x3028);
+    bool am = amRx();
+    if(am) writeReg(0x43, narrow ? AM_IF_NARROW : AM_IF_WIDE);
+    else   writeReg(0x43, narrow ? 0x4048 : 0x3028);
+    writeReg(0x3D, am ? AM_REG3D : fmReg3D);
+    writeReg(0x73, am ? (uint16_t) (fmReg73 | (1u << 4)) : fmReg73);
 
     /*
      * RX audio filters, register 0x2B (BK4819): bit 10 disables the 300 Hz
@@ -349,13 +385,15 @@ static void setBandwidth()
      * slicer reads the hiss above 5 kHz, and the M10/M20 sondes (9600 Bd)
      * and AIS (9600 Bd) modulate well past 3 kHz; the capture runs at
      * 48 kHz so nothing aliases. The other decoders keep 0x0500, validated
-     * on this radio (Sarsat, APRS, SSTV, POCSAG).
+     * on this radio (Sarsat, APRS, SSTV, POCSAG). ACARS: 0x0300, the 300 Hz
+     * high-pass takes the carrier DC off the AM detector output, the MSK
+     * tones (1200 / 2400 Hz, sidebands to ~3.6 kHz) keep their top.
      */
-    bool am = (opMode == OPMODE_FM) && (config->fmAm != 0);
     uint16_t r2b = 0x0000;
     if(opMode == OPMODE_DECODER)
         r2b = ((config->decoder == DEC_ISM) || (config->decoder == DEC_SONDE) ||
-               (config->decoder == DEC_MARINE)) ? 0x0700 : 0x0500;
+               (config->decoder == DEC_MARINE)) ? 0x0700 :
+              (config->decoder == DEC_ACARS) ? 0x0300 : 0x0500;
     else if((opMode == OPMODE_FM) && (config->fmDiscri != 0))
         r2b = 0x0500;
     else if(am)
@@ -378,6 +416,11 @@ static void setBandwidth()
      * validated with the APRS background decoder.
      */
     uint16_t g = (opMode == OPMODE_DECODER) ? (config->sarsatGain & 0x0F) : 0x0A;
+    if(am)
+    {
+        g = (uint16_t) (g + config->amBoost);       /* Service -> GainAM */
+        if(g > 15) g = 15;
+    }
     writeReg(0x48, 0xB3B0 | g);
 }
 
@@ -429,7 +472,10 @@ void radio_enableRx()
             | ((freq < 400000000) ? GPIO_RX_LOW : GPIO_RX_HIGH);
     writeReg(0x33, gpioOut);
 
-    // back from an ISM dwell at 868: the front-end gain follows the VFO
+    // back from an ISM dwell at 868: the front-end gain follows the VFO;
+    // the AM fix starts over on a new reception (UV-K5: on a frequency
+    // change), its index matching the gain written here
+    amFixReset();
     writeReg(0x13, (freq > 630000000) ? 0x03FF : gainIdle);
     setFrequency(freq);
     setBandwidth();
@@ -447,7 +493,7 @@ void radio_enableRx()
     writeReg(0x30, 0xBFF1);
     // AF output on: the FM demodulator, or the AM detector (air band)
     writeReg(0x47, decoderRawDiscri() ? 0x6942       // BYP: raw discriminator
-                 : ((opMode == OPMODE_FM) && (config->fmAm != 0)) ? 0x6742
+                 : amRx() ? 0x6742
                                                                   : 0x6142);
 
     radioStatus = RX;
@@ -742,7 +788,7 @@ rssi_t radio_getRssi()
     // BK4819 scale: half dB steps, -160 dBm at zero. Not calibrated here.
     int8_t cal = (config->rxFrequency < 300000000) ? config->rssiCalVhf
                                                    : config->rssiCalUhf;
-    if((radioStatus == RX) && (opMode == OPMODE_FM) && (config->fmAm != 0))
+    if((radioStatus == RX) && amRx())
     {
         amFixStep();
         int32_t raw = readReg(0x67) & 0x01FF;
@@ -810,7 +856,7 @@ bool radio_rd55ChannelBusy(freq_t freq, uint8_t thr)
     writeReg(0x30, 0x0200);
     writeReg(0x30, 0xBFF1);
     writeReg(0x47, decoderRawDiscri() ? 0x6942       // BYP: raw discriminator
-                 : ((opMode == OPMODE_FM) && (config->fmAm != 0)) ? 0x6742
+                 : amRx() ? 0x6742
                                                                   : 0x6142);
 
     /*

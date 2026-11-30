@@ -48,7 +48,7 @@ color_t th_catColor(uint8_t cat)
 
 color_t th_modeColor(uint8_t kind)
 {
-    static const color_t modes[7] =
+    static const color_t modes[8] =
     {
         {255,  90,  40, 255},   /* SARSAT: red orange */
         {255,  64, 200, 255},   /* APRS: magenta      */
@@ -57,8 +57,9 @@ color_t th_modeColor(uint8_t kind)
         {176, 128, 255, 255},   /* SSTV: violet       */
         {  0, 220, 255, 255},   /* ISM: cyan          */
         { 70, 140, 255, 255},   /* Marine: blue       */
+        {255, 230,  60, 255},   /* ACARS: yellow      */
     };
-    return modes[kind % 7];
+    return modes[kind % 8];
 }
 
 color_t th_heat(uint8_t k)

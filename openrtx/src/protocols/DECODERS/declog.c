@@ -363,30 +363,68 @@ void declog_add(declog_entry_t *e, uint8_t color, const char *fmt, ...)
     e->nlines++;
 }
 
+/* Width of a text line on the screen, pixels. The UI gives the one of its
+ * font (ui_decoder.c); this default (host bench) counts 6 per character. */
+__attribute__((weak)) uint16_t declog_textWidth(const char *s)
+{
+    return (uint16_t) (6 * strlen(s));
+}
+
+/* the first n characters of s, in buf (DECLOG_CHARS), "..." added when asked */
+static uint16_t prefixWidth(char *buf, const char *s, int n, bool dots)
+{
+    memcpy(buf, s, (size_t) n);
+    buf[n] = '\0';
+    if(dots) strcpy(&buf[n], "...");
+    return declog_textWidth(buf);
+}
+
+/*
+ * Wrapped on the width of the card (DECLOG_TEXT_PX), not on a count of
+ * characters: the font is proportional, 25 digits or capitals ran past the
+ * frame (ACARS, 2026-11-30). A line breaks on its last space, or after a
+ * ',' '/' ';', when there is one in its second half.
+ */
 void declog_addWrapped(declog_entry_t *e, uint8_t color, const char *s)
 {
     const int W = DECLOG_CHARS - 1;
+    char buf[DECLOG_CHARS];
     while(*s == ' ') s++;
     while(*s && (e->nlines < DECLOG_LINES))
     {
         int len = (int) strlen(s);
-        int take = (len <= W) ? len : W;
-        if(len > W)
+        int take = 0;
+        for(int n = 1; (n <= len) && (n <= W); n++)
         {
-            /* break on the last space of the line when there is one */
-            int k = take;
-            while((k > W / 2) && (s[k] != ' ')) k--;
-            if(s[k] == ' ') take = k;
+            if(prefixWidth(buf, s, n, false) > DECLOG_TEXT_PX) break;
+            take = n;
         }
+        if(take == 0) take = 1;
+        if(take < len)
+        {
+            /* break on the last space of the line, or after a ',' '/' ';'
+             * (ACARS fields have no spaces), when there is one in its
+             * second half */
+            for(int k = take; (k > 0) && (k >= take / 2); k--)
+            {
+                if((s[k] == ' ') || (s[k - 1] == ',') || (s[k - 1] == '/') || (s[k - 1] == ';'))
+                {
+                    take = k;
+                    break;
+                }
+            }
+        }
+
         bool last = (e->nlines == DECLOG_LINES - 1);
-        char buf[DECLOG_CHARS];
-        memcpy(buf, s, (size_t) take);
-        buf[take] = '\0';
-        if(last && (len > take) && (take >= 3))
+        if(last && (len > take))
         {
-            buf[W - 3] = buf[W - 2] = buf[W - 1] = '.';
-            buf[W] = '\0';
+            /* the last line ends in "..." within the width */
+            int n = (take > W - 3) ? W - 3 : take;
+            while((n > 0) && (prefixWidth(buf, s, n, true) > DECLOG_TEXT_PX)) n--;
+            prefixWidth(buf, s, n, true);
         }
+        else
+            prefixWidth(buf, s, take, false);
         declog_add(e, color, "%s", buf);
         s += take;
         while(*s == ' ') s++;

@@ -70,6 +70,7 @@ void rtx_init(pthread_mutex_t *m)
     rtxStatus.aprsFreq      = 0;
     rtxStatus.fmDiscri      = 0;
     rtxStatus.fmAm          = 0;
+    rtxStatus.amBoost       = 6;        // AM_BOOST_DEFAULT (core/settings.h)
     rtxStatus.micGain       = 0;
     rtxStatus.txMcu         = 0;
     rtxStatus.aprsBeacon    = 0;

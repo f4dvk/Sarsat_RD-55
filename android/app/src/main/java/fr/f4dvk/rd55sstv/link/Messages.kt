@@ -78,7 +78,7 @@ data class RadioStatus(
     val narrow: Boolean get() = (rxMode and 0x10) != 0
 
     companion object {
-        val KINDS = arrayOf("SARSAT", "APRS", "POCSAG", "SONDE", "SSTV", "ISM", "MARINE")
+        val KINDS = arrayOf("SARSAT", "APRS", "POCSAG", "SONDE", "SSTV", "ISM", "MARINE", "ACARS")
         fun kindName(k: Int): String = KINDS.getOrNull(k) ?: if (k == 0xFF) "FM" else "?"
     }
 }
@@ -335,7 +335,7 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
     }
 
     /** Bascule le poste de mode (télécommande) : kind = enum decoderKind du
-     *  firmware (0 SARSAT … 6 MARINE), 0xFF = retour FM ; freqHz 0 = celle
+     *  firmware (0 SARSAT … 6 MARINE, 7 ACARS), 0xFF = retour FM ; freqHz 0 = celle
      *  du mode ; rxMode (canal FM seulement) = b0-1 FM/DISC/AM + b4 narrow,
      *  0xFF = inchangé. L'écran du poste suit ; l'état POLL confirme. */
     suspend fun setMode(kind: Int, freqHz: Long = 0, rxMode: Int = 0xFF): Boolean =

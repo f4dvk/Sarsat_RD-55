@@ -292,6 +292,8 @@ enum v6Item
     V_RPTSIG, V_RPTDIR,                           /* 121 MHz report: signal 0-9 (0 = KO), bearing */
     V_RPTSEND, V_RPTBCN,                          /* send the 121 report / the last 406 beacon */
     V_UTCOFS,                                     /* local time of the frames: UTC offset, 30 min steps */
+    V_M_ACARS,                                    /* ACARS mode: air band datalink */
+    V_AMGAIN,                                     /* AM audio level, channels and ACARS (Service) */
 };
 
 /* TX power trim (Service -> PwrL / PwrM / PwrH): the band is the one of the
@@ -416,7 +418,7 @@ static const v6item_t catModes[]   =
 {
     {"SARSAT", V_M_SARSAT}, {"APRS", V_M_APRS}, {"POCSAG", V_M_POCSAG},
     {"Sonde", V_M_SONDE},   {"SSTV", V_M_SSTV}, {"ISM 433", V_M_ISM},
-    {"Marine", V_M_MARINE}, {"Histo", V_HISTO},
+    {"Marine", V_M_MARINE}, {"ACARS", V_M_ACARS}, {"Histo", V_HISTO},
 };
 #ifdef PLATFORM_RD55
 /* SSTV sub-menu, opened by Modes -> SSTV: the receive mode, then all that
@@ -459,6 +461,9 @@ static const v6item_t catService[] =
     {"AprCal", V_APCAL},
     {"PwrL", V_PWRL}, {"PwrM", V_PWRM}, {"PwrH", V_PWRH}, {"Tone", V_TONEHZ},
     {"DbmVHF", V_DBMV}, {"DbmUHF", V_DBMU},
+#ifdef PLATFORM_RD55
+    {"GainAM", V_AMGAIN},             /* AM audio level, channels and ACARS (FD6818 0x48) */
+#endif
     {"BatCal", V_BATCAL}, {"Marg H", V_MARGX}, {"Marg V", V_MARGY},
     {"F Lock", V_FLOCK}, {"SqlMes", V_SQLMES},
 #ifndef CONFIG_NO_DMR
@@ -527,6 +532,7 @@ static color_t itemColor(uint8_t id)
         case V_M_SSTV:   return th_modeColor(DEC_SSTV);
         case V_M_ISM:    return th_modeColor(DEC_ISM);
         case V_M_MARINE: return th_modeColor(DEC_MARINE);
+        case V_M_ACARS:  return th_modeColor(DEC_ACARS);
         case V_M_DMR:    return th_rgb(255, 150,  40);
         case V_DMRID:    return th_rgb(255, 176,   0);
         case V_DMRTG:    return th_rgb(  0, 224, 255);
@@ -570,6 +576,7 @@ static color_t itemColor(uint8_t id)
         case V_APLVL:    return th_rgb(255, 130,  40);
         case V_APCAL:    return th_rgb(255,  80,  60);
         case V_TONEHZ:   return th_rgb(255, 176,   0);
+        case V_AMGAIN:   return th_rgb(  0, 220, 255);
         case V_PWRL:     return th_rgb(170, 255,  60);
         case V_PWRM:     return th_rgb(255, 176,   0);
         case V_PWRH:     return th_rgb(255,  80,  60);
@@ -649,6 +656,7 @@ static void itemIcon(uint8_t id, const uint32_t **a, const uint32_t **b)
         case V_M_SSTV:   *a = icon_sstv_a;     *b = icon_sstv_b;     break;
         case V_M_ISM:    *a = icon_ism_a;      *b = icon_ism_b;      break;
         case V_M_MARINE: *a = icon_radio_a;    *b = icon_radio_b;    break;
+        case V_M_ACARS:  *a = icon_acars_a;    *b = icon_acars_b;    break;
         case V_M_DMR:    *a = icon_mic_a;      *b = icon_mic_b;      break;
         case V_DMRID:    *a = icon_sysinf_a;   *b = icon_sysinf_b;   break;
         case V_DMRTG:    *a = icon_banks_a;    *b = icon_banks_b;    break;
@@ -684,6 +692,7 @@ static void itemIcon(uint8_t id, const uint32_t **a, const uint32_t **b)
         case V_APLVL:    *a = icon_mic_a;      *b = icon_mic_b;      break;
         case V_APCAL:    *a = icon_frcali_a;   *b = icon_frcali_b;   break;
         case V_TONEHZ:   *a = icon_rxctcs_a;   *b = icon_rxctcs_b;   break;
+        case V_AMGAIN:   *a = icon_gainrx_a;   *b = icon_gainrx_b;   break;
         case V_PWRL: case V_PWRM: case V_PWRH: *a = icon_power_a; *b = icon_power_b; break;
         case V_APSEND:   *a = icon_power_a;    *b = icon_power_b;    break;
         case V_SSTVTX: case V_SSTVIMG: case V_SSTVVIEW: case V_SSTVRX: case V_SSTVBAND:
@@ -703,7 +712,7 @@ static bool isAction(uint8_t id)
         case V_AMBE: case V_APCALL: case V_APSEND:
         case V_APMSGTO: case V_RPTSEND: case V_RPTBCN: case V_APMSG:
         case V_CHSAVE: case V_CHDEL: case V_CHAPRS: case V_SSTVIMG: case V_SSTVVIEW: case V_SSTVRX:
-        case V_M_SARSAT: case V_M_APRS: case V_M_POCSAG: case V_APRSRX: case V_M_MARINE:
+        case V_M_SARSAT: case V_M_APRS: case V_M_POCSAG: case V_APRSRX: case V_M_MARINE: case V_M_ACARS:
         case V_M_SONDE: case V_M_SSTV: case V_M_ISM: case V_M_DMR: case V_HISTO:
             return true;
         default:
@@ -836,6 +845,7 @@ static int32_t itemGet(uint8_t id)
         }
 #endif
         case V_TONEHZ: return state.settings.tone_trim;
+        case V_AMGAIN: return am_boost(&state.settings);
         case V_PWRL: case V_PWRM: case V_PWRH: return state.settings.pwr_trim[pwrSlot(id)];
         case V_APLAT: case V_APLON:
         {
@@ -1118,6 +1128,10 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             state.settings.pwr_trim[pwrSlot(id)] = (int8_t) v;
             *sync_rtx = true;
             break;
+        case V_AMGAIN:
+            am_boostSet(&state.settings, (uint8_t) v);
+            *sync_rtx = true;
+            break;
         case V_TONEHZ:
             state.settings.tone_trim = (int8_t) v;
             *sync_rtx = true;
@@ -1247,6 +1261,7 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
         case V_SSTVBAND: *hi = 1; break;
 #endif
         case V_TONEHZ: *lo = -50; *hi = 50; *wrap = false; break;
+        case V_AMGAIN: *lo = 0; *hi = 15; *wrap = false; break;
         case V_PWRL: case V_PWRM: case V_PWRH: *lo = -120; *hi = 120; *wrap = false; break;
         case V_APLAT:  *lo = -540000;  *hi = 540000;  *wrap = false; break;
         case V_APLON:  *lo = -1080000; *hi = 1080000; *wrap = false; break;
@@ -1522,6 +1537,9 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
         case V_TONEHZ:
             snprintf(buf, len, "%ldHz", (long) (1750 + v));
             break;
+        case V_AMGAIN:
+            snprintf(buf, len, "+%ld dB", (long) (2 * v));
+            break;
         case V_APDIGI:
         {
             static const char *const dn[APRS_DIGI_COUNT] = {"OFF", "WIDE1", "W1+W2"};
@@ -1623,6 +1641,7 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
         case V_M_SSTV:   snprintf(buf, len, "VFO"); break;
         case V_M_ISM:    snprintf(buf, len, "433.920"); break;
         case V_M_MARINE: snprintf(buf, len, "AIS DSC"); break;
+        case V_M_ACARS:  snprintf(buf, len, "131.725"); break;
         case V_M_DMR:    snprintf(buf, len, "VFO"); break;
         default:
             buf[0] = '\0';
@@ -1873,6 +1892,7 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
 #endif
         case V_M_ISM:    _ui_openMode(DEC_ISM,    sync_rtx); break;
         case V_M_MARINE: _ui_openMode(DEC_MARINE, sync_rtx); break;
+        case V_M_ACARS:  _ui_openMode(DEC_ACARS,  sync_rtx); break;
 #ifndef CONFIG_NO_DMR
         case V_M_DMR:
             /* the VFO frequency received in DMR until EXIT */
@@ -2500,6 +2520,8 @@ void v6_menuDraw(ui_state_t *ui)
         snprintf(pos, sizeof(pos), cur ? "USB TNC, until power-off" : "KISS TNC on USB: off");
     else if(sid == V_TONEHZ)
         snprintf(pos, sizeof(pos), "tone of the 1750 key");
+    else if(sid == V_AMGAIN)
+        snprintf(pos, sizeof(pos), "AM + ACARS, 2 dB/step");
     else if(sid == V_APCAL)
     {
         if(!ui->v6_edit)            snprintf(pos, sizeof(pos), "MENU: 2200 Hz tone on air");

@@ -36,6 +36,7 @@ static const modeDef_t modeDefs[DEC_COUNT] =
     [DEC_SSTV]   = {"SSTV",    "images 17 modes",   0,        0,        0},
     [DEC_ISM]    = {"ISM 433", "remotes, sensors",  MHZ(433.05), MHZ(434.79), MHZ(433.920)},
     [DEC_MARINE] = {"MARINE",  "AIS  DSC  ATIS",    MHZ(156.0), MHZ(162.1), MHZ(161.975)},
+    [DEC_ACARS]  = {"ACARS",   "air datalink",      MHZ(129.0), MHZ(137.0), MHZ(131.725)},
 };
 
 const modeDef_t *_ui_modeDef(uint8_t kind)
@@ -82,6 +83,31 @@ static color_t lineColor(uint8_t c)
         case DL_TIME:  return th_rgb(205, 215, 230);     /* light grey: violet read as white */
         default:       return th_text;
     }
+}
+
+/* declog.c wraps the decoder texts on the width of the card, in the font
+ * the card lines are drawn with (drawLine) */
+uint16_t declog_textWidth(const char *s)
+{
+    return gfx_getTextWidth(FONT_SIZE_6PT, s);
+}
+
+/* Hint bar: the left text (level, position, age) kept whole, with the
+ * longest of the key hints that still fits beside it (th_hint would cut the
+ * left one instead: "-97dBm 1/" under "*chan MENU 5", C62 2026-11-30) */
+static void hintFit(const char *left, const char *const *rights, int n)
+{
+    uint16_t lw = gfx_getTextWidth(FONT_SIZE_6PT, left);
+    for(int i = 0; i < n; i++)
+    {
+        uint16_t rw = (uint16_t) (gfx_getTextWidth(FONT_SIZE_6PT, rights[i]) + 8);
+        if(lw + rw <= SCREEN_W - 6)
+        {
+            th_hint(left, rights[i]);
+            return;
+        }
+    }
+    th_hint(left, NULL);
 }
 
 static void fmtAge(uint32_t ms, char *buf, size_t len)
@@ -151,10 +177,10 @@ void _ui_drawLauncher(ui_state_t *ui)
 {
     static const uint32_t *const ia[DEC_COUNT] = { icon_sarsat_a, icon_aprs_a, icon_pocsag_a,
                                                    icon_sonde_a, icon_sstv_a, icon_ism_a,
-                                                   icon_radio_a };
+                                                   icon_radio_a, icon_acars_a };
     static const uint32_t *const ib[DEC_COUNT] = { icon_sarsat_b, icon_aprs_b, icon_pocsag_b,
                                                    icon_sonde_b, icon_sstv_b, icon_ism_b,
-                                                   icon_radio_b };
+                                                   icon_radio_b, icon_acars_b };
     gfx_clearScreen();
     bool onHist = (ui->dec_cursor >= DEC_COUNT);
     th_setColor(onHist ? th_rgb(120, 180, 255) : th_modeColor(ui->dec_cursor));
@@ -440,8 +466,11 @@ static void drawList(ui_state_t *ui, bool flash)
         snprintf(l, sizeof(l), "%ddBm %u/%u %s", (int) snap.e[sel].rssi, sel + 1, n, age);
     else
         snprintf(l, sizeof(l), "%u/%u  %s", sel + 1, n, age);
-    th_hint(l, (snap.kind == DEC_ISM) ? "*scan MENU 5" :
-               (snap.kind == DEC_MARINE) ? "*chan MENU 5" : "MENU 5:lvl");
+    static const char *const hIsm[]  = {"*scan MENU 5", "*scan MENU", "*scan"};
+    static const char *const hChan[] = {"*chan MENU 5", "*ch MENU", "*ch"};
+    static const char *const hDef[]  = {"MENU 5:lvl", "MENU 5", "MENU"};
+    hintFit(l, (snap.kind == DEC_ISM) ? hIsm :
+               ((snap.kind == DEC_MARINE) || (snap.kind == DEC_ACARS)) ? hChan : hDef, 3);
 }
 
 /* Full-screen card for one entry, reused by the live detail view and by the
@@ -840,8 +869,12 @@ void _ui_drawDecoder(ui_state_t *ui)
     if(snap.n == 0)
     {
         drawListening();
-        th_hint(m->descr, (ui->dec_kind == DEC_ISM) ? "*:scan #:freq" :
-                          (ui->dec_kind == DEC_MARINE) ? "*:chan #:freq" : "#:freq 5:lvl");
+        static const char *const lIsm[]  = {"*:scan #:freq", "*:scan"};
+        static const char *const lChan[] = {"*:chan #:freq", "*:chan"};
+        static const char *const lDef[]  = {"#:freq 5:lvl", "#:freq"};
+        hintFit(m->descr, (ui->dec_kind == DEC_ISM) ? lIsm :
+                          ((ui->dec_kind == DEC_MARINE) || (ui->dec_kind == DEC_ACARS))
+                                                       ? lChan : lDef, 2);
         return;
     }
     drawList(ui, flash);

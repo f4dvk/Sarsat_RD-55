@@ -1403,7 +1403,7 @@ void ui_drawAbout(void)
 
     /* Build stamp, bumped by hand on every flash so the About screen tells
      * which firmware is actually running (verifies the flash took). */
-    #define FW_STAMP "K"
+    #define FW_STAMP "L"
     char line[40];
     snprintf(line, sizeof(line), "%s  build %s  %s", _ui_model(), FW_STAMP, __TIME__);
     _ui_drawCentred(AA_TINY, (int16_t) (115 - up), th_rgb(0, 255, 120), line);
@@ -2482,6 +2482,19 @@ void ui_updateFSM(bool *sync_rtx)
                     uint8_t k = 0;
                     for(uint8_t i = 0; i < 3; i++)
                         if(state.channel.rx_frequency == ch[i]) k = (uint8_t) ((i + 1) % 3);
+                    state.channel.rx_frequency = ch[k];
+                    state.channel.tx_frequency = ch[k];
+                    *sync_rtx = true;
+                }
+                else if((msg.keys & KEY_STAR) && (ui_state.dec_kind == DEC_ACARS) && !msg.long_press)
+                {
+                    // ACARS: the European channels (131.725 the busiest),
+                    // then the worldwide primary 131.550, then back
+                    static const freq_t ch[5] = {131725000, 131525000, 131825000,
+                                                 136900000, 131550000};
+                    uint8_t k = 0;
+                    for(uint8_t i = 0; i < 5; i++)
+                        if(state.channel.rx_frequency == ch[i]) k = (uint8_t) ((i + 1) % 5);
                     state.channel.rx_frequency = ch[k];
                     state.channel.tx_frequency = ch[k];
                     *sync_rtx = true;
