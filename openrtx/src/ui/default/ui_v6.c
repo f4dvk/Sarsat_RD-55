@@ -1869,6 +1869,7 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
         case V_HISTO:
             ui->hist_sel    = 0;
             ui->hist_detail = false;
+            ui->hist_menu   = true;     /* EXIT comes back to this tile */
             state.ui_screen = MENU_HISTORY;
             break;
         case V_M_SARSAT: _ui_openMode(DEC_SARSAT, sync_rtx); break;

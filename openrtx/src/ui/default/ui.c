@@ -1403,7 +1403,7 @@ void ui_drawAbout(void)
 
     /* Build stamp, bumped by hand on every flash so the About screen tells
      * which firmware is actually running (verifies the flash took). */
-    #define FW_STAMP "L"
+    #define FW_STAMP "M"
     char line[40];
     snprintf(line, sizeof(line), "%s  build %s  %s", _ui_model(), FW_STAMP, __TIME__);
     _ui_drawCentred(AA_TINY, (int16_t) (115 - up), th_rgb(0, 255, 120), line);
@@ -2261,6 +2261,7 @@ void ui_updateFSM(bool *sync_rtx)
                     {
                         ui_state.hist_sel    = 0;
                         ui_state.hist_detail = false;
+                        ui_state.hist_menu   = false;
                         state.ui_screen      = MENU_HISTORY;
                     }
                     else
@@ -2299,8 +2300,16 @@ void ui_updateFSM(bool *sync_rtx)
                     ui_state.hist_detail = true;
                 else if(msg.keys & KEY_ESC)
                 {
-                    ui_state.dec_cursor = DEC_COUNT;     /* back onto the history cell */
-                    state.ui_screen     = MODES_LAUNCHER;
+                    /* back where it was opened: the Histo tile of MENU ->
+                     * Modes (its tiles show a value line, the launcher
+                     * cells do not, 2026-11-30), else the launcher cell */
+                    if(ui_state.hist_menu)
+                        state.ui_screen = MENU_TOP;
+                    else
+                    {
+                        ui_state.dec_cursor = DEC_COUNT;
+                        state.ui_screen     = MODES_LAUNCHER;
+                    }
                 }
                 break;
             // Boot name editor (Display -> BootNm)

@@ -308,6 +308,7 @@ typedef struct ui_state_t
     uint32_t  dec_seq;            /* last entry sequence seen             */
     uint8_t   hist_sel;           /* cross-mode history: selected entry   */
     bool      hist_detail;        /* history: showing the full card       */
+    bool      hist_menu;          /* history opened from MENU -> Modes    */
     uint32_t  aprs_seq;           /* background APRS: last entry seen      */
     long long aprs_pop_until;     /* APRS popup deadline (getTick), 0 = none */
     freq_t    dec_prev_rx;        /* VFO before the mode retuned it       */
