@@ -112,6 +112,15 @@ int nmeaRbuf_getSentence(struct nmeaRbuf *rbuf, char *buf, const size_t maxLen)
     if(bufPos == maxLen)
         return -1;
 
+    /* NUL-terminate (2026-12-04, found on the C62): without this the
+     * caller's buffer keeps the tail of the previous, longer sentence after
+     * the "\r\n" -- minmea then sees "sentence + residue" and rejects
+     * PERFECT sentences, which ones depending only on the length layering
+     * of the module's output (on the C62/ATGM336H the GGA was refused
+     * nearly every epoch, checksums verified good; the RD-55 module's
+     * layering is kinder but sentences are lost here too). */
+    buf[bufPos] = '\0';
+
     return (int) bufPos;
 }
 
