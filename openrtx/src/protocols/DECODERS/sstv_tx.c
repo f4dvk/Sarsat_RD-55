@@ -210,6 +210,41 @@ static void loadLine(sstv_tx_t *t)
     }
 }
 
+/* The first row the next loadLine will ask for; false when the picture is
+ * over (or has not started: the first line is prepared during the leader) */
+static bool nextLoadRow(const sstv_tx_t *t, uint16_t *y)
+{
+    uint16_t nl;
+    if(t->stage < 2)       nl = 0;              /* leader / VIS: line 0 */
+    else if(t->stage == 2) nl = (uint16_t) (t->line + 1);
+    else                   return false;
+
+    if(t->mode == SSTV_ROBOT36)
+    {
+        if(nl & 1) nl++;                        /* pairs load on even lines */
+        if(nl >= t->lines) return false;
+        *y = nl;
+    }
+    else if(t->mode < SSTV_PD90)
+    {
+        if(nl >= t->lines) return false;
+        *y = nl;
+    }
+    else
+    {
+        if(nl >= t->lines) return false;
+        *y = (uint16_t) (2 * nl);               /* PD: a pair of rows */
+    }
+    return true;
+}
+
+bool sstvtx_prefetch(sstv_tx_t *t)
+{
+    uint16_t y;
+    if((t->pf == NULL) || !nextLoadRow(t, &y)) return false;
+    return t->pf(y, t->width, t->height);
+}
+
 /* Next tone; false once the picture is over */
 static bool next(sstv_tx_t *t)
 {

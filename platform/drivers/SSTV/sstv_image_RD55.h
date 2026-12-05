@@ -69,6 +69,10 @@ void sstvimg_rowOf(sstvimg_t *c, uint16_t y, uint16_t w, uint16_t h,
 void sstvimg_begin(const char *text, bool band, void *mem, uint32_t memSize, uint16_t outWidth);
 void sstvimg_row(uint16_t y, uint16_t w, uint16_t h, uint8_t *r, uint8_t *g, uint8_t *b);
 
+/* Decode-ahead of the transmitter's reading (sstv_tx.h sstv_pf_fn): at most
+ * one JPEG strip toward row y, called in the idle moments of the TX. */
+bool sstvimg_prefetchRow(uint16_t y, uint16_t w, uint16_t h);
+
 /* A valid picture is stored in the external flash (checked at the first call,
  * and after sstvimg_install()). */
 /* checks the stored picture once, from a background thread after the start */

@@ -207,6 +207,47 @@ static uint8_t clamp8(int32_t v)
     return (uint8_t) ((v < 0) ? 0 : (v > 255) ? 255 : v);
 }
 
+/* strip of the decoder that holds output row y of the picture seen at w x h
+ * (the crop and scale of jpgRow, kept in step with it) */
+static int16_t jpgWant(sstvimg_t *c, uint16_t y, uint16_t w, uint16_t h)
+{
+    jpgd_t  *d  = c->jpg;
+    uint32_t ow = jpgd_outWidth(d), oh = jpgd_outHeight(d);
+    uint32_t ch = oh;
+    if(ow * h <= oh * w) ch = (ow * h) / w;
+    if(ch == 0) ch = 1;
+    uint32_t y0 = (oh - ch) / 2;
+    uint32_t sy = y0 + ((uint32_t) y * ch) / h;
+    return (int16_t) (sy / jpgd_stripRows(d));
+}
+
+/* decode ahead, at most one strip, toward output row y: the idle moments of
+ * the transmission pay the JPEG cost so the fill of the next line does not
+ * come late (a late audio block is dropped = a stripe on the picture sent,
+ * user 2026-12-05). True while strips remain for that row. */
+bool sstvimg_prefetchRow(uint16_t y, uint16_t w, uint16_t h)
+{
+    sstvimg_t *c = &txImg;
+    if((c->jpg == NULL) || c->jpgBad || (h == 0)) return false;
+    if((w != SSTV_W / 2) && (w != SSTV_W) && (w != SSTV_WMAX)) return false;
+
+    int16_t want = jpgWant(c, y, w, h);
+    if(c->stripAt >= want) return false;
+
+    uint16_t rows = jpgd_stripRows(c->jpg);
+    uint16_t ys   = jpgd_yStride(c->jpg), cs = jpgd_cStride(c->jpg);
+    uint8_t *yp   = c->strip;
+    uint8_t *bp   = yp + (uint32_t) ys * rows;
+    uint8_t *rp   = bp + (uint32_t) cs * jpgd_cRows(c->jpg);
+    if(jpgd_strip(c->jpg, yp, bp, rp) != 0)
+    {
+        c->jpgBad = true;           /* jpgRow will start again from the top */
+        return false;
+    }
+    c->stripAt++;
+    return c->stripAt < want;
+}
+
 /* row y of the JPEG seen at w x h: the middle of the picture that has the
  * shape of w x h, so that nothing is stretched */
 static void jpgRow(sstvimg_t *c, uint16_t y, uint16_t w, uint16_t h,

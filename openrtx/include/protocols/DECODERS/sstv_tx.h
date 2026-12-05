@@ -38,6 +38,11 @@ enum sstvMode { SSTV_SCOTTIE1 = 0, SSTV_MARTIN1, SSTV_PD90, SSTV_PD120, SSTV_ROB
 /* row y of the picture at the size w x h of the mode, w bytes per colour */
 typedef void (*sstv_row_fn)(uint16_t y, uint16_t w, uint16_t h, uint8_t *r, uint8_t *g, uint8_t *b);
 
+/* Decode-ahead hook (sstvtx_prefetch): advance the picture decode at most
+ * one step toward row y of the picture seen at w x h. Returns true while
+ * more work remains for that row. */
+typedef bool (*sstv_pf_fn)(uint16_t y, uint16_t w, uint16_t h);
+
 /* size of the picture a mode sends */
 void sstvtx_size(uint8_t mode, uint16_t *w, uint16_t *h);
 
@@ -62,6 +67,7 @@ typedef struct
     uint32_t    pixQ;                   /* one point, Q24 samples            */
     uint32_t    scanQ;                  /* one point of the scan in progress */
     sstv_row_fn row;
+    sstv_pf_fn  pf;             /* decode-ahead hook, may be NULL            */
     uint8_t    *work;
 }
 sstv_tx_t;
@@ -75,6 +81,13 @@ void sstvtx_begin(sstv_tx_t *t, uint8_t mode, uint32_t rate, int16_t amp,
 /* Next n samples; returns how many belong to the picture (less than n: the
  * transmission is over, the rest of the block is silence). */
 int sstvtx_fill(sstv_tx_t *t, int16_t *buf, int n);
+
+/* Called in the idle moments of the transmission (both audio blocks full):
+ * decodes ahead, through `pf`, the picture row the NEXT line will ask for --
+ * the JPEG strip cost lands in the slack time instead of making the next
+ * fill late (late blocks are dropped and stripe the picture on the air).
+ * Bounded to one pf step per call. False when there is nothing to do. */
+bool sstvtx_prefetch(sstv_tx_t *t);
 
 /* Progress, 0..100. */
 uint8_t sstvtx_percent(const sstv_tx_t *t);

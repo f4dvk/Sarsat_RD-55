@@ -442,6 +442,7 @@ bool OpMode_FM::startSstvTx(rtxStatus_t *const status)
     sstvimg_begin(state.settings.callsign, state.settings.sstv_noband == 0,
                   (imgMem != 0) ? (void *) (work + SSTV_WORK_BYTES) : NULL, imgMem, picW);
     sstvtx_begin(sstv, sstvMode, SSTV_RATE, TONE_KEY_AMP, sstvimg_row, work);
+    sstv->pf = sstvimg_prefetchRow;     /* JPEG decoded ahead in the idle steps */
 
     // the first two blocks ready before the carrier
     sstvtx_fill(sstv, aprsTxBuf, SSTV_HALF);
@@ -510,8 +511,13 @@ void OpMode_FM::stepSstvTx(rtxStatus_t *const status)
 
     if(sstvMade > h + 1)
     {
-        // that half already has its block: nothing to make this time
+        // that half already has its block: nothing to make this time --
+        // decode the next line's JPEG strip ahead (one per pass, bounded;
+        // two during the leader, where a cropped picture may need the top
+        // strips decoded before its first line)
         if(sstvEarly < 999) sstvEarly++;
+        if(sstvtx_prefetch(sstv) && (sstv->stage < 2))
+            sstvtx_prefetch(sstv);
     }
     else if(aprsTxTail == 0)
     {
