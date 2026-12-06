@@ -177,16 +177,10 @@ static int burst_start(const int16_t *s, int n, int rate)
 
 /* Un essai de tranchage + decodage sur samples[0..n-1] ; meme retour que
  * sarsat_decode_window(). */
-static int decode_slice(const int16_t *samples, int n, int rate,
-                        int32_t gnum, int32_t gden, sarsat_result_t *out)
+/* Trame tranchee (bits[0..len-1], 112 ou 144) -> BCH, champs, controles ;
+ * meme retour que sarsat_decode_window(). */
+static int frame_decode(const uint8_t *bits, int len, sarsat_result_t *out)
 {
-    memset(out, 0, sizeof(*out));
-
-    uint8_t bits[SLICER_MAX_BITS];
-    int len = slicer_run(samples, n, rate, gnum, gden, bits);
-    if (len != 112 && len != 144)
-        return 0;                       /* no sync / no frame */
-
     out->frame_bits = len;
 
     char frame[145];
@@ -225,6 +219,230 @@ static int decode_slice(const int16_t *samples, int n, int rate,
     return 1;
 }
 
+static int decode_slice(const int16_t *samples, int n, int rate,
+                        int32_t gnum, int32_t gden, sarsat_result_t *out)
+{
+    memset(out, 0, sizeof(*out));
+
+    uint8_t bits[SLICER_MAX_BITS];
+    int len = slicer_run(samples, n, rate, gnum, gden, bits);
+    if (len != 112 && len != 144)
+        return 0;                       /* no sync / no frame */
+    return frame_decode(bits, len, out);
+}
+
+/*
+ * Decision synchrone (RT-950, 2026-12-06), un second decodeur sur la meme
+ * fenetre, essaye quand le trancheur echoue. Meme mesure que lui : Y1, le
+ * produit de chaque bit par le precedent (signe : bit egal ou change). Mais
+ * au lieu de deduire les bits des durees entre changements d'etat (une
+ * duree mal lue decale toute la trame : 41 a 45 bits faux sur les salves
+ * ratees, glissement au passage preambule -> synchro), les decisions sont
+ * prises a cadence fixe : 400 bit/s +-1 % (5 debits), la phase et la
+ * convention qui donnent un mot de synchro exact et la plus grande somme
+ * des |Y1| sur la trame. Sur les salves enregistrees d'une balise d'essai :
+ * toutes les salves completes decodees, contre une sur trois du premier coup
+ * par le trancheur. Tampon de travail : Y1 normalise sur 16 bits.
+ */
+/* Y1 n'est garde qu'un echantillon sur SARSAT_BS_DECIM, sur 8 bits : la
+ * phase des bits est cherchee par pas de SARSAT_BS_DECIM echantillons (7 a
+ * 10 phases par bit au lieu de 30 a 40), Y1 etant une somme sur deux bits,
+ * lisse a cette echelle ; banc simule : aussi bon que la copie complete.
+ * 2,7 Ko a 12 kHz au lieu de 21,6 : l'arene du RD-55 n'a que ~4 Ko a cote du
+ * moteur, le tas du C62 refusait 28,8 Ko d'un bloc (2026-12-06). Le RT-950,
+ * ou la copie complete a ete validee sur l'air, la garde. */
+#ifndef SARSAT_BS_DECIM
+#if defined(PLATFORM_RT950)
+#define SARSAT_BS_DECIM 1
+#else
+#define SARSAT_BS_DECIM 4
+#endif
+#endif
+#if SARSAT_BS_DECIM > 1
+typedef int8_t  bs_t;
+#define BS_FULL 127
+#else
+typedef int16_t bs_t;
+#define BS_FULL 32767
+#endif
+
+#define BS_MAXBITS 400
+
+/* Tout le travail du second decodeur est dans son tampon, rien sur la pile :
+ * avec ses tableaux locaux (~1,7 Ko) puis le decodage de la trame appele de
+ * l'interieur (~1,6 Ko), il frolait les 4 Ko de la pile du fil rtx, et le
+ * DM-1701 (registres flottants sauves en plus a chaque interruption) cessait
+ * de decoder des que le second decodeur tournait (2026-12-06). Disposition :
+ * en-tete, Y (2 bits d'echantillons, entiers 32 bits), une decision signee
+ * par bit (BS_MAXBITS), puis Y1 reduit. Un seul pointeur statique (le tas du
+ * RD-55 est compte au plus juste). */
+typedef struct { int32_t nwork, ny; } bs_hdr_t;
+static bs_hdr_t *bsBuf = NULL;
+#define bsLen  ((bsBuf != NULL) ? (int)bsBuf->nwork : 0)
+#define bsY    ((int32_t *)(bsBuf + 1))
+#define bsBits ((bs_t *)(bsY + bsBuf->ny))
+#define bsWork (bsBits + BS_MAXBITS)
+
+int sarsat_decoder_work_bytes(int nsamples, int rate)
+{
+    return (int)sizeof(bs_hdr_t) + 2 * (rate / 400) * (int)sizeof(int32_t) +
+           (BS_MAXBITS + nsamples / SARSAT_BS_DECIM + 1) * (int)sizeof(bs_t);
+}
+
+void *sarsat_decoder_set_work(void *buf, int nsamples, int rate)
+{
+    void *old = bsBuf;
+    bsBuf = (bs_hdr_t *)buf;
+    if (bsBuf != NULL) {
+        bsBuf->ny    = 2 * (rate / 400);
+        bsBuf->nwork = nsamples / SARSAT_BS_DECIM + 1;
+    }
+    return old;
+}
+
+/* Y1 de chaque echantillon (un sur SARSAT_BS_DECIM) dans bsWork, normalise.
+ * Ni gain d'entree ni division 64 bits par echantillon : Y1 est renormalise
+ * par son maximum, le gain n'y changeait rien (sauf a ecreter), et sur le
+ * DM-1701 ces 32 000 divisions par fenetre la faisaient durer 90 a 175 ms,
+ * plus que les blocs audio de 50 ms : les salves arrivaient trouees et plus
+ * rien ne decodait (trace USB, 2026-12-06). */
+static void bs_y1(const int16_t *s, int n, int nb)
+{
+    const int M = 2 * nb;
+    const int64_t MM = (int64_t)M * M;
+    int32_t *Y = bsY;
+    int64_t mx = 1;
+    int sh = 0;
+    int32_t den = 1;
+    for (int pass = 0; pass < 2; pass++) {
+        memset(Y, 0, (size_t)M * sizeof(int32_t));
+        int64_t P = 0;
+        int32_t Ysum = 0;
+        int k = 0, kmid = nb;
+        for (int i = 0; i < n; i++) {
+            if (++k >= M) k = 0;
+            if (++kmid >= M) kmid = 0;
+            const int32_t old = Y[k], mid = Y[kmid];
+            const int32_t nw  = s[i];
+            P    += (int64_t)mid * (nw - old);
+            Ysum += nw - old;
+            Y[k]  = nw;
+            int64_t y1 = MM * P - (int64_t)nb * ((int64_t)Ysum * Ysum);
+            if (pass == 0) {
+                int64_t a = (y1 < 0) ? -y1 : y1;
+                if (a > mx) mx = a;
+            } else if ((i % SARSAT_BS_DECIM) == 0) {
+                /* division 32 bits : |y1| et mx ramenes sous 2^31 / BS_FULL */
+                bsWork[i / SARSAT_BS_DECIM] = (bs_t)((int32_t)(y1 >> sh) * BS_FULL / den);
+            }
+        }
+        if (pass == 0) {
+            while ((mx >> sh) > (int64_t)(0x7FFFFFFF / BS_FULL)) sh++;
+            den = (int32_t)(mx >> sh);
+            if (den < 1) den = 1;
+        }
+    }
+}
+
+/* bits 1..23 : bit egal au precedent (1) ou change (0), synchro normale et d'essai */
+static uint32_t bs_pattern(const char *sync9)
+{
+    uint8_t b[24];
+    for (int i = 0; i < 15; i++) b[i] = 1;
+    for (int i = 0; i < 9; i++)  b[15 + i] = (uint8_t)(sync9[i] - '0');
+    uint32_t p = 0;
+    for (int k = 1; k < 24; k++) p = (p << 1) | (uint32_t)(b[k] == b[k - 1]);
+    return p;
+}
+
+typedef struct { int64_t q; int nbq8, ph, conv, st; } bs_cand_t;
+
+/* decision signee de chaque bit : > 0 = bit egal au precedent */
+static int bs_eq(int nbq8, int ph, int conv, int n)
+{
+    bs_t *bv = bsBits;
+    int K = 0;
+    for (int k = 0; k < BS_MAXBITS; k++) {
+        int idx = ph + ((k * nbq8) >> 8);
+        if (idx >= n) break;
+        bv[k] = (bs_t)(conv * bsWork[idx / SARSAT_BS_DECIM]);
+        K = k + 1;
+    }
+    return K;
+}
+
+#define BS_MAG(v) ((v) < 0 ? -(int32_t)(v) : (int32_t)(v))
+
+static int bitsync_try(const int16_t *s, int n, int rate, int32_t gnum, int32_t gden,
+                       sarsat_result_t *out)
+{
+    if (bsBuf == NULL || (n - 1) / SARSAT_BS_DECIM >= bsLen || n < rate) return 0;
+    const int nb = rate / 400;
+    if (nb < 12 || 2 * nb > bsBuf->ny) return 0;
+    (void)gnum; (void)gden;
+    bs_y1(s, n, nb);
+
+    const uint32_t pn = bs_pattern("000101111"), pt = bs_pattern("011010000");
+    const uint32_t m23 = (1u << 23) - 1;
+    static const int ppm[5] = { 0, -5, 5, -10, 10 };      /* pour mille */
+    bs_cand_t c[3];
+    int nc = 0;
+    const bs_t *bv = bsBits;
+    for (int r = 0; r < 5; r++) {
+        int nbq8 = (int)(((int64_t)rate * 256 * (1000 + ppm[r])) / (400 * 1000));
+        for (int ph = 0; ph < nb; ph += SARSAT_BS_DECIM) {
+            for (int conv = -1; conv <= 1; conv += 2) {
+                int K = bs_eq(nbq8, ph, conv, n);
+                uint32_t w = 0;
+                for (int k = 1; k < K; k++) {
+                    w = ((w << 1) | (uint32_t)(bv[k] > 0)) & m23;
+                    int st = k - 23;                     /* bit 0 de la trame */
+                    if (st < 0 || st + 112 > K) continue;
+                    if (w != pn && w != pt) continue;
+                    int len = (st + 144 <= K) ? 144 : 112;
+                    int64_t q = 0;
+                    for (int j = 1; j < len; j++) q += BS_MAG(bv[st + j]);
+                    int slot = -1;
+                    if (nc < 3) slot = nc++;
+                    else {
+                        int lo = 0;
+                        for (int i = 1; i < 3; i++) if (c[i].q < c[lo].q) lo = i;
+                        if (q > c[lo].q) slot = lo;
+                    }
+                    if (slot >= 0) {
+                        c[slot].q = q; c[slot].nbq8 = nbq8; c[slot].ph = ph;
+                        c[slot].conv = conv; c[slot].st = st;
+                    }
+                }
+            }
+        }
+    }
+    int rc = 0;
+    for (int pass = 0; pass < nc; pass++) {
+        int best = 0;
+        for (int i = 1; i < nc; i++) if (c[i].q > c[best].q) best = i;
+        bs_cand_t cb = c[best];
+        c[best].q = -1;
+        if (cb.q < 0) break;
+        int K = bs_eq(cb.nbq8, cb.ph, cb.conv, n);
+        uint8_t bits[SLICER_MAX_BITS];
+        bits[0] = 1;
+        int len = 144;
+        for (int k = 1; k < 144; k++) {
+            if (cb.st + k >= K) { len = 0; break; }
+            bits[k] = (bv[cb.st + k] > 0) ? bits[k - 1] : (uint8_t)(1 - bits[k - 1]);
+            if (k == 24 && bits[24] == 0) { len = 112; }   /* drapeau de format : trame courte */
+            if (len == 112 && k == 111) break;
+        }
+        if (len == 0) continue;
+        memset(out, 0, sizeof(*out));
+        int r = frame_decode(bits, len, out);
+        if (r == 1) return 1;
+        if (r < 0) rc = -1;
+    }
+    return rc;
+}
+
 /* Deux essais, sans regression possible : la fenetre entiere d'abord (le
  * comportement d'origine, qui reste prioritaire), puis, faute de trame
  * valide, depuis le debut de salve (burst_start()). Le seuil du tranchage
@@ -243,13 +461,23 @@ int sarsat_decode_window(const int16_t *samples, int n, int rate,
         return 1;
 
     const int start = burst_start(samples, n, rate);
-    if (start <= 0)
-        return rc;
+    int rc2 = 0;
+    if (start > 0) {
+        rc2 = decode_slice(samples + start, n - start, rate, gain_num, gain_den, out);
+        if (rc2 == 1)
+            return 1;
+    }
 
-    int rc2 = decode_slice(samples + start, n - start, rate, gain_num, gain_den, out);
+    /* le second decodeur, a cadence fixe, sur toute la fenetre */
+    int rc3 = bitsync_try(samples, n, rate, gain_num, gain_den, out);
+    if (rc3 == 1)
+        return 1;
+
+    if (start <= 0)
+        return (rc != 0) ? decode_slice(samples, n, rate, gain_num, gain_den, out) : rc3;
     if (rc2 != 0)
-        return rc2;                     /* trame valide, ou tranchee mais BCH faux */
+        return decode_slice(samples + start, n - start, rate, gain_num, gain_den, out);
     if (rc < 0)                         /* le 1er essai etait alle plus loin : */
         return decode_slice(samples, n, rate, gain_num, gain_den, out);   /* on restitue son resultat */
-    return 0;
+    return rc3;
 }

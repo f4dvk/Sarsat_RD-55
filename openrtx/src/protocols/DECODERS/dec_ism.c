@@ -754,6 +754,14 @@ static void onFskBurst(const fsk_packet_t *pk, void *user)
     if(mlo * 5 >= mhi * 3)              /* low side above 60 %: no collapse */
         return;
 
+    /* An on-off keyed frame is being received (pulses already counted):
+     * its carrier bursts open this gate too, and an analysis here loses the
+     * samples of the frame under way. A real FSK frame is one continuous
+     * carrier for the pulse detector: one pulse at most (RT-950 2026-12-06,
+     * no OOK frame decoded at all while the FSK analysis ran). */
+    if((ook != NULL) && (ook->pkt.n >= 2))
+        return;
+
     /* the decode runs in the rtx thread: at most four tries per second,
      * the radio stays responsive whatever the noise does to the gate */
     static uint32_t lastTry = 0;

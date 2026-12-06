@@ -132,6 +132,7 @@ static void onAis(const ais_msg_t *m, void *user)
     else if(s->callsign[0] != '\0')
         declog_add(&e, DL_INFO, "call %s", s->callsign);
     if(s->dest[0] != '\0') declog_add(&e, DL_DIM, "> %.20s", s->dest);
+    if(m->fixed) declog_add(&e, DL_DIM, "%u bit(s) corrected", (unsigned) m->fixed);
     declog_push(&e);
 }
 

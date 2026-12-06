@@ -806,7 +806,7 @@ void _ui_drawDecoder(ui_state_t *ui)
     }
     bool flash = (now < ui->sarsat_flash_until);
 
-    if(ui->dec_kind == DEC_SSTV)
+    if((ui->dec_kind == DEC_SSTV) && !ui->dec_fin)      /* #: frequency entry below */
     {
         drawSstv(ui);
         return;

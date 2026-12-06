@@ -46,4 +46,11 @@ void sarsat_format_lines(sarsat_result_t *out);
 /* "DDD.ddddd" of |deg| with `dec` decimals, integer printf only (no %f). */
 void sarsat_fmt_deg(char *out, int out_sz, double deg, int dec);
 
+/* Work buffer (int16, at least the window length) for the second,
+ * bit-synchronous decoder of sarsat_decode_window(); NULL: not used. */
+/* tampon du second decodeur pour une fenetre de nsamples a rate Hz : taille,
+ * puis remise (NULL : aucun) ; set_work rend le tampon precedent */
+int   sarsat_decoder_work_bytes(int nsamples, int rate);
+void *sarsat_decoder_set_work(void *buf, int nsamples, int rate);
+
 #endif /* SARSAT_DECODER_H */

@@ -1612,9 +1612,14 @@ static void _ui_aprsTick(long long now)
         if(_ui_quietSquelch()) bl_dim_at = now + 1000;
     }
 
+    /* a new frame only: the log starts again from 0 when a decoder mode is
+     * left (declog_attach), which armed a pop-up with nothing to show and
+     * lit the screen (RT-950 2026-12-06) */
     uint32_t seq = declog_seq();
     if(seq == ui_state.aprs_seq) return;
+    bool fresh = (seq > ui_state.aprs_seq);
     ui_state.aprs_seq = seq;
+    if(!fresh) return;
 
     bool mainScr = (state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM);
     if(!mainScr || (state.channel.mode != OPMODE_FM) || (declog_kind() != DEC_APRS))
@@ -2460,7 +2465,9 @@ void ui_updateFSM(bool *sync_rtx)
                     _ui_decFreqKeys(msg, sync_rtx, 0, 0);
                     break;
                 }
-                if((msg.keys & KEY_HASH) && !msg.long_press && (ui_state.dec_kind != DEC_SSTV))
+                /* #: frequency entry, SSTV included (its screen gives way to
+                 * the entry while digits are typed, as on the RT-950) */
+                if((msg.keys & KEY_HASH) && !msg.long_press)
                 {
                     ui_state.dec_fin    = true;
                     ui_state.v6_ndigits = 0;

@@ -188,6 +188,7 @@ typedef struct {
     uint8_t  sats;          /* satellites (M10) */
     uint8_t  hh, mm, ss;    /* heure GPS (TOW, UTC à l'offset près) */
     char     sn[16];        /* numéro de série, chaîne (12 car. utiles) */
+    uint8_t  fixed;         /* bits Manchester corrigés par la somme de contrôle */
 } m10_gps_t;
 
 #define M20_FRAME_BYTES  70   /* M20Decoder.frameLen: frame[0]=0x45=69 payload
@@ -316,6 +317,16 @@ bool sonde_m10_hunt_feed(sonde_m10_hunt_t *h, uint8_t chip, int32_t cell_avg, m1
 #define M10_RX_OFFSET_FWD   12                          /* ... puis jusqu'à +220 (≈ 26 symboles) : la chasse par chips
                                                          * se verrouille souvent trop tôt, sur le préambule périodique */
 
+/* RD-55 (32 Ko d'arène pour tout le décodeur, Cortex-M3 sans FPU) : anneau
+ * simple et seuil en entier ; ailleurs, anneau doublé (lu sans rebouclage)
+ * et seuil en flottant (RT-950 2026-12-06). */
+#ifndef M10_RING_COPIES
+#if defined(PLATFORM_RD55) && !defined(PLATFORM_RT950)
+#define M10_RING_COPIES 1
+#else
+#define M10_RING_COPIES 2
+#endif
+#endif
 #define M10_RX_CORR_RING    320                         /* >= 32 symboles × fs/baud (268 à 80,6 kHz) */
 #define M10_RX_CORR_THR     0.62f                       /* seuil sur corr²/(énergie × N) (= corrélation normalisée au carré).
                                                          * Sur l'air (H28, 2026-10-30) : vraies trames 0,82, faux pics du
@@ -333,13 +344,17 @@ typedef struct {
     int16_t  xr[16];                   /* anneau des L derniers échantillons */
     int      xi;
     int32_t  box;                      /* somme des L derniers échantillons */
-    int32_t  boxring[M10_RX_CORR_RING];
+    int32_t  boxring[M10_RING_COPIES * M10_RX_CORR_RING];   /* écrit deux fois : lu sans rebouclage (RD-55 : une fois, arène) */
     int      bi;
-    int32_t  sqr[M10_RX_CORR_RING];    /* carrés des N derniers échantillons (>> 4) */
+    int32_t  sqr[M10_RX_CORR_RING];    /* carrés des N dernières sommes sur un symbole (>> 14) */
     int      si;
-    int64_t  sq;                       /* énergie sur N échantillons */
+    int32_t  sq;                       /* énergie sur N échantillons (>> 8) */
     float    prevScore;
-    int64_t  thrN;                     /* seuil entier : M10_RX_CORR_THR × 16 × N (test corr² > thrN × sq sans division) */
+    float    thrN;                     /* M10_RX_CORR_THR × normN : corr² > thrN × sq */
+    int32_t  thrQ8;                    /* le même × 256, en entier (processeur sans FPU) */
+    float    normN;                    /* score = corr² / (normN × sq) */
+    uint8_t  npos, nneg;               /* retards des symboles 1 et 0 de l'en-tête */
+    int      lagPos[M10_HEADER_CHIPS], lagNeg[M10_HEADER_CHIPS];
     bool     capturing;
     int      n, need;
     int16_t  pre[M10_RX_PREROLL];      /* anneau des derniers échantillons (pré-roll) */
@@ -354,6 +369,7 @@ typedef struct {
     float    last_score;
     float    max_score;                /* meilleur score vu depuis la dernière remise à zéro (diagnostic) */
     uint32_t locks, frames_ok;
+    int16_t  soft[M10_RX_MAX_BYTES * 8];   /* décision souple par bit (2e - 1er symbole, >> 4) */
 } sonde_m10_rx_t;
 
 void sonde_m10_rx_init(sonde_m10_rx_t *rx, float sample_rate_hz, int16_t *buf, int cap);
