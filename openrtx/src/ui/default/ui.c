@@ -655,6 +655,57 @@ int ui_loadChannel(int16_t channel_index, bool *sync_rtx)
     return _ui_fsm_loadChannel(channel_index, sync_rtx);
 }
 
+/* A memory channel as _ui_fsm_loadChannel() finds it, without loading it */
+static bool _ui_peekChannel(int16_t channel_index, channel_t *out)
+{
+    if(state.bank_enabled)
+    {
+        bankHdr_t bank = { 0 };
+        cps_readBankHeader(&bank, state.bank);
+        if((channel_index < 0) || (channel_index >= bank.ch_count))
+            return false;
+        channel_index = cps_readBankData(state.bank, channel_index);
+    }
+    return (cps_readChannel(out, channel_index) != -1) && _ui_channel_valid(out);
+}
+
+/* the other VFO: its own channel, or the memory channel it was left on (read
+ * again when that VFO, its channel or the VFO shown change, and at each
+ * new configuration of the radio: a channel saved or deleted meanwhile) */
+static channel_t otherMem;
+static int32_t   otherKey = -1;             /* vfo_sel << 16 | chan, -1: none */
+static bool      otherOk  = false;
+
+void ui_otherRefresh(void)
+{
+    otherKey = -1;
+}
+
+const channel_t *ui_otherChannel(void)
+{
+    if(state.vfo_other.mr != 1) return &state.vfo_other.ch;
+    int32_t key = (int32_t) (((uint32_t) state.settings.vfo_sel << 16) | state.vfo_other.chan);
+    if(key != otherKey)
+    {
+        otherOk  = _ui_peekChannel((int16_t) state.vfo_other.chan, &otherMem);
+        otherKey = key;
+    }
+    return otherOk ? &otherMem : NULL;
+}
+
+freq_t ui_watchFreq(void)
+{
+#ifndef PLATFORM_RD55
+    return 0;                               /* the RD-55 has the setting only */
+#endif
+    if(!state.settings.dual_watch) return 0;
+    if((state.channel.mode != OPMODE_FM) || state.channel.am) return 0;
+    const channel_t *o = ui_otherChannel();
+    if((o == NULL) || (o->mode != OPMODE_FM) || o->am) return 0;
+    if(o->rx_frequency == state.channel.rx_frequency) return 0;
+    return o->rx_frequency;
+}
+
 static int _ui_fsm_loadChannel(int16_t channel_index, bool *sync_rtx)
 {
     channel_t channel;
@@ -1547,8 +1598,11 @@ const uint8_t aprsPopTimes[APRS_POP_N] = {10, 20, 30, 60, 0, 5};
 static bool _ui_aprsBand(void)
 {
 #ifdef PLATFORM_RD55
+    /* the APRS frequency in use, or watched on the other VFO (DualW) */
+    freq_t y = ui_watchFreq();
     return (state.settings.aprs_fm_off == 0) && (state.channel.mode == OPMODE_FM) &&
-           cps_rd55_isAprsFreq(state.channel.rx_frequency);
+           (cps_rd55_isAprsFreq(state.channel.rx_frequency) ||
+            ((y != 0) && cps_rd55_isAprsFreq(y)));
 #else
     return (state.settings.aprs_fm_off == 0) && (state.channel.mode == OPMODE_FM) &&
            (state.channel.rx_frequency >= 144000000) &&

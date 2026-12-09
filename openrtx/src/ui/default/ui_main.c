@@ -45,6 +45,7 @@
 #include "protocols/DECODERS/declog.h"
 #include "protocols/DECODERS/decoder.h"
 #include "core/afspec.h"
+#include "core/ui.h"
 #ifndef CONFIG_NO_DMR
 #include "protocols/DMR/dmr_rx.h"
 #include "protocols/DMR/ambe.h"
@@ -185,8 +186,11 @@ static bool aprsListening(void)
 {
     freq_t f = last_state.channel.rx_frequency;
 #ifdef PLATFORM_RD55
+    /* or on the other VFO, watched (DualW) */
+    freq_t y = ui_watchFreq();
     return (last_state.settings.aprs_fm_off == 0) &&
-           (last_state.channel.mode == OPMODE_FM) && cps_rd55_isAprsFreq(f);
+           (last_state.channel.mode == OPMODE_FM) &&
+           (cps_rd55_isAprsFreq(f) || ((y != 0) && cps_rd55_isAprsFreq(y)));
 #else
     return (last_state.settings.aprs_fm_off == 0) &&
            (last_state.channel.mode == OPMODE_FM) &&
@@ -194,15 +198,58 @@ static bool aprsListening(void)
 #endif
 }
 
-/* Colour of the band in use: VHF green, UHF violet, elsewhere orange */
-static color_t bandColor(void)
+/* Colour of a band: VHF green, UHF violet, elsewhere orange */
+static color_t bandColorOf(freq_t f)
 {
-    freq_t f = isTransmitting() ? last_state.channel.tx_frequency
-                                : last_state.channel.rx_frequency;
     if(f < 300000000) return th_rgb( 60, 255, 150);
     if(f < 520000000) return th_rgb(190, 140, 255);
     return th_rgb(255, 160, 60);
 }
+
+/* Colour of the band in use */
+static color_t bandColor(void)
+{
+    return bandColorOf(isTransmitting() ? last_state.channel.tx_frequency
+                                        : last_state.channel.rx_frequency);
+}
+
+/*
+ * Dual watch (Channels -> DualW): the other VFO watched beside the one in
+ * use (radio_RD55.c). The radio side exists on the RD-55 only: elsewhere
+ * nothing is watched and nothing is heard there.
+ */
+__attribute__((weak)) bool   radio_rd55WatchOn(void) { return false; }
+__attribute__((weak)) freq_t radio_rd55Heard(void)   { return 0; }
+
+/* the other VFO is shown in its own panel (FM channel in use); the setting
+ * exists on the RD-55 only (Channels -> DualW) */
+static bool dualShown(void)
+{
+#ifdef PLATFORM_RD55
+    return last_state.settings.dual_watch && (last_state.channel.mode == OPMODE_FM);
+#else
+    return false;
+#endif
+}
+
+/* the speaker plays the other VFO: the watch holds it */
+static bool otherHeard(void)
+{
+    if(!dualShown()) return false;
+    const channel_t *o = ui_otherChannel();
+    freq_t h = radio_rd55Heard();
+    return (o != NULL) && (h != 0) && (h == o->rx_frequency) &&
+           (h != last_state.channel.rx_frequency);
+}
+
+/* Dual watch colours: the VFO the speaker does not play is drawn in grey
+ * (the other VFO at rest, the VFO in use while the watch holds the other
+ * one), the one it plays in its band colours. Exact greys of the RGB332
+ * palette (core/fb_palette.h), lightest to darkest. */
+static const color_t c_grey1 = {152, 156, 160, 255};
+static const color_t c_grey2 = {112, 120, 128, 255};
+static const color_t c_grey3 = { 72,  76,  88, 255};
+static const color_t c_grey4 = { 40,  48,  48, 255};
 
 static void fmtMHz(freq_t f, char *buf, size_t len)
 {
@@ -255,6 +302,14 @@ static void drawTop(const char *tab, bool locked)
     /* side key MONITOR: squelch held open */
     if(last_state.monitor)
         x = (int16_t) (aa_text(AA_TINY, x, 10, c_amber, "MON") + 4);
+
+    /* dual watch: green while the other VFO is watched, dim when it cannot
+     * be (same frequency, AM, not FM) */
+#ifdef PLATFORM_RD55
+    if(last_state.settings.dual_watch)
+        x = (int16_t) (aa_text(AA_TINY, x, 10, radio_rd55WatchOn() ? c_green : c_cyanD,
+                               "DW") + 4);
+#endif
 
     if(locked)
     {
@@ -325,7 +380,7 @@ static void drawState(const char *override, color_t ovColor)
         slant(x, STATE_Y - 7, 4, 7, 2, c_mag, true);
         xs = (int16_t) aa_glow(AA_TXT, x + 8, STATE_Y, c_mag, c_magD, "TX", 0);
     }
-    else if(rtx_rxSquelchOpen())
+    else if(rtx_rxSquelchOpen() && !otherHeard())
     {
         slant(x, STATE_Y - 7, 4, 7, 2, c_green, true);
         xs = (int16_t) aa_glow(AA_TXT, x + 8, STATE_Y, c_green, c_greenH, "RX", 0);
@@ -447,19 +502,20 @@ static uint16_t fixedWidth(aaFontId_t f, const char *s)
     return w;
 }
 
-static void drawFreqBox(const char *label, color_t labelColor)
+static void drawFreqBox(const char *label, color_t labelColor, bool grey)
 {
-    /* faint scan lines inside the box, then the corner brackets */
-    color_t bc = bandColor();
+    /* faint scan lines inside the box, then the corner brackets; all in
+     * grey while the dual watch plays the other VFO */
+    color_t bc = grey ? c_grey2 : bandColor();
 #ifndef CONFIG_FB_RGB332
     /* one byte per pixel: the palette has no tint that faint, the nearest
      * one draws plain stripes behind the frequency (user, 2026-11-18) */
     for(int16_t y = FBOX_T + 3; y < FBOX_B - 1; y += 3)
         hline(8, y, SCREEN_W - 16, mix(c_bg, bc, 22));
 #endif
-    brackets(2, FBOX_T, SCREEN_W - 3, FBOX_B, 7, mix(c_bg, bc, 210));
+    brackets(2, FBOX_T, SCREEN_W - 3, FBOX_B, 7, grey ? c_grey3 : mix(c_bg, bc, 210));
     if(label != NULL)
-        aa_text(AA_TINY, 7, FLABEL_Y, labelColor, label);
+        aa_text(AA_TINY, 7, FLABEL_Y, grey ? c_grey2 : labelColor, label);
     aa_textR(AA_TINY, SCREEN_W - 7, FLABEL_Y, bc, "MHz");
 }
 
@@ -474,7 +530,7 @@ static void drawDigits(const char *main7, const char *small2, color_t c, color_t
     aa_glow(AA_FREQS, x, FREQ_Y, cs, mix(c_bg, cs, 90), small2, csw);
 }
 
-void _ui_drawFrequency()
+static void drawFreqMain(bool grey)
 {
     freq_t freq = isTransmitting() ? last_state.channel.tx_frequency
                                    : last_state.channel.rx_frequency;
@@ -483,12 +539,19 @@ void _ui_drawFrequency()
     snprintf(small2, sizeof(small2), "%02lu", (unsigned long) ((freq % 1000lu) / 10));
     if(isTransmitting())
         drawDigits(main7, small2, th_rgb(255, 200, 240), c_magD, c_mag);
+    else if(grey)
+        drawDigits(main7, small2, c_grey1, c_grey4, c_grey2);
     else
     {
         /* digits tinted with the band colour, halo and small digits in it */
         color_t bc = bandColor();
         drawDigits(main7, small2, mix(c_white, bc, 130), mix(c_bg, bc, 120), bc);
     }
+}
+
+void _ui_drawFrequency()
+{
+    drawFreqMain(false);
 }
 
 /* ------------------------------------------------------------------------
@@ -1058,6 +1121,94 @@ static void drawAprsPopup(ui_state_t *ui)
 }
 
 /* ------------------------------------------------------------------------
+ * Dual watch: the other VFO, smaller, under the VFO in use (in place of
+ * the STEP / SQL / BW strip): its letter, its memory channel when it was
+ * left in MR, its frequency, its mode and tone or channel name. Grey at
+ * rest; while the watch plays it, the colours it would have as the VFO in
+ * use and "RX" (the VFO in use goes grey). Mode in red when it cannot be
+ * watched.
+ * --------------------------------------------------------------------- */
+
+#define OTH_T   (FBOX_B + 2)                /* panel top / bottom      */
+#define OTH_B   (SIG_Y - 12)
+
+static void drawOther(void)
+{
+    const channel_t *o = ui_otherChannel();
+    const bool  heard  = otherHeard();
+    const int16_t base = (int16_t) (OTH_B - 2);
+    color_t bc = (o != NULL) ? bandColorOf(o->rx_frequency) : c_cyanD;
+    color_t fc = heard ? mix(c_white, bc, 130) : c_grey1;
+    color_t fh = heard ? mix(c_bg, bc, 120)    : c_grey4;
+    color_t ac = heard ? c_amber : c_grey2;      /* memory channel, tone */
+
+    brackets(2, OTH_T, SCREEN_W - 3, OTH_B, 4, heard ? mix(c_bg, bc, 210) : c_grey3);
+
+    /* letter of the VFO, then its memory channel */
+    char s[24];
+    s[0] = last_state.settings.vfo_sel ? 'A' : 'B';
+    s[1] = '\0';
+    slant(6, (int16_t) (base - 7), 4, 7, 2, heard ? bc : c_grey2, heard);
+    int16_t x = (int16_t) aa_text(AA_TXT, 13, base, heard ? c_white : c_grey1, s);
+    if(last_state.vfo_other.mr == 1)
+    {
+        snprintf(s, sizeof(s), "M%u", last_state.vfo_other.chan + 1);
+        x = (int16_t) aa_text(AA_TINY, (int16_t) (x + 2), base, ac, s);
+    }
+    x += 5;
+
+    if(o == NULL)
+    {
+        aa_text(AA_TXT, x, base, c_red, "NO CHANNEL");
+        return;
+    }
+
+    /* frequency, the small digits of the VFO in use (text digits when the
+     * blank margin leaves less room) */
+    snprintf(s, sizeof(s), "%lu.%04lu", (unsigned long) (o->rx_frequency / 1000000lu),
+             (unsigned long) ((o->rx_frequency % 1000000lu) / 100));
+    aaFontId_t ff = ((OTH_B - OTH_T) >= 16) ? AA_FREQS : AA_VAL;
+    x = (int16_t) aa_glow(ff, x, base, fc, fh, s,
+                          (ff == AA_FREQS) ? digitCell(AA_FREQS) : 0);
+
+    /* right: RX while heard, else the mode, then the tone or the name */
+    int16_t xr = SCREEN_W - 7;
+    if(heard)
+    {
+        int16_t w = (int16_t) aa_width(AA_TXT, "RX");
+        aa_glow(AA_TXT, (int16_t) (xr - w), base, c_green, c_greenH, "RX", 0);
+        return;
+    }
+    bool watched = (ui_watchFreq() != 0);
+    const char *md = o->am ? "AM" : o->discri ? "DISC"
+                   : (o->bandwidth == BW_12_5) ? "NFM" : "FM";
+    if(o->mode != OPMODE_FM) md = "DEC";
+    color_t mc = !watched ? c_red : c_grey2;
+    xr = (int16_t) (xr - aa_width(AA_TINY, md));
+    aa_text(AA_TINY, xr, base, mc, md);
+    xr -= 4;
+
+    s[0] = '\0';
+    if(last_state.vfo_other.mr == 1)
+        snprintf(s, sizeof(s), "%.10s", o->name);
+    else if(o->mode == OPMODE_FM)
+    {
+        const fmInfo_t *fm = &o->fm;
+        if(fm->rxDcs || fm->txDcs)
+            dcs_selName(fm->rxDcs ? fm->rxDcs : fm->txDcs, s, sizeof(s));
+        else if(fm->rxToneEn || fm->txToneEn)
+        {
+            uint16_t tn = ctcss_tone[fm->rxToneEn ? fm->rxTone : fm->txTone];
+            snprintf(s, sizeof(s), "%u.%u", tn / 10, tn % 10);
+        }
+    }
+    /* as much of it as fits */
+    size_t n = strlen(s);
+    while((n > 0) && ((xr - (int16_t) aa_width(AA_TINY, s)) < (x + 4))) s[--n] = '\0';
+    if(n > 0) aa_textR(AA_TINY, xr, base, ac, s);
+}
+
+/* ------------------------------------------------------------------------
  * Screens
  * --------------------------------------------------------------------- */
 
@@ -1074,7 +1225,7 @@ void _ui_drawVFOMiddleInput(ui_state_t* ui_state)
         d[i] = (i < n) ? (char) ('0' + ui_state->v6_digits[i]) : '-';
     snprintf(main7, sizeof(main7), "%c%c%c.%c%c%c", d[0], d[1], d[2], d[3], d[4], d[5]);
     snprintf(small2, sizeof(small2), "--");
-    drawFreqBox("FREQ INPUT", c_amber);
+    drawFreqBox("FREQ INPUT", c_amber, false);
     drawDigits(main7, small2, c_amber, th_rgb(90, 56, 0), mix(c_bg, c_amber, 140));
 
     /* the frequency the radio is tuned to while typing */
@@ -1109,8 +1260,10 @@ static void drawMain(ui_state_t *ui, bool memMode)
     }
     drawTop(tab, ui->input_locked);
     drawState(NULL, c_white);
-    drawFreqBox(label, memMode ? c_amber : bandColor());
-    if(!memMode)
+    bool dual  = dualShown();
+    bool greyX = otherHeard() && !isTransmitting();
+    drawFreqBox(label, memMode ? c_amber : bandColor(), greyX);
+    if(!memMode && !dual)
     {
         /* the other VFO, left of "MHz": its letter, then its frequency (and
          * DMR), or its memory channel when it was left in MR */
@@ -1127,8 +1280,9 @@ static void drawMain(ui_state_t *ui, bool memMode)
         int16_t xr = (int16_t) (SCREEN_W - 7 - aa_width(AA_TINY, "MHz") - 8);
         aa_textR(AA_TINY, xr, FLABEL_Y, c_cyanD, s);
     }
-    _ui_drawFrequency();
-    drawData();
+    drawFreqMain(greyX);
+    if(dual) drawOther();
+    else     drawData();
     drawSignal();
     drawBottom(NULL, NULL);
     drawAprsPopup(ui);

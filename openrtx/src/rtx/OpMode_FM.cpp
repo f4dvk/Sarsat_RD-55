@@ -63,6 +63,9 @@ static fmcap_stats_t capStats;
 extern "C" void rd55_trace(char tag, const uint16_t *v, uint8_t n);
 extern "C" uint32_t declog_seq(void);
 #endif
+#ifdef PLATFORM_RD55
+extern "C" int radio_rd55AudioSrc(freq_t *hz);
+#endif
 static long long     capLastGet = 0;
 
 extern "C" void fmcap_getStats(fmcap_stats_t *s)
@@ -1547,9 +1550,24 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
             capStats.blocks++;
             capLevel(block.data, block.len);
 
-            if(wantSpec)
+            bool feedSpec = wantSpec, feedAprs = aprsRun;
+#ifdef PLATFORM_RD55
+            {
+                // Dual watch (radio_RD55.c): the block is from the VFO in use,
+                // from the other VFO held by the watch, or from neither (a
+                // look at the other VFO, audio muted, or a switch). The
+                // spectrum follows the VFO the speaker plays, the APRS decoder
+                // the VFO on the APRS frequency; nothing from the looks: their
+                // silence read as a carrier, the APRS mark blinked (2026-12-09)
+                freq_t hz  = 0;
+                int    src = radio_rd55AudioSrc(&hz);
+                if(src < 0) feedSpec = feedAprs = false;
+                else        feedAprs = aprsRun && cps_rd55_isAprsFreq(hz);
+            }
+#endif
+            if(feedSpec)
                 afspec_feed(block.data, block.len, decoder_get(DEC_APRS)->rate);
-            if(aprsRun)
+            if(feedAprs)
             {
                 dec_aprs_setFlat(status->fmDiscri != 0);
                 decoder_get(DEC_APRS)->feed(block.data, block.len);

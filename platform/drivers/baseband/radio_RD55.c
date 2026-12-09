@@ -430,6 +430,203 @@ void radio_setOpmode(const enum opmode mode)
     if(ready) setBandwidth();
 }
 
+/* AF output: the FM demodulator, the raw discriminator or the AM detector */
+static uint16_t afSelect(void)
+{
+    return decoderRawDiscri() ? 0x6942       // BYP: raw discriminator
+         : amRx()             ? 0x6742
+                              : 0x6142;
+}
+
+/* receive chain of the band of f, f, receiver started again (the front-end
+ * gain is left as it is: the AM fix owns it on an AM channel) */
+static void rxTune(freq_t f)
+{
+    gpioOut = (gpioOut & (GPIO_LED_RED | GPIO_LED_GRN))
+            | ((f < 400000000) ? GPIO_RX_LOW : GPIO_RX_HIGH);
+    writeReg(0x33, gpioOut);
+    setFrequency(f);
+    writeReg(0x30, 0x0200);
+    writeReg(0x30, 0xBFF1);
+}
+
+/*
+ * Dual watch (Channels -> DualW, 2026-12-09). The other VFO (Y) is watched
+ * beside the VFO in use (X) with the one FD6818, as the main chip of the
+ * RT-950 watch (radio_RT950.c) and the full watch of the F4HWN firmware of
+ * the UV-K5 (100 ms a toggle, 1 s after a signal, 4.2 s after a
+ * transmission):
+ *   - on X, a look at Y every other 100 ms slot, the audio output muted
+ *     during the look;
+ *   - a signal on Y (the squelch would open there) holds the chip on it
+ *     until 1 s after its end: the squelch of OpMode_FM then sees the noise
+ *     of Y (radio_getNoise) and the speaker plays it;
+ *   - no look while X is heard or was a second ago, while the squelch is
+ *     held open (level 0, monitor) and for 4.2 s after a transmission.
+ * FM only, X and Y not in AM (the UI does not ask for an AM Y). Y is
+ * received with the settings of X (bandwidth) and opens on its carrier:
+ * its own tone squelch is not checked, and the tone squelch of X does not
+ * keep it closed (radio_checkRxDigitalSquelch). The PTT stays on X.
+ * Asked by the UI thread (radio_rd55Watch), applied and stepped by the rtx
+ * thread in radio_getRssi() and radio_enableRx().
+ */
+#define W_SLOT     100          /* a look, and a stay on X, ms          */
+#define W_SETTLE   60           /* from the tuning to the first reading */
+#define W_HOLD     1000         /* after the end of a signal            */
+#define W_AFTERTX  4200         /* no look after a transmission         */
+#define W_AUDIO    70           /* audio block clean after a switch     */
+
+static volatile freq_t   wWant    = 0;          /* UI: Y, 0 none          */
+static volatile uint32_t wWantSeq = 1;
+static uint32_t          wSeq     = 0;          /* applied                */
+static freq_t            wHz      = 0;          /* Y in the watch, 0 none */
+static volatile bool     wOn      = false;      /* the chip is on Y       */
+static volatile bool     wHold    = false;      /* ...held by its signal  */
+static long long         wT       = 0;          /* arrived on X or on Y   */
+static long long         wQ       = -100000;    /* a signal, last time    */
+static long long         txEnd    = -100000;
+static volatile bool     afOpen   = false;      /* speaker on: squelch of OpMode_FM open */
+static long long         wAud     = 0;          /* audio source changed   */
+static volatile bool     aprsMute = false;      /* APRS -> AprsMute       */
+
+/*
+ * Speaker amplifier: on while the squelch of OpMode_FM is open, except on
+ * the APRS frequency with APRS -> AprsMute (2026-12-09): the frames are still
+ * decoded (the decoders read the FD6818 output, not the amplifier). The
+ * frequency is the one the speaker would play: the other VFO while the
+ * watch holds it.
+ */
+static void spkUpdate(void)
+{
+    freq_t f  = (wOn && wHold) ? wHz : config->rxFrequency;
+    bool   on = afOpen && !(aprsMute && (opMode == OPMODE_FM) && cps_rd55_isAprsFreq(f));
+    if(on) gpio_setPin(AUDIO_SPK_EN);
+    else   gpio_clearPin(AUDIO_SPK_EN);
+}
+
+uint8_t rtx_squelchThreshold(uint8_t level);
+
+static int wThr(void)
+{
+    return rtx_squelchThreshold((config->sqlLevel != 0) ? config->sqlLevel : 1);
+}
+
+/* squelch figure of the chip, as radio_getNoise() */
+static uint8_t noiseNow(void)
+{
+    uint16_t g = readReg(0x63) & 0xFF;
+    return (g > 31) ? 127 : (uint8_t) (g * 4);
+}
+
+/* back on X */
+static void wHome(long long now)
+{
+    if(wOn) rxTune(config->rxFrequency);
+    wOn   = false;
+    wHold = false;
+    wT    = now;
+    wAud  = now;
+    writeReg(0x47, afSelect());
+    spkUpdate();
+}
+
+/* Y from what the UI asked; the chip is on X */
+static void wReset(long long now)
+{
+    freq_t y = wWant;
+    wSeq  = wWantSeq;
+    wHz   = ((opMode == OPMODE_FM) && !amRx() && (y != 0) &&
+             (y != config->rxFrequency)) ? y : 0;
+    wOn   = false;
+    wHold = false;
+    wT    = now;
+    wAud  = now;
+}
+
+static void wStep(long long now)
+{
+    if(wHz == 0) return;
+    int thr = wThr();
+    if(!wOn)
+    {
+        bool busy = afOpen || ((now - txEnd) < W_AFTERTX);
+        if(((now - wT) >= W_SETTLE) && (noiseNow() <= thr - 1)) busy = true;
+        if(busy) { wQ = now; return; }
+        if((now - wQ) < W_HOLD) return;             /* X heard a moment ago */
+        if((now - wT) < W_SLOT) return;
+        wOn   = true;
+        wHold = false;
+        wT    = now;
+        wAud  = now;
+        writeReg(0x47, 0x6042);                     /* muted while looking */
+        rxTune(wHz);
+        return;
+    }
+    if((now - wT) < W_SETTLE) return;
+    uint8_t nz = noiseNow();
+    if(!wHold)
+    {
+        if(nz <= thr - 1)
+        {
+            wHold = true;
+            wQ    = now;
+            wAud  = now - (W_AUDIO - 40);           /* settled: only the unmuting */
+            writeReg(0x47, afSelect());
+            spkUpdate();
+        }
+        else if((now - wT) >= W_SLOT) wHome(now);
+        return;
+    }
+    if(nz < thr + 2) wQ = now;
+    if((now - wQ) >= W_HOLD) wHome(now);
+}
+
+/* UI thread: the other VFO to watch, 0 for none */
+void radio_rd55Watch(freq_t other)
+{
+    if(wWant != other)
+    {
+        wWant = other;
+        wWantSeq++;
+    }
+}
+
+/* the watch runs: Y is looked at */
+bool radio_rd55WatchOn(void)
+{
+    return wHz != 0;
+}
+
+/*
+ * rtx thread, audio capture (OpMode_FM): whose audio the 30 ms block just
+ * read is. 0: the VFO in use (always without the watch), 1: the other VFO
+ * held by the watch, -1: neither (a look at the other VFO, its audio muted,
+ * or a switch less than W_AUDIO ago). *hz: the frequency of the block.
+ */
+int radio_rd55AudioSrc(freq_t *hz)
+{
+    *hz = config->rxFrequency;
+    if(wHz == 0) return 0;
+    if(wOn && !wHold) return -1;
+    if((getTick() - wAud) < W_AUDIO) return -1;
+    if(!wOn) return 0;
+    *hz = wHz;
+    return 1;
+}
+
+/* UI thread: APRS -> AprsMute, applied by the rtx thread (radio_getRssi) */
+void radio_rd55AprsMute(bool on)
+{
+    aprsMute = on;
+}
+
+/* the frequency the speaker plays (0: none), for the screen */
+freq_t radio_rd55Heard(void)
+{
+    if(!afOpen || (radioStatus != RX)) return 0;
+    return (wOn && wHold) ? wHz : config->rxFrequency;
+}
+
 /*
  * Register 0x0C, as read by the stock firmware (0x0800A3C0): bit 10 the CTCSS
  * tone found, bit 11 the 55 Hz tail tone, bits 15:14 = 1 the DCS code found,
@@ -443,6 +640,9 @@ bool radio_checkRxDigitalSquelch()
 {
     if(!ready || (radioStatus != RX) || (subMode == 0)) return false;
 
+    /* the other VFO held by the watch: its carrier, not the tone of X */
+    if(wOn) return wHold && (noiseNow() < wThr() + 2);
+
     uint16_t r = readReg(0x0C);
     if(subMode == 1) return (r & 0x0C00) == 0x0400;
     if((r & 0x0C00) != 0) return false;
@@ -455,11 +655,13 @@ void radio_enableAfOutput()
      * Only the speaker amplifier is switched: the FD6818 audio output stays
      * on in receive, the decoders read it whatever the squelch.
      */
-    gpio_setPin(AUDIO_SPK_EN);
+    afOpen = true;
+    spkUpdate();
 }
 
 void radio_disableAfOutput()
 {
+    afOpen = false;
     gpio_clearPin(AUDIO_SPK_EN);
 }
 
@@ -492,11 +694,10 @@ void radio_enableRx()
     writeReg(0x30, 0x0200);
     writeReg(0x30, 0xBFF1);
     // AF output on: the FM demodulator, or the AM detector (air band)
-    writeReg(0x47, decoderRawDiscri() ? 0x6942       // BYP: raw discriminator
-                 : amRx() ? 0x6742
-                                                                  : 0x6142);
+    writeReg(0x47, afSelect());
 
     radioStatus = RX;
+    wReset(getTick());                      // the chip is on X
 }
 
 /*
@@ -764,6 +965,11 @@ void radio_disableRtx()
     gpioOut &= (GPIO_LED_RED | GPIO_LED_GRN);
     writeReg(0x33, gpioOut);
 
+    if(radioStatus == TX) txEnd = getTick();     // no look for 4.2 s
+    wOn   = false;
+    wHold = false;
+    wSeq  = wWantSeq - 1u;                  // the watch set again at the next reception
+
     radioStatus = OFF;
 }
 
@@ -785,9 +991,23 @@ void radio_updateConfiguration()
 
 rssi_t radio_getRssi()
 {
+    /* the dual watch: asked, changed or dropped by the UI, applied here in
+     * the rtx thread, then one step (a few register accesses, no wait) */
+    if(ready && (radioStatus == RX))
+    {
+        long long now = getTick();
+        if(wWantSeq != wSeq)
+        {
+            if(wOn) wHome(now);
+            wReset(now);
+        }
+        wStep(now);
+        spkUpdate();                        /* AprsMute, frequency changed */
+    }
+
     // BK4819 scale: half dB steps, -160 dBm at zero. Not calibrated here.
-    int8_t cal = (config->rxFrequency < 300000000) ? config->rssiCalVhf
-                                                   : config->rssiCalUhf;
+    freq_t f = wOn ? wHz : config->rxFrequency;
+    int8_t cal = (f < 300000000) ? config->rssiCalVhf : config->rssiCalUhf;
     if((radioStatus == RX) && amRx())
     {
         amFixStep();
@@ -829,14 +1049,8 @@ bool radio_rd55ChannelBusy(freq_t freq, uint8_t thr)
 {
     if(!ready || (radioStatus != RX)) return false;
 
-    uint16_t rxOut = gpioOut;
     writeReg(0x47, 0x6042);
-    gpioOut = (gpioOut & (GPIO_LED_RED | GPIO_LED_GRN))
-            | ((freq < 400000000) ? GPIO_RX_LOW : GPIO_RX_HIGH);
-    writeReg(0x33, gpioOut);
-    setFrequency(freq);
-    writeReg(0x30, 0x0200);
-    writeReg(0x30, 0xBFF1);
+    rxTune(freq);
 
     // squelch noise (glitch count x 4), three readings once settled
     delayMs(110);
@@ -850,14 +1064,14 @@ bool radio_rd55ChannelBusy(freq_t freq, uint8_t thr)
         if((int) nz <= (int) thr - 1) low++;
     }
 
-    gpioOut = (rxOut & ~(GPIO_LED_RED | GPIO_LED_GRN)) | (gpioOut & (GPIO_LED_RED | GPIO_LED_GRN));
-    writeReg(0x33, gpioOut);
-    setFrequency(config->rxFrequency);
-    writeReg(0x30, 0x0200);
-    writeReg(0x30, 0xBFF1);
-    writeReg(0x47, decoderRawDiscri() ? 0x6942       // BYP: raw discriminator
-                 : amRx() ? 0x6742
-                                                                  : 0x6142);
+    // back on the frequency in use (the band chain of X even if the watch
+    // had the chip on the other VFO), the watch starting over from X
+    rxTune(config->rxFrequency);
+    writeReg(0x47, afSelect());
+    wOn   = false;
+    wHold = false;
+    wT    = getTick();
+    wAud  = wT;
 
     /*
      * Console traces of 2026-11-16 at 110 / 140 ms: glitch 36..126 without a
@@ -895,6 +1109,9 @@ uint8_t radio_getNoise()
 {
     uint16_t glitch = readReg(0x63) & 0xFF;
     uint8_t  noise  = (glitch > 31) ? 127 : (uint8_t) (glitch * 4);
+
+    /* dual watch: closed while the chip looks at the other VFO */
+    if((radioStatus == RX) && wOn && !wHold) noise = 127;
 
     #ifdef RD55_TRACE
     // chip noise, RSSI, IF filter register, glitch count: one line a second

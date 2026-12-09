@@ -9,6 +9,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "core/cps.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -61,6 +62,25 @@ bool ui_pushEvent(const uint8_t type, const uint32_t data);
  * This function terminates the User Interface.
  */
 void ui_terminate();
+
+/**
+ * Dual watch (Channels -> DualW): the channel of the other VFO, the memory
+ * channel it was left on when in MR (read once, kept until it changes),
+ * NULL when that channel cannot be read. UI thread only.
+ */
+const channel_t *ui_otherChannel(void);
+
+/**
+ * The memory channel of the other VFO read again at the next
+ * ui_otherChannel() (a channel saved or deleted). UI thread only.
+ */
+void ui_otherRefresh(void);
+
+/**
+ * Dual watch: the frequency of the other VFO watched beside the VFO in use,
+ * 0 when there is no watch (off, not FM, AM, same frequency). UI thread only.
+ */
+freq_t ui_watchFreq(void);
 
 #ifdef __cplusplus
 }

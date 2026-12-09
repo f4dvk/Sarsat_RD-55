@@ -295,6 +295,8 @@ enum v6Item
     V_UTCOFS,                                     /* local time of the frames: UTC offset, 30 min steps */
     V_M_ACARS,                                    /* ACARS mode: air band datalink */
     V_AMGAIN,                                     /* AM audio level, channels and ACARS (Service) */
+    V_DUALW,                                      /* dual watch: the other VFO watched too (RD-55) */
+    V_APRSMUTE,                                   /* speaker silent on the APRS frequency (RD-55) */
 };
 
 /* TX power trim (Service -> PwrL / PwrM / PwrH): the band is the one of the
@@ -383,6 +385,7 @@ static const v6item_t catChannels[] =
 #ifdef PLATFORM_RD55
     {"Save",   V_CHSAVE}, {"Delete", V_CHDEL},    /* VFO to a memory channel, channel removed */
     {"ToAPRS", V_CHAPRS},                         /* what is shown to the APRS channel (200) */
+    {"DualW",  V_DUALW},                          /* dual watch of VFO A and B */
 #endif
 };
 static const v6item_t catRadio[]   =
@@ -437,6 +440,9 @@ static const v6item_t catAprs[]    =
 {
     {"RX", V_APRSRX},       {"Send", V_APSEND},     {"Beacon", V_APBCN},
     {"AprsFM", V_APRSFM},   {"AprsPop", V_APRSPOP}, {"AprsBL", V_APRSBL},
+#ifdef PLATFORM_RD55
+    {"AprsMute", V_APRSMUTE},                     /* speaker silent on the APRS frequency */
+#endif
     {"Call", V_APCALL},     {"SSID", V_APSSID},     {"Symbol", V_APSYM},
     {"Lat", V_APLAT},       {"Lon", V_APLON},       {"Path", V_APPATH},
     {"Digi", V_APDIGI},     {"KISS", V_APKISS},
@@ -546,6 +552,7 @@ static color_t itemColor(uint8_t id)
         case V_APRSFM:   return th_rgb(255, 120, 220);
         case V_APRSPOP:  return th_rgb( 90, 190, 255);
         case V_APRSBL:   return th_rgb(255, 225,  40);
+        case V_APRSMUTE: return th_rgb(255, 120, 220);
         case V_SYSINF:   return th_rgb(150, 210, 255);
         case V_GPS: case V_GPSINF: return th_rgb( 60, 255, 150);
         case V_APTXT:    return th_rgb(255,  64, 200);
@@ -578,6 +585,7 @@ static color_t itemColor(uint8_t id)
         case V_APCAL:    return th_rgb(255,  80,  60);
         case V_TONEHZ:   return th_rgb(255, 176,   0);
         case V_AMGAIN:   return th_rgb(  0, 220, 255);
+        case V_DUALW:    return th_rgb( 60, 255, 150);
         case V_PWRL:     return th_rgb(170, 255,  60);
         case V_PWRM:     return th_rgb(255, 176,   0);
         case V_PWRH:     return th_rgb(255,  80,  60);
@@ -652,6 +660,7 @@ static void itemIcon(uint8_t id, const uint32_t **a, const uint32_t **b)
         case V_APRSFM:   *a = icon_aprs_a;     *b = icon_aprs_b;     break;
         case V_APRSPOP:  *a = icon_bltime_a;   *b = icon_bltime_b;   break;
         case V_APRSBL:   *a = icon_bltime_a;   *b = icon_bltime_b;   break;
+        case V_APRSMUTE: *a = icon_aprs_a;     *b = icon_aprs_b;     break;
         case V_M_POCSAG: *a = icon_pocsag_a;   *b = icon_pocsag_b;   break;
         case V_M_SONDE:  *a = icon_sonde_a;    *b = icon_sonde_b;    break;
         case V_M_SSTV:   *a = icon_sstv_a;     *b = icon_sstv_b;     break;
@@ -694,6 +703,7 @@ static void itemIcon(uint8_t id, const uint32_t **a, const uint32_t **b)
         case V_APCAL:    *a = icon_frcali_a;   *b = icon_frcali_b;   break;
         case V_TONEHZ:   *a = icon_rxctcs_a;   *b = icon_rxctcs_b;   break;
         case V_AMGAIN:   *a = icon_gainrx_a;   *b = icon_gainrx_b;   break;
+        case V_DUALW:    *a = icon_banks_a;    *b = icon_banks_b;    break;
         case V_PWRL: case V_PWRM: case V_PWRH: *a = icon_power_a; *b = icon_power_b; break;
         case V_APSEND:   *a = icon_power_a;    *b = icon_power_b;    break;
         case V_SSTVTX: case V_SSTVIMG: case V_SSTVVIEW: case V_SSTVRX: case V_SSTVBAND:
@@ -804,6 +814,7 @@ static int32_t itemGet(uint8_t id)
         case V_GPS:    return state.settings.gps_enabled ? 1 : 0;
         case V_APRSPOP:return (state.settings.aprs_popup < APRS_POP_N) ? state.settings.aprs_popup : 0;
         case V_APRSBL: return state.settings.aprs_bl ? 1 : 0;
+        case V_APRSMUTE: return state.settings.aprs_mute ? 1 : 0;
         case V_DMRID:  return (int32_t) dmr_cfgId(&state.settings);
         case V_DMRTG:  return (int32_t) dmr_cfgTg(&state.settings);
         case V_DMRCC:  return chanDmr() ? state.channel.dmr.txColorCode
@@ -838,6 +849,7 @@ static int32_t itemGet(uint8_t id)
         case V_SSTVTX: return sstvSel;
         case V_BT:     return state.settings.bt_enabled ? 1 : 0;
         case V_SSTVBAND: return state.settings.sstv_noband ? 0 : 1;
+        case V_DUALW:  return state.settings.dual_watch ? 1 : 0;
         case V_BTPROBE:
         {
             uint32_t b = rd55bt_probeBaud();
@@ -1110,6 +1122,10 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
         case V_APRSBL:
             state.settings.aprs_bl = v ? 1 : 0;
             break;
+        case V_APRSMUTE:
+            state.settings.aprs_mute = v ? 1 : 0;
+            *sync_rtx = true;
+            break;
         case V_MARGX:
             state.settings.scr_mx = (uint8_t) v;
             break;
@@ -1150,6 +1166,10 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             break;
         case V_SSTVBAND:
             state.settings.sstv_noband = (v != 0) ? 0 : 1;
+            break;
+        case V_DUALW:
+            state.settings.dual_watch = (v != 0) ? 1 : 0;
+            *sync_rtx = true;
             break;
 #endif
 #ifdef PLATFORM_RD55
@@ -1236,6 +1256,7 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
         case V_GPS:    *hi = 1; break;
         case V_APRSPOP:*hi = APRS_POP_N - 1; break;
         case V_APRSBL: *hi = 1; break;
+        case V_APRSMUTE: *hi = 1; break;
         case V_DMRID:  *hi = DMR_ID_MAX; *wrap = false; break;
         case V_DMRTG:  *lo = 1; *hi = DMR_ID_MAX; *wrap = false; break;
         case V_DMRCC:  *hi = 15; break;
@@ -1260,6 +1281,7 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
         case V_BTPROBE: *hi = 5; break;
         case V_BT:      *hi = 1; break;
         case V_SSTVBAND: *hi = 1; break;
+        case V_DUALW:   *hi = 1; break;
 #endif
         case V_TONEHZ: *lo = -50; *hi = 50; *wrap = false; break;
         case V_AMGAIN: *lo = 0; *hi = 15; *wrap = false; break;
@@ -1548,7 +1570,7 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
             break;
         }
 #ifdef PLATFORM_RD55
-        case V_BT: case V_SSTVBAND:
+        case V_BT: case V_SSTVBAND: case V_DUALW: case V_APRSMUTE:
             snprintf(buf, len, "%s", v ? "ON" : "OFF");
             break;
         case V_BTPROBE:
@@ -2459,6 +2481,10 @@ void v6_menuDraw(ui_state_t *ui)
         snprintf(pos, sizeof(pos), "MENU: show the picture");
     else if(sid == V_SSTVBAND)
         snprintf(pos, sizeof(pos), cur ? "callsign band on top" : "picture without the band");
+    else if(sid == V_DUALW)
+        snprintf(pos, sizeof(pos), cur ? "VFO A and B watched" : "dual watch: off");
+    else if(sid == V_APRSMUTE)
+        snprintf(pos, sizeof(pos), cur ? "APRS freq: speaker off" : "APRS freq: speaker on");
     else if(sid == V_BT)
     {
         uint32_t done = 0, all = 0;
@@ -2600,7 +2626,7 @@ void v6_menuDraw(ui_state_t *ui)
                     (sid == V_APSEND) || (sid == V_APCALL) || (sid == V_APBCN) || (sid == V_APLVL) ||
                     (sid == V_APPATH) || (sid == V_M_APRS) || (sid == V_APRSRX) || (sid == V_APCAL) || isPwrItem(sid) ||
                     (sid == V_APDIGI) || (sid == V_APKISS) || (sid == V_SSTVTX) || (sid == V_SSTVIMG) || (sid == V_BTPROBE) || (sid == V_BT) || (sid == V_M_SSTV) ||
-                    (sid == V_SSTVRX) || (sid == V_SSTVVIEW) || (sid == V_SSTVBAND) ||
+                    (sid == V_SSTVRX) || (sid == V_SSTVVIEW) || (sid == V_SSTVBAND) || (sid == V_DUALW) || (sid == V_APRSMUTE) ||
                     (isPosItem(sid) && ui->v6_edit);
     th_hint(pos, longHint ? NULL : ui->v6_edit ? "^v MENU:ok" : (isAction(sid) ? NULL : "MENU:edit"));
     th_pageDots(page, pages);

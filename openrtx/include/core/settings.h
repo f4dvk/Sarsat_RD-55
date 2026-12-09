@@ -48,7 +48,7 @@ typedef struct
             macroMenuLatch  : 1,  // Automatic latch of macro menu
             bt_enabled      : 1,  // RD-55: Bluetooth link on (picture transfer)
             sstv_noband     : 1,  // RD-55: SSTV picture sent without the callsign band
-            _reserved       : 1;
+            dual_watch      : 1;  // RD-55: the other VFO watched too (Channels -> DualW)
     bool    m17_can_rx;           // Check M17 CAN on RX
     char    m17_dest[4];          // M17 destination (no M17 here: always empty), shortened from 10
     int8_t  pwr_trim[6];          // TX power trim, APC DAC steps: VHF L / M / H, UHF L / M / H (v6 Service PwrL/M/H), was m17_dest
@@ -96,7 +96,9 @@ typedef struct
     uint8_t  tx_lock;             // 0 TX anywhere, 1 amateur bands only (v6 F Lock)
     uint8_t  aprs_fm_off;         // 0: APRS decoded while listening on 144-148 MHz (v6), 1: off
     uint8_t  aprs_popup;          // APRS popup time, index in v6 aprsPopTimes[] (0 = 10 s)
-    uint8_t  aprs_bl;             // 0: screen lit by a decoded APRS frame only (v6 "Light on frame"), 1: by the squelch
+    uint8_t  aprs_bl   : 1,       // 0: screen lit by a decoded APRS frame only (v6 "Light on frame"), 1: by the squelch
+             aprs_mute : 1,       // RD-55: speaker silent on the APRS frequency, the decoder still hears it (APRS -> AprsMute)
+                       : 6;       // (one byte as before: 0 / 1 stored by the former aprs_bl read the same)
     uint8_t  afspec_off;          // 0: audio spectrum on the VFO screen, 1: S-meter bar
     uint8_t  aprs_beacon;         // APRS TX: beacon period, index in aprsBeaconMin[] (0 = off), was spare
     uint8_t  aprs_lvl;            // APRS TX: audio level 1..15, 0 = default (APRS_LVL_DEF), was spare
@@ -125,7 +127,7 @@ static const settings_t default_settings =
     1,                            // Automatic latch of macro menu enabled
     0,                            // Bluetooth link off
     0,                            // SSTV picture with the callsign band
-    0,                            // not used
+    0,                            // Dual watch off
     false,                        // Check M17 CAN on RX
     "",                           // Empty M17 destination
     {0},                          // TX power trim: none
@@ -173,6 +175,7 @@ static const settings_t default_settings =
     0,                            // Background APRS on (144-148 MHz)
     0,                            // APRS popup 10 s
     0,                            // APRS backlight on frame
+    0,                            // APRS frequency heard on the speaker
     0,                            // Audio spectrum on
     0,                            // APRS TX beacon: off
     0,                            // APRS TX level: default

@@ -184,6 +184,21 @@ void *ui_threadFunc(void *arg)
             rtx_cfg.aprsListen  = (state.settings.aprs_fm_off == 0) &&
                                   (state.channel.mode == OPMODE_FM) &&
                                   cps_rd55_isAprsFreq(state.channel.rx_frequency);
+            // Dual watch (Channels -> DualW): the other VFO watched beside
+            // the one in use (radio_RD55.c); on the APRS frequency, the
+            // background decoder runs too and hears its frames while the
+            // watch holds it
+            {
+                extern void radio_rd55Watch(freq_t other);
+                extern void radio_rd55AprsMute(bool on);
+                ui_otherRefresh();
+                freq_t y = ui_watchFreq();
+                radio_rd55Watch(y);
+                if((state.settings.aprs_fm_off == 0) && (y != 0) && cps_rd55_isAprsFreq(y))
+                    rtx_cfg.aprsListen = true;
+                // APRS -> AprsMute: speaker silent on the APRS frequency
+                radio_rd55AprsMute(state.settings.aprs_mute != 0);
+            }
 #else
             rtx_cfg.aprsListen  = (state.settings.aprs_fm_off == 0) &&
                                   (state.channel.mode == OPMODE_FM) &&
