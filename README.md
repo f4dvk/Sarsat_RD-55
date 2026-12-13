@@ -286,11 +286,13 @@ passer en DISC depuis le menu comme Power).
 
 ### Liste des canaux (Channels → ChList), locator et distance
 
-MENU → Channels → ChList montre les canaux mémoire : le nom à gauche, la fiche à droite. Pour le canal
-sous le curseur : le nom, la fréquence et, quand le canal porte une
-position, son **locator** (6 caractères). Dès que le GPS a un point, la
-boussole donne la direction de la station, avec la distance et l'azimut ;
-sans point GPS, « GPS ? » les remplace.
+MENU → Channels → ChList montre les canaux mémoire, disposés comme sur le
+RT-950 : en haut la fiche du canal sous le curseur (nom, fréquence, décalage
+et tonalité d'émission), dessous quatre canaux (numéro, nom, fréquence), en
+bas le rappel des touches et la position dans la liste. Quand le canal porte
+une position, la fiche montre son **locator** (6 caractères). Dès que le GPS
+a un point, la distance s'affiche à côté et la boussole donne la direction de
+la station ; sans point GPS, « GPS ? » la remplace.
 
 La position d'un canal vient de l'appli MultiRX Link (onglets Relais et
 Canaux) : elle est rangée dans le champ `ch_location` du canal, resté libre

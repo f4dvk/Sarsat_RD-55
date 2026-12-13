@@ -829,42 +829,92 @@ static void menuFreqText(char *t, size_t n, uint32_t hz)
 
 #ifndef PLATFORM_RT950
 /*
- * Right column of the channel list: the frequency of the channel under the
- * cursor, its locator and, with a GPS fix, the compass, distance and bearing.
+ * The channel list laid out as on the RT-950, on the 160 x 128 screen: the
+ * card of the channel under the cursor (name, frequency, shift and tone,
+ * locator, compass with the distance once the GPS has a fix), then four
+ * channels around it and the hint line (user, 2026-12-13: "not the ChList
+ * of the RT-950").
  */
-static void menuChannelInfo(uint8_t index)
+static void menuChannelInfo(uint8_t sel, uint16_t count)
 {
     channel_t ch;
-    if(cps_readChannel(&ch, cps_rd55_listPos(index)) == -1) return;
+    char t[28], f[16], loc[7];
+    bool ask = menuChannelDelAsked(sel);
 
-    const int16_t cx = (int16_t) ((MENU_SEP_X + SCREEN_W) / 2);
-    char t[16], loc[7];
+    /* the card: rows 16 to 66 */
+    point_t cp = {0, 16};
+    gfx_drawRect(cp, SCREEN_W, 51, th_panel, true);
+    point_t cl = {0, 16};
+    gfx_drawRect(cl, SCREEN_W, 1, th_color(), true);
 
-    if(menuChannelDelAsked(index))
+    if(cps_readChannel(&ch, cps_rd55_listPos(sel)) != -1)
     {
-        th_textC(cx, 30, FONT_SIZE_8PT, th_warn, "Suppr ?");
-        th_textC(cx, 43, FONT_SIZE_6PT, th_warn, "encore * = oui");
-        return;
-    }
-    menuFreqText(t, sizeof(t), ch.rx_frequency);
-    th_textC(cx, 30, FONT_SIZE_8PT, th_text, t);
+        th_textL(4, 28, FONT_SIZE_8PT, ask ? th_alert : th_text, ch.name);
+        menuFreqText(f, sizeof(f), ch.rx_frequency);
+        sniprintf(t, sizeof(t), "%s MHz", f);
+        th_textL(4, 40, FONT_SIZE_8PT, yellow_fab413, t);
 
-    uint32_t dist = 0;
-    uint16_t brg  = 0;
-    uint8_t  k    = menuChannelPlace(&ch, loc, &dist, &brg);
-    if(k == 0) return;
-    th_textC(cx, 43, FONT_SIZE_6PT, th_color(), loc);
-    if(k == 1)
+        if(ask) sniprintf(t, sizeof(t), "Supprimer ? encore *");
+        else
+        {
+            /* shift and tone */
+            int32_t off = (int32_t) ch.tx_frequency - (int32_t) ch.rx_frequency;
+            char    sh[12];
+            if(ch.rx_only)    sniprintf(sh, sizeof(sh), "RX seul");
+            else if(off == 0) sniprintf(sh, sizeof(sh), "simplex");
+            else
+            {
+                uint32_t ao = (uint32_t) ((off < 0) ? -off : off);
+                sniprintf(sh, sizeof(sh), "%c%lu.%03lu", (off < 0) ? '-' : '+',
+                          (unsigned long) (ao / 1000000u), (unsigned long) ((ao % 1000000u) / 1000u));
+            }
+            if((ch.mode == OPMODE_FM) && ch.fm.txToneEn && (ch.fm.txTone < CTCSS_FREQ_NUM))
+                sniprintf(t, sizeof(t), "%s  %u.%u Hz", sh, (unsigned) (ctcss_tone[ch.fm.txTone] / 10u),
+                          (unsigned) (ctcss_tone[ch.fm.txTone] % 10u));
+            else
+                sniprintf(t, sizeof(t), "%s", sh);
+        }
+        th_textL(4, 51, FONT_SIZE_6PT, ask ? th_alert : th_dim, t);
+
+        uint32_t dist = 0;
+        uint16_t brg  = 0;
+        uint8_t  k    = menuChannelPlace(&ch, loc, &dist, &brg);
+        if(k != 0) th_textL(4, 62, FONT_SIZE_6PT, th_color(), loc);
+        if(k == 2)
+        {
+            /* the distance beside the locator, the compass at the right */
+            menuDistText(f, sizeof(f), dist);
+            th_textL(50, 62, FONT_SIZE_6PT, th_text, f);
+            th_compass(138, 47, 11, brg, dist, th_color());
+        }
+        else if(k == 1)
+            th_textC(138, 50, FONT_SIZE_6PT, th_dim, "GPS ?");
+    }
+
+    /* four channels, the cursor on the second when the list allows */
+    uint16_t first = (sel < 1) ? 0 : (uint16_t) (sel - 1);
+    if(first + 4 > count) first = (count > 4) ? (uint16_t) (count - 4) : 0;
+    for(uint8_t i = 0; (i < 4) && (first + i < count); i++)
     {
-        th_textC(cx, (int16_t) (SCREEN_H / 2 + 16), FONT_SIZE_6PT, th_dim, "GPS ?");
-        return;
+        if(cps_readChannel(&ch, cps_rd55_listPos(first + i)) == -1) break;
+        int16_t y  = (int16_t) (78 + i * 11);
+        bool    on = (first + i == sel);
+        color_t fg = on ? color_black : th_text;
+        if(on)
+        {
+            point_t r = {0, (int16_t) (y - 9)};
+            gfx_drawRect(r, SCREEN_W, 11, color_white, true);
+        }
+        sniprintf(t, sizeof(t), "%02u", (unsigned) (first + i + 1));
+        th_textL(3, y, FONT_SIZE_6PT, on ? color_black : th_dim, t);
+        sniprintf(t, sizeof(t), "%.14s", ch.name);
+        th_textL(20, y, FONT_SIZE_6PT, fg, t);
+        menuFreqText(f, sizeof(f), ch.rx_frequency);
+        th_textR((int16_t) (SCREEN_W - 3), y, FONT_SIZE_6PT, on ? color_black : th_dim, f);
     }
 
-    th_compass(cx, (int16_t) (SCREEN_H - 53), 15, brg, dist, th_color());
-    menuDistText(t, sizeof(t), dist);
-    th_textC(cx, (int16_t) (SCREEN_H - 15), FONT_SIZE_8PT, th_text, t);
-    sniprintf(t, sizeof(t), "Az %u", (unsigned) brg);
-    th_textC(cx, (int16_t) (SCREEN_H - 4), FONT_SIZE_6PT, th_dim, t);
+    sniprintf(t, sizeof(t), "%u/%u", (unsigned) (sel + 1), (unsigned) count);
+    th_hint(ask ? "encore * = supprimer" : "MENU aller #edit *suppr", t);
 }
 
 #else
@@ -1329,8 +1379,7 @@ void _ui_drawMenuChannel(ui_state_t* ui_state)
         if(count > 255) count = 255;
         uint8_t sel = ui_state->menu_selected;
         if(sel >= count) sel = (uint8_t) (count - 1);
-        menuFrame(sel, (uint8_t) count, _ui_getChannelName, false);
-        menuChannelInfo(sel);
+        menuChannelInfo(sel, count);
     }
 #else
     // Print channel entries
