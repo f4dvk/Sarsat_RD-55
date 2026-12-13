@@ -67,7 +67,8 @@ enum uiScreen
     MENU_ADRASEC,                 /* PCT_Report position request, sticky  */
     MENU_RPTWIZ,                  /* "Send report" wizard: signal, bearing */
     MENU_MSGDIR,                  /* callsign directory + free messages   */
-    LOW_BAT
+    LOW_BAT,
+    MENU_CHEDIT,                  /* a memory channel edited as a table (from ChList) */
 };
 
 enum SetRxTx

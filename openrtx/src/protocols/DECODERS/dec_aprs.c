@@ -21,6 +21,7 @@
 #include "protocols/DECODERS/declog.h"
 #include "protocols/DECODERS/aprs_rx.h"
 #include "protocols/DECODERS/aprs_parse.h"
+#include "protocols/DECODERS/aprs_tlm.h"
 #include "rtx/aprsmsg.h"
 #include "interfaces/delays.h"
 
@@ -260,6 +261,11 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
 
     }
 
+    /* telemetry, with the definitions of the station when heard before
+     * (aprs_tlm.c); a definition message is kept for its station */
+    const aprstlm_lines_t *tlm = in.has_tlm ? aprstlm_format(in.src, &in) : NULL;
+    char tlmDef = (in.kind == APRS_KIND_MESSAGE) ? aprstlm_noteDef(in.name, in.text) : 0;
+
     /* every APRS frame heard goes to the phone as a station: the map shows
      * only those carrying a position, the station list shows them all (user
      * 2026-11-21). A message's sender is surfaced as a message, not here. */
@@ -301,6 +307,8 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
     {
         char tl[72], c[56], body[64];
         if(in.has_wx)        wxSummary(&in, c, (int) sizeof(c));
+        else if(tlm != NULL) snprintf(c, sizeof(c), "%s %s%s%s", tlm->head, tlm->vals,
+                                      (in.text[0] != '\0') ? " " : "", in.text);
         else { strncpy(c, in.text, sizeof(c) - 1); c[sizeof(c) - 1] = '\0'; }
         if(in.mice_msg[0] != '\0' && c[0] != '\0')
             snprintf(body, sizeof(body), "%s %s", in.mice_msg, c);
@@ -347,6 +355,14 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
         if(in.has_alt)    snprintf(a, sizeof(a), "alt %ldm", (long) in.alt_m);
         declog_add(&e, DL_MOVE, "%s%s", c, a);
     }
+    if(tlm != NULL)
+    {
+        declog_add(&e, DL_INFO, "%s", tlm->head);
+        if(tlm->vals[0] != '\0')  declog_addWrapped(&e, DL_METEO, tlm->vals);
+        if(tlm->bits[0] != '\0')  declog_addWrapped(&e, DL_INFO, tlm->bits);
+    }
+    if(tlmDef != 0)
+        declog_add(&e, DL_INFO, "TLM %s kept", aprstlm_defName(tlmDef));
     if(in.text[0] != '\0')
         declog_addWrapped(&e, DL_TEXT, in.text);
 

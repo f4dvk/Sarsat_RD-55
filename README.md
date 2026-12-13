@@ -265,7 +265,7 @@ dégradé thermique (bleu, cyan, vert, jaune, orange, rouge).
 
 | Catégorie | Réglages |
 |---|---|
-| Channels | Step, Power (L 1 W / M 2,5 W / H 5 W), RxCTCS, RxDCS, TxCTCS, TxDCS, TxODir, TxOffs (chiffres DDD.DDD ou HAUT/BAS), W/N (WIDE / NARROW / DISC W / DISC N), ChList, Banks |
+| Channels | Step, Power (L 1 W / M 2,5 W / H 5 W), RxCTCS, RxDCS, TxCTCS, TxDCS, TxODir, TxOffs (chiffres DDD.DDD ou HAUT/BAS), W/N (WIDE / NARROW / DISC W / DISC N), ChList (liste, édition, suppression), Save, Delete, ToAPRS |
 | Radio | Sql, F1Shrt, F1Long, MoShrt, MoLong, F2Shrt, F2Long (boutons latéraux), P1Shrt, P1Long, P2Shrt, P2Long (touches P1 / P2 du DM-1701) |
 | Audio | Gain RX, Mic, Voice, Gain dec, DAC test, Pot/reg |
 | Display | BLTime, BatTxt, Spectre, BootNm (nom de l'écran d'allumage) |
@@ -283,6 +283,49 @@ l'ADC). Le bandeau affiche alors « DISC » au lieu de « FM ». L'émission gar
 toujours le profil voix avec pré-accentuation. DISC n'existe qu'en FM ; il
 n'est pas lu du codeplug TYT (un canal mémoire s'ouvre en WIDE / NARROW, à
 passer en DISC depuis le menu comme Power).
+
+### Liste des canaux (Channels → ChList), locator et distance
+
+MENU → Channels → ChList montre les canaux mémoire : le nom à gauche, la fiche à droite. Pour le canal
+sous le curseur : le nom, la fréquence et, quand le canal porte une
+position, son **locator** (6 caractères). Dès que le GPS a un point, la
+boussole donne la direction de la station, avec la distance et l'azimut ;
+sans point GPS, « GPS ? » les remplace.
+
+La position d'un canal vient de l'appli MultiRX Link (onglets Relais et
+Canaux) : elle est rangée dans le champ `ch_location` du canal, resté libre
+jusque-là, donc les canaux déjà enregistrés restent valables (ils n'ont
+simplement pas de locator). Elle ne se saisit pas sur le poste.
+
+| Touche | Dans la liste |
+|---|---|
+| HAUT / BAS | canal précédent / suivant ; la liste tourne (du dernier au premier et inversement) |
+| MENU | le poste va sur ce canal |
+| # | éditer le canal dans un tableau |
+| * deux fois (en 3 s) | supprimer le canal (le canal APRS, en fin de liste, reste) |
+| EXIT | retour |
+
+**Tableau d'édition** : une copie du canal est modifiée, le poste ne change
+pas de fréquence et rien n'est écrit avant « Enregistrer ». HAUT / BAS choisit
+la ligne, MENU entre dans la ligne (MENU valide, EXIT annule).
+
+| Ligne | Valeur |
+|---|---|
+| Nom | le clavier de saisie du poste |
+| RX | chiffres (« 1456125 » = 145,6125 MHz, * efface) ou HAUT / BAS par 12,5 kHz ; l'émission garde son décalage |
+| Decal | simplex, ±0,6, ±1,6, ±7,6, ±9,4 MHz, ou chiffres en kHz (# : signe) |
+| Ton TX, Ton RX | aucun ou une tonalité CTCSS (un code DCS est gardé tant qu'on n'y touche pas) |
+| Puiss | basse, moyenne, haute |
+| Larg | large 25 kHz, étroit 12,5 kHz |
+| Mode | FM, DISC, AM (réception) |
+| Enregistrer | écrit le canal et revient à la liste |
+
+EXIT avec des changements non enregistrés prévient une fois, puis quitte.
+La tuile Banks a quitté le menu : ces postes n'ont pas de banques.
+
+Les canaux se lisent et s'écrivent aussi par Bluetooth (trames CHLIST,
+CHREAD, CHWRITE, CHDEL de `platform/drivers/BT/btlink_RD55.h`) : onglets
+Canaux et Relais de l'appli MultiRX Link 1.2.0 (dépôt du RT-950).
 
 ### VFO A / B
 

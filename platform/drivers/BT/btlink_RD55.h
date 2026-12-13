@@ -97,7 +97,36 @@ enum btlinkType   { BTL_HELLO = 1, BTL_BEGIN, BTL_DATA, BTL_END, BTL_ABORT,
                     BTL_MSGSTATE = 0x10, BTL_MSGSEND, BTL_RPTSEND, BTL_SARSEND,
                     BTL_MSGRX, BTL_STNRX, BTL_POLL, BTL_TRAFFIC,
                     BTL_DECRX, BTL_IMGINFO, BTL_IMGREAD, BTL_SSTVTX,
-                    BTL_MODESET };
+                    BTL_MODESET,
+                    /* 0x1D..0x1F: the RT-950's own */
+                    BTL_CHLIST = 0x20, BTL_CHREAD, BTL_CHWRITE, BTL_CHDEL };
+/*
+ * Memory channels (the list of the radio: positions 0..count-1, and 199, the
+ * APRS channel, always there). A channel on the link, 34 bytes:
+ *   rx(4 Hz) tx(4 Hz) power(4 mW: 1000 low, 2500 medium, 5000 high)
+ *   flags(1: b0 25 kHz (0 = 12.5), b2 receive only, b3 DISC, b4 AM)
+ *   mode(1: enum opmode, 1 = FM)
+ *   rxTone(1: b7 on, b6-0 index in the CTCSS table) txTone(1, the same)
+ *   rxDcs(1) txDcs(1: 0 off, 1..104 code N, 105..208 code I)   name[16]
+ * then, since the locator of the repeaters (8 more bytes, BTL_CH_WIRE_POS in
+ * all): the place of the station, lat(4) lon(4), signed, in millionths of a
+ * degree, both 0x7FFFFFFF when unknown. It is kept in the channel's
+ * ch_location; the locator is worked out from it. An application that sends
+ * only the 34 bytes leaves the place of the channel as it was.
+ * BTL_CHLIST  (0x20) -                 -> count(2) max(2) result(1) serial(1)
+ *             result and serial: outcome (enum btlinkStatus) and count of the
+ *             changes asked so far, to know when one was applied
+ * BTL_CHREAD  (0x21) pos(2)            -> status(1) pos(2) channel
+ * BTL_CHWRITE (0x22) pos(2) channel    -> status(1): pos FFFF = a new channel
+ *             at the end of the list, else replaces the one there
+ * BTL_CHDEL   (0x23) pos(2)            -> status(1): the following ones move up
+ * Changes are applied by the user interface thread a moment later (it owns
+ * the list and the channel on screen): status OK = taken, BUSY = one is
+ * still waiting.
+ */
+#define BTL_CH_WIRE 34
+#define BTL_CH_WIRE_POS (BTL_CH_WIRE + 8)
+#define BTL_CH_NOPOS    0x7FFFFFFF
 /* BTL_POLL (0x16): the app asks for the next pending item; the radio replies
  * with one -- a MSGSTATE change, then a heard station (STNRX), then a received
  * message (MSGRX), then an empty POLL reply when nothing waits. The app polls
@@ -130,6 +159,18 @@ void btlink_pushAprs(void);
  * 0 = the mode's own frequency; rxmode as in the POLL status (b0-1 FM/DISC/
  * AM, b4 narrow), 0xFF = keep. False when nothing is asked. */
 bool btlink_takeModeRequest(uint8_t *kind, uint32_t *freq, uint8_t *rxmode);
+
+/* Channel change asked by the app (BTL_CHWRITE / BTL_CHDEL), consumed by the
+ * UI thread: op 1 = write (pos 0xFFFF = add), 2 = delete; wire = the channel
+ * as on the link. btlink_chanDone() reports how it went. */
+bool btlink_takeChanRequest(uint8_t *op, uint16_t *pos, uint8_t wire[BTL_CH_WIRE_POS]);
+void btlink_chanDone(bool ok);
+/* a channel from its form on the link, over the one given (what the link
+ * does not carry is kept) */
+void btlink_chanFromWire(const uint8_t *w, void *channel);
+/* The place of a channel's station (channel_t ch_location) in millionths of
+ * a degree; false when the channel has none. */
+bool btlink_chanPlace(const void *channel, int32_t *lat, int32_t *lon);
 
 #ifdef __cplusplus
 }

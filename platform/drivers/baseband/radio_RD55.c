@@ -270,9 +270,20 @@ static void amFixReset(void)
 }
 
 /* RSSI display compensation: gain taken out comes back in the reading */
+/*
+ * Gain change of the AM fix in dB, against the idle setting really used:
+ * gainIdle, read from the chip (0x03DF on the RT-950: -2 dB in the table),
+ * not the first entry of the table (0x03BE, -7 dB: the setting of the UV-K5
+ * the table comes from). Taken from the first entry, the AM level read 5 dB
+ * low on the RT-950 (user, 2026-12-11: 434.2 MHz in ACARS 5 dB under 401).
+ */
 static int16_t amFixGainDiff(void)
 {
-    return (int16_t)(amFixGain[0].dB - amFixGain[amFixIdx].dB);
+    if(amFixIdx == 0) return 0;
+    int8_t idle = amFixGain[0].dB;
+    for(unsigned int i = 1; i < (sizeof(amFixGain) / sizeof(amFixGain[0])); i++)
+        if(amFixGain[i].reg == gainIdle) { idle = amFixGain[i].dB; break; }
+    return (int16_t)(idle - amFixGain[amFixIdx].dB);
 }
 
 /* One regulation tick, called from the rtx thread (radio_getRssi, ~33 Hz)

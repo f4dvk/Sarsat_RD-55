@@ -9,6 +9,8 @@
 #include "drivers/SSTV/sstv_image_RD55.h"
 #include "drivers/NVM/nvmem_RD55.h"
 #include "rtx/rtx.h"
+#include "core/cps.h"
+#include "interfaces/cps_io.h"
 #include "rtx/sstvsend.h"
 #include "rtx/aprsmsg.h"
 #include "rtx/decoders.h"
@@ -175,6 +177,109 @@ static uint8_t statusPayload(uint8_t *r)
     else
         r[10] = 0xFF;
     return 11;
+}
+
+/* Channel change asked (BTL_CHWRITE / BTL_CHDEL), applied by the UI thread */
+static volatile uint8_t  chOp        = 0;        /* 0 none, 1 write, 2 delete */
+static uint16_t          chPos       = 0;
+static uint8_t           chWire[BTL_CH_WIRE_POS];
+static bool              chHasPos    = false;    /* the request carried the place */
+static volatile uint8_t  chResult    = BTL_OK;
+static volatile uint8_t  chSerial    = 0;
+
+/*
+ * The place of the station in ch_location (cps.h geo_t): whole degrees and
+ * ten-thousandths of a degree (11 m). The sign is the whole part's, and bit 15
+ * of the fraction between -1 and 0 degree, where the whole part cannot say
+ * it. All zeros (a channel never given a place) = none.
+ */
+static void placeSet(geo_t *g, int32_t lat, int32_t lon)
+{
+    memset(g, 0, sizeof(*g));
+    if((lat == BTL_CH_NOPOS) || (lon == BTL_CH_NOPOS)) return;
+    if((lat < -90000000) || (lat > 90000000) || (lon < -180000000) || (lon > 180000000)) return;
+    int32_t a = lat / 100, o = lon / 100;        /* ten-thousandths, towards zero */
+    if((a == 0) && (o == 0)) o = 1;              /* exactly 0/0: kept apart from "none" */
+    uint32_t ua = (uint32_t) ((a < 0) ? -a : a), uo = (uint32_t) ((o < 0) ? -o : o);
+    g->ch_lat_int = (int8_t)  (a / 10000);
+    g->ch_lat_dec = (uint16_t) ((ua % 10000) | (((a < 0) && (ua < 10000)) ? 0x8000 : 0));
+    g->ch_lon_int = (int16_t) (o / 10000);
+    g->ch_lon_dec = (uint16_t) ((uo % 10000) | (((o < 0) && (uo < 10000)) ? 0x8000 : 0));
+}
+
+bool btlink_chanPlace(const void *channel, int32_t *lat, int32_t *lon)
+{
+    const geo_t *g = &((const channel_t *) channel)->ch_location;
+    if((g->ch_lat_int == 0) && (g->ch_lat_dec == 0) && (g->ch_lon_int == 0) && (g->ch_lon_dec == 0))
+        return false;
+    int32_t fa = (int32_t) (g->ch_lat_dec & 0x7FFF), fo = (int32_t) (g->ch_lon_dec & 0x7FFF);
+    bool    na = (g->ch_lat_int < 0) || (g->ch_lat_dec & 0x8000);
+    bool    no = (g->ch_lon_int < 0) || (g->ch_lon_dec & 0x8000);
+    int32_t a  = (int32_t) ((g->ch_lat_int < 0) ? -g->ch_lat_int : g->ch_lat_int) * 10000 + fa;
+    int32_t o  = (int32_t) ((g->ch_lon_int < 0) ? -g->ch_lon_int : g->ch_lon_int) * 10000 + fo;
+    *lat = (na ? -a : a) * 100;
+    *lon = (no ? -o : o) * 100;
+    return true;
+}
+
+static void chanToWire(const channel_t *c, uint8_t *w)
+{
+    int32_t lat = BTL_CH_NOPOS, lon = BTL_CH_NOPOS;
+    (void) btlink_chanPlace(c, &lat, &lon);
+    wr32(w + BTL_CH_WIRE, (uint32_t) lat);
+    wr32(w + BTL_CH_WIRE + 4, (uint32_t) lon);
+    wr32(w, c->rx_frequency);
+    wr32(w + 4, c->tx_frequency);
+    wr32(w + 8, c->power);
+    w[12] = (uint8_t) (((c->bandwidth == BW_25) ? 1 : 0) | (c->rx_only ? 4 : 0) |
+                       (c->discri ? 8 : 0) | (c->am ? 16 : 0));
+    w[13] = c->mode;
+    w[14] = (uint8_t) ((c->fm.rxToneEn ? 0x80 : 0) | c->fm.rxTone);
+    w[15] = (uint8_t) ((c->fm.txToneEn ? 0x80 : 0) | c->fm.txTone);
+    w[16] = c->fm.rxDcs;
+    w[17] = c->fm.txDcs;
+    memset(w + 18, 0, 16);
+    strncpy((char *) (w + 18), c->name, 16);
+}
+
+void btlink_chanFromWire(const uint8_t *w, void *channel)
+{
+    channel_t *c = (channel_t *) channel;
+    c->rx_frequency = rd32(w);
+    c->tx_frequency = rd32(w + 4);
+    c->power        = rd32(w + 8);
+    c->bandwidth    = (w[12] & 1) ? BW_25 : BW_12_5;
+    c->rx_only      = (w[12] & 4) ? 1 : 0;
+    c->discri       = (w[12] & 8) ? 1 : 0;
+    c->am           = (w[12] & 16) ? 1 : 0;
+    c->mode         = (w[13] == OPMODE_FM) ? OPMODE_FM : c->mode;
+    c->fm.rxToneEn  = (w[14] & 0x80) ? 1 : 0;
+    c->fm.rxTone    = (uint8_t) (((w[14] & 0x7F) < CTCSS_FREQ_NUM) ? (w[14] & 0x7F) : 0);
+    c->fm.txToneEn  = (w[15] & 0x80) ? 1 : 0;
+    c->fm.txTone    = (uint8_t) (((w[15] & 0x7F) < CTCSS_FREQ_NUM) ? (w[15] & 0x7F) : 0);
+    c->fm.rxDcs     = w[16];
+    c->fm.txDcs     = w[17];
+    memset(c->name, 0, sizeof(c->name));
+    memcpy(c->name, w + 18, 16);
+    /* the place, when the application sent it (else the channel keeps its own) */
+    if(chHasPos)
+        placeSet(&c->ch_location, (int32_t) rd32(w + BTL_CH_WIRE), (int32_t) rd32(w + BTL_CH_WIRE + 4));
+}
+
+bool btlink_takeChanRequest(uint8_t *op, uint16_t *pos, uint8_t wire[BTL_CH_WIRE_POS])
+{
+    if(chOp == 0) return false;
+    *op  = chOp;
+    *pos = chPos;
+    memcpy(wire, chWire, BTL_CH_WIRE_POS);
+    return true;
+}
+
+void btlink_chanDone(bool ok)
+{
+    chResult = ok ? BTL_OK : BTL_FLASH;
+    chSerial++;
+    chOp = 0;                                    /* last: frees the slot */
 }
 
 static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
@@ -426,6 +531,56 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
             }
             reply(type, seq, r, 1);
             break;
+
+        case BTL_CHLIST:
+        {
+            uint16_t n = cps_rd55_channelCount();
+            r[0] = (uint8_t) n;                  r[1] = (uint8_t) (n >> 8);
+            r[2] = (uint8_t) RD55_MAX_CHANNELS;  r[3] = (uint8_t) (RD55_MAX_CHANNELS >> 8);
+            r[4] = chResult;
+            r[5] = chSerial;
+            reply(type, seq, r, 6);
+            break;
+        }
+
+        case BTL_CHREAD:
+        {
+            uint8_t  *o   = frame + 4;
+            uint16_t  pos = (len >= 2) ? (uint16_t) (p[0] | (p[1] << 8)) : 0xFFFF;
+            channel_t ch;
+            o[1] = (uint8_t) pos; o[2] = (uint8_t) (pos >> 8);
+            if((len < 2) || (cps_readChannel(&ch, pos) < 0))
+            {
+                o[0] = BTL_BADREQ;
+                reply(type, seq, o, 3);
+                break;
+            }
+            o[0] = BTL_OK;
+            chanToWire(&ch, o + 3);
+            reply(type, seq, o, 3 + BTL_CH_WIRE_POS);
+            break;
+        }
+
+        case BTL_CHWRITE:
+        case BTL_CHDEL:
+        {
+            uint8_t need = (type == BTL_CHWRITE) ? (2 + BTL_CH_WIRE) : 2;
+            if(len < need) r[0] = BTL_BADREQ;
+            else if(chOp != 0) r[0] = BTL_BUSY;
+            else
+            {
+                chPos = (uint16_t) (p[0] | (p[1] << 8));
+                if(type == BTL_CHWRITE)
+                {
+                    chHasPos = (len >= 2 + BTL_CH_WIRE_POS);
+                    memcpy(chWire, p + 2, chHasPos ? BTL_CH_WIRE_POS : BTL_CH_WIRE);
+                }
+                chOp  = (type == BTL_CHWRITE) ? 1 : 2;      /* last: it arms */
+                r[0]  = BTL_OK;
+            }
+            reply(type, seq, r, 1);
+            break;
+        }
 
         default:
             break;
